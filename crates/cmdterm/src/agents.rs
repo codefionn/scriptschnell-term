@@ -18,8 +18,9 @@
 //! value through the control socket instead (`PUT /v1/uservars/...`).
 //!
 //! Mistral Vibe and Antigravity CLI report their state themselves (OSC 7501,
-//! see `term`), so their integration is only the skills and the debug
-//! browser's MCP server.
+//! see `term`), so their integrations install skills, the debug browser's MCP
+//! server and hooks for session resume (and, for Antigravity CLI, context and
+//! multi-agent messages).
 //!
 //! The hook integrations also run the helper when a session starts, and pi's
 //! extension asks the same question: inside a scriptschnell-term terminal
@@ -154,10 +155,13 @@ const HELPER: &str = r#"#!/bin/sh
 #   stop                   done, and keep the turn going while messages wait
 #   end                    clear, and leave the list
 # SHAPE is how the agent reads context: Claude Code's hookSpecificOutput by
-# default, flat for a top-level additionalContext, text for plain text.
+# default, flat for a top-level additionalContext, text for plain text, agy
+# for Antigravity CLI's injectSteps JSON.
 # `context` and `end` also name the agent and its session in the
 # cmdterm_session user variable, which the app resumes on its next start.
 #   session AGENT [ID]     only that, for agents without session hooks
+#   agy-turn               Antigravity PreInvocation: name session, join, deliver
+#   agy-stop               Antigravity Stop: keep going while messages wait
 # Git's sh on Windows, when a program other than Git Bash starts it, lacks
 # /usr/bin on PATH, where its tools are. Elsewhere PATH stays as it is.
 [ -e /usr/bin/msys-2.0.dll ] && case :$PATH: in *:/usr/bin:*) ;; *) PATH=/usr/bin:$PATH ;; esac
@@ -212,21 +216,82 @@ tell() {
   sh "$control" hook-uservar "$1" "$2" 2>/dev/null
   [ "$#" -lt 4 ] || sh "$control" hook-uservar "$3" "$4" 2>/dev/null
 }
+# Antigravity CLI's language server may run detached or shared across
+# terminals; when the control socket is reachable, its token names this exact
+# terminal.
+tell_agy_session() {
+  if reach && sh "$control" hook-uservar cmdterm_session "$1" 2>/dev/null; then
+    return 0
+  fi
+  emit "$(uservar cmdterm_session "$1")"
+}
 if [ "$state" = session ]; then
   tell cmdterm_session "$message${shape:+:$shape}"
+  exit 0
+fi
+# Antigravity CLI reports its attention state via OSC 7501 and runs hooks on
+# PreInvocation (including resumed and switched sessions) and Stop. Every
+# Antigravity hook must print a JSON object on stdout.
+if [ "$state" = agy-turn ]; then
+  if [ -z "${SCRIPTSCHNELL_TERM:-}" ]; then
+    printf '{}\n'
+    exit 0
+  fi
+  json=
+  [ -t 0 ] || json=$(cat)
+  session=$(field conversationId)
+  tell_agy_session "agy${session:+:$session}"
+  out=
+  if reach; then
+    sh "$control" hook-join agy "$session" >/dev/null 2>&1 ||
+      sh "$control" hook-join agy >/dev/null 2>&1 || true
+    out=$(sh "$control" hook-deliver PreInvocation agy 2>/dev/null) || out=
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+  else
+    printf '{}\n'
+  fi
+  exit 0
+fi
+if [ "$state" = agy-stop ]; then
+  if [ -z "${SCRIPTSCHNELL_TERM:-}" ] || ! reach; then
+    printf '{}\n'
+    exit 0
+  fi
+  json=
+  [ -t 0 ] || json=$(cat)
+  reason=$(field terminationReason)
+  case $reason in
+    USER_CANCELED|ERROR) printf '{}\n'; exit 0 ;;
+  esac
+  out=$(sh "$control" hook-stop agy 2>/dev/null) || out=
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+  else
+    printf '{}\n'
+  fi
   exit 0
 fi
 # `context` prints what a starting session should know, as hook JSON, and
 # only inside a scriptschnell-term terminal.
 if [ "$state" = context ]; then
-  [ -n "${SCRIPTSCHNELL_TERM:-}" ] || exit 0
+  if [ -z "${SCRIPTSCHNELL_TERM:-}" ]; then
+    [ "$shape" = agy ] && printf '{}\n'
+    exit 0
+  fi
   # Cursor runs Claude Code's hooks too, and sets CURSOR_VERSION for them.
   [ "$message" = claude ] && [ -n "${CURSOR_VERSION:-}" ] && message=cursor
   json=
   [ -t 0 ] || json=$(cat)
   session=$(field session_id)
   [ -n "$session" ] || session=$(field sessionId)
-  tell cmdterm_session "$message${session:+:$session}"
+  [ -n "$session" ] || session=$(field conversationId)
+  if [ "$shape" = agy ]; then
+    tell_agy_session "$message${session:+:$session}"
+  else
+    tell cmdterm_session "$message${session:+:$session}"
+  fi
   text='This shell runs in a terminal of scriptschnell-term, a terminal workspace organized by project and worktree. The configure-scriptschnell-term skill covers its settings and Lua extensions; the scriptschnell-term-sandbox skill explains its sandbox and what to do when a command fails there.'
   if reach; then
     text="$text This terminal reaches the app's control socket: sh ~/.local/share/cmdterm/control help lists, reads and changes the app's extensions, shows what the sandbox allows (control sandbox), suggests settings changes such as an allowed host (control allow-host) and starts agents in new worktrees. Each change waits until the user allows it in the app, and it applies to the app and the machine it runs on, also when this shell runs on another one."
@@ -239,6 +304,7 @@ if [ "$state" = context ]; then
   case $shape in
     flat) printf '{"additionalContext":"%s"}\n' "$text" ;;
     text) printf '%s\n' "$text" ;;
+    agy) printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s"}}]}\n' "$text" ;;
     *) printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$text" ;;
   esac
   exit 0
@@ -593,7 +659,10 @@ case $command in
     case ${2:-} in *[!a-z]*) fail "bad shape $2" ;; esac
     max_time=5 call GET "/messages?format=hook&event=$1&shape=${2:-}"
     ;;
-  hook-stop) max_time=5 call GET '/messages?format=stop' ;;
+  hook-stop)
+    case ${1:-} in *[!a-z]*) fail "bad shape $1" ;; esac
+    max_time=5 call GET "/messages?format=stop&shape=${1:-}"
+    ;;
   hook-uservar)
     # Used by the hooks where the terminal is out of reach: set user
     # variable NAME of this terminal to VALUE, as OSC 1337 SetUserVar would.
@@ -1122,6 +1191,9 @@ enum Integration {
     /// The same in Mistral Vibe's `hooks.toml`, where the event is the
     /// `type` field and every table needs a `name`.
     VibeHooks(&'static [Hook]),
+    /// A named hook object in Antigravity CLI's `hooks.json`, where lifecycle
+    /// events hold a flat list of command handlers directly.
+    AntigravityHooks(&'static [(&'static str, &'static str)]),
     /// Nothing beyond the skills and the MCP server: the agent reports its
     /// state on its own.
     Native,
@@ -1268,7 +1340,10 @@ impl Agent {
             // Vibe reports its state itself (OSC 7501); its session hooks
             // name the session, so a saved one resumes after a restart.
             Agent::Vibe => &[Session, Resume, Prompt],
-            Agent::Antigravity => &[Prompt],
+            // Antigravity CLI reports its state itself (OSC 7501); its hooks
+            // run on session start and model invocation, so it says nothing
+            // when its TUI is ready.
+            Agent::Antigravity => &[Session, Resume, Messages, Prompt],
             Agent::Custom(agent) => return agent.supports & capability.bit() != 0,
         };
         set.contains(&capability)
@@ -1380,7 +1455,7 @@ impl Agent {
             Agent::Gemini => ".gemini/settings.json",
             Agent::Kimi => ".kimi-code/config.toml",
             Agent::Vibe => ".vibe/config.toml",
-            Agent::Antigravity => ".gemini/config/mcp_config.json",
+            Agent::Antigravity => ".gemini/config/hooks.json",
             // Empty for an extension agent without an integration file.
             Agent::Custom(agent) => agent.target,
         }
@@ -1783,7 +1858,7 @@ impl Agent {
             Agent::Gemini => Integration::Hooks(GEMINI_HOOKS, 1000),
             Agent::Kimi => Integration::TomlHooks(KIMI_HOOKS),
             Agent::Vibe => Integration::VibeHooks(VIBE_HOOKS),
-            Agent::Antigravity => Integration::Native,
+            Agent::Antigravity => Integration::AntigravityHooks(ANTIGRAVITY_HOOKS),
             Agent::Custom(agent) => match agent.integration {
                 CustomIntegration::Native => Integration::Native,
                 CustomIntegration::Hooks(hooks, unit) => Integration::Hooks(hooks, unit),
@@ -1865,6 +1940,31 @@ fn vibe_block(spec: &[Hook]) -> String {
     block.push_str(HOOKS_END);
     block.push('\n');
     block
+}
+
+/// The top-level hook name in Antigravity CLI's `~/.gemini/config/hooks.json`.
+const ANTIGRAVITY_HOOK_NAME: &str = "scriptschnell-term";
+
+/// Antigravity CLI's lifecycle hooks. `SessionStart` injects context once on
+/// new conversations; `PreInvocation` updates `cmdterm_session` on resumed or
+/// switched conversations and delivers waiting messages; `Stop` keeps the turn
+/// going while messages wait. State marks come from OSC 7501 directly.
+const ANTIGRAVITY_HOOKS: &[(&str, &str)] = &[
+    ("SessionStart", "context agy agy"),
+    ("PreInvocation", "agy-turn"),
+    ("Stop", "agy-stop"),
+];
+
+/// Antigravity CLI's named hook object for `hooks.json`.
+fn antigravity_hook_entry(spec: &[(&str, &str)]) -> Value {
+    let mut entry = Map::new();
+    for (event, args) in spec {
+        entry.insert(
+            (*event).to_owned(),
+            json!([{ "type": "command", "command": hook_command(args), "timeout": 5 }]),
+        );
+    }
+    Value::Object(entry)
 }
 
 /// Whether an agent's integration is installed in one environment.
@@ -2387,6 +2487,15 @@ fn check(home: &Home, agent: Agent) -> Result<Status, String> {
                 Status::Off
             }
         }
+        Integration::AntigravityHooks(spec) => {
+            let root = parse_json(home.read(agent.target())?)?;
+            match root.get(ANTIGRAVITY_HOOK_NAME) {
+                Some(found) if *found == antigravity_hook_entry(spec) => Status::On,
+                Some(_) => Status::Outdated,
+                None if mcp_present(home, agent)? => Status::Outdated,
+                None => Status::Off,
+            }
+        }
         // An extension agent: its skills and its server, where it has them.
         Integration::Native if matches!(agent, Agent::Custom(_)) => {
             let mut found = 0;
@@ -2487,6 +2596,14 @@ fn install_with(home: &Home, agent: Agent, references: bool) -> Result<(), Strin
             let text = home.read(VIBE_HOOKS_FILE)?.unwrap_or_default();
             let text = put_block(&text, &vibe_block(spec), HOOKS_BEGIN, HOOKS_END);
             home.write(VIBE_HOOKS_FILE, &text, false)
+        }
+        Integration::AntigravityHooks(spec) => {
+            let mut root = parse_json(home.read(agent.target())?)?;
+            let object = root
+                .as_object_mut()
+                .ok_or_else(|| "the file is not a JSON object".to_owned())?;
+            object.insert(ANTIGRAVITY_HOOK_NAME.into(), antigravity_hook_entry(spec));
+            home.write(agent.target(), &to_json(&root), false)
         }
         Integration::Native => Ok(()),
     }
@@ -2615,6 +2732,23 @@ fn uninstall(home: &Home, agent: Agent) -> Result<(), String> {
                 None => Ok(()),
             }
         }
+        Integration::AntigravityHooks(_) => {
+            let Some(text) = home.read(agent.target())? else {
+                return Ok(());
+            };
+            let mut root = parse_json(Some(text))?;
+            let Some(object) = root.as_object_mut() else {
+                return Ok(());
+            };
+            if object.remove(ANTIGRAVITY_HOOK_NAME).is_some() {
+                if object.is_empty() {
+                    home.remove(agent.target())?;
+                } else {
+                    home.write(agent.target(), &to_json(&root), false)?;
+                }
+            }
+            Ok(())
+        }
         Integration::Native => Ok(()),
     }
     // The helpers stay: another agent's integration may still call them.
@@ -2735,6 +2869,7 @@ const RESUME: &[(&str, &[&str])] = &[
     ("kimi", &["kimi", "--session"]),
     ("pi", &["pi", "--session"]),
     ("vibe", &["vibe", "--resume"]),
+    ("agy", &["agy", "--conversation"]),
     // A stand-in, so tests never start a real agent.
     #[cfg(test)]
     ("test-agent", &["cmdterm-test-agent", "--resume"]),
@@ -2830,6 +2965,12 @@ const SESSION_STORES: &[(&str, &str, bool)] = &[
     (
         "vibe",
         "${VIBE_HOME:-$HOME/.vibe}/logs/session/unified",
+        true,
+    ),
+    // Conversations sit as `<id>.db` under the CLI's app data directory.
+    (
+        "agy",
+        "${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/conversations",
         true,
     ),
     #[cfg(test)]
@@ -3235,13 +3376,13 @@ pub fn thaw(
         });
 }
 
-/// Whether `agent`'s hooks name its session as soon as it starts. Codex runs
-/// its session-start hook only when the first turn of a session starts, so
-/// a resumed Codex says nothing until it gets a prompt.
+/// Whether `agent`'s hooks name its session as soon as it starts. Codex and
+/// Antigravity CLI run their session-start hook only when the first turn of
+/// a session starts, so a resumed one says nothing until it gets a prompt.
 fn names_session_at_start(agent: &str) -> bool {
     match custom::named(agent) {
         Some(custom) => custom.session_at_start,
-        None => agent != Agent::Codex.program(),
+        None => agent != Agent::Codex.program() && agent != Agent::Antigravity.program(),
     }
 }
 
@@ -3814,7 +3955,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_gets_the_skills_and_the_server_only() {
+    fn antigravity_gets_the_skills_the_server_and_the_hooks() {
         let (dir, home) = home();
         assert_eq!(check(&home, Agent::Antigravity), Ok(Status::NotFound));
         // Gemini CLI's directory alone does not mean Antigravity CLI is there.
@@ -3828,12 +3969,42 @@ mod tests {
             "{\"mcpServers\": {\"mine\": {\"command\": \"x\"}}}\n",
         )
         .unwrap();
+        let hooks = dir.path().join(Agent::Antigravity.target());
+        let original_hooks = "{\"lint-checker\": {\"PostToolUse\": [{\"matcher\": \"run_command\", \"hooks\": [{\"type\": \"command\", \"command\": \"lint\"}]}]}}\n";
+        std::fs::write(&hooks, original_hooks).unwrap();
         assert_eq!(check(&home, Agent::Antigravity), Ok(Status::Off));
+        install(&home, Agent::Antigravity).unwrap();
         install(&home, Agent::Antigravity).unwrap();
         assert_eq!(check(&home, Agent::Antigravity), Ok(Status::On));
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(root["mcpServers"]["mine"]["command"], "x");
         assert_eq!(root["mcpServers"][MCP_NAME]["command"], mcp_sh());
+        let hooks_root: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert!(hooks_root.get("lint-checker").is_some());
+        let ours = &hooks_root[ANTIGRAVITY_HOOK_NAME];
+        assert_eq!(
+            ours["SessionStart"][0]["command"],
+            hook_command("context agy agy")
+        );
+        assert_eq!(
+            ours["PreInvocation"][0]["command"],
+            hook_command("agy-turn")
+        );
+        assert_eq!(ours["Stop"][0]["command"], hook_command("agy-stop"));
+        assert_eq!(ours["SessionStart"][0]["timeout"], 5);
+        // Editing the hook entry makes the integration outdated.
+        let edited = std::fs::read_to_string(&hooks)
+            .unwrap()
+            .replace("\"timeout\": 5", "\"timeout\": 9");
+        std::fs::write(&hooks, edited).unwrap();
+        assert_eq!(check(&home, Agent::Antigravity), Ok(Status::Outdated));
+        // Missing hooks with the MCP server already present (upgrading from
+        // the old Native integration) is also outdated.
+        std::fs::write(&hooks, original_hooks).unwrap();
+        assert_eq!(check(&home, Agent::Antigravity), Ok(Status::Outdated));
+        install(&home, Agent::Antigravity).unwrap();
+        assert_eq!(check(&home, Agent::Antigravity), Ok(Status::On));
         let skill = dir.path().join(Agent::Antigravity.skill());
         assert!(skill.starts_with(dir.path().join(".gemini/antigravity-cli/skills")));
         assert!(skill.is_file());
@@ -3843,6 +4014,16 @@ mod tests {
         assert_eq!(check(&home, Agent::Antigravity), Ok(Status::Off));
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(root["mcpServers"], json!({"mine": {"command": "x"}}));
+        let hooks_root: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        let expected_hooks: Value = serde_json::from_str(original_hooks).unwrap();
+        assert_eq!(hooks_root, expected_hooks);
+        // Without other user hooks, uninstall removes hooks.json altogether.
+        std::fs::remove_file(&hooks).unwrap();
+        install(&home, Agent::Antigravity).unwrap();
+        assert!(hooks.is_file());
+        uninstall(&home, Agent::Antigravity).unwrap();
+        assert!(!hooks.exists());
     }
 
     /// An agent the app's `PATH` misses, as `~/.local/bin` often is when the
@@ -3939,6 +4120,171 @@ mod tests {
                 .map(|text| text.is_empty())
                 .unwrap_or(true)
         );
+    }
+
+    #[test]
+    fn antigravity_hooks_report_session_context_and_messages() {
+        let curl = Environment::Local.command("curl").arg("--version").output();
+        if !curl.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: no curl");
+            return;
+        }
+        let (dir, home) = home();
+        install_helpers(&home);
+        let helper = dir.path().join(HELPER_PATH);
+        let run_stdin = |args: &[&str], stdin: &str, vars: &[(&str, &str)]| {
+            let mut command = Environment::Local
+                .command("sh")
+                .arg(&helper)
+                .args(args.iter().copied())
+                .var("SCRIPTSCHNELL_TERM", "")
+                .var("SCRIPTSCHNELL_TERM_SOCKET", "")
+                .var("SCRIPTSCHNELL_TERM_TOKEN", "");
+            for (key, value) in vars {
+                command = command.var(key, value);
+            }
+            String::from_utf8(command.stdout_with_input(stdin.as_bytes()).unwrap()).unwrap()
+        };
+
+        // Outside the app every Antigravity hook answers with an empty object.
+        for args in [
+            &["context", "agy", "agy"][..],
+            &["agy-turn"][..],
+            &["agy-stop"][..],
+        ] {
+            let out: Value = serde_json::from_str(&run_stdin(args, "{}", &[])).unwrap();
+            assert_eq!(out, json!({}), "{args:?}");
+        }
+
+        let server =
+            crate::control::start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        let terminal = crate::control::Terminal {
+            project_id: Some(1),
+            project: "app".into(),
+            worktree: "/src/app".into(),
+            machine: "local".into(),
+            kind: "local",
+        };
+        let agy_token = control.register(terminal.clone());
+        let peer_token = control.register(terminal);
+        let (_term_dir, session) = helper_terminal("read -r line");
+        control.attach(&agy_token, session.status(), session.input());
+        let socket = control.socket().to_string_lossy().into_owned();
+        let agy_vars = [
+            ("SCRIPTSCHNELL_TERM", "1"),
+            ("SCRIPTSCHNELL_TERM_SOCKET", socket.as_str()),
+            ("SCRIPTSCHNELL_TERM_TOKEN", agy_token.as_str()),
+        ];
+
+        // SessionStart injects systemMessage, joins with conversationId and
+        // names the session in cmdterm_session.
+        let start: Value = serde_json::from_str(&run_stdin(
+            &["context", "agy", "agy"],
+            r#"{"conversationId": "64432523-e722-4ba7-9ca7-f11a58f3f019", "hookEventName": "SessionStart"}"#,
+            &agy_vars,
+        ))
+        .unwrap();
+        let text = start["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("scriptschnell-term"), "{text}");
+        assert!(text.contains("as app-1."), "{text}");
+        assert_eq!(
+            session.agent_session(),
+            "agy:64432523-e722-4ba7-9ca7-f11a58f3f019"
+        );
+
+        // PreInvocation with no waiting messages updates the active
+        // conversationId (e.g. after /resume or /fork) and returns {}.
+        let turn: Value = serde_json::from_str(&run_stdin(
+            &["agy-turn"],
+            r#"{"conversationId": "99b107c7-3c9a-486a-8176-262db249a338", "invocationNum": 1}"#,
+            &agy_vars,
+        ))
+        .unwrap();
+        assert_eq!(turn, json!({}));
+        assert_eq!(
+            session.agent_session(),
+            "agy:99b107c7-3c9a-486a-8176-262db249a338"
+        );
+
+        // A message from another agent makes Stop ask to continue (except on
+        // USER_CANCELED/ERROR) and PreInvocation deliver it via injectSteps.
+        let peer_vars = [
+            ("SCRIPTSCHNELL_TERM_SOCKET", socket.as_str()),
+            ("SCRIPTSCHNELL_TERM_TOKEN", peer_token.as_str()),
+        ];
+        assert!(
+            run_helper(
+                dir.path(),
+                CONTROL_PATH,
+                &["join", "--agent", "claude"],
+                &peer_vars
+            )
+            .status
+            .success()
+        );
+        assert!(
+            run_helper(
+                dir.path(),
+                CONTROL_PATH,
+                &["send", "99b107c7-3c9a-486a-8176-262db249a338", "tests pass"],
+                &peer_vars
+            )
+            .status
+            .success()
+        );
+        let canceled: Value = serde_json::from_str(&run_stdin(
+            &["agy-stop"],
+            r#"{"terminationReason": "USER_CANCELED"}"#,
+            &agy_vars,
+        ))
+        .unwrap();
+        assert_eq!(canceled, json!({}));
+        let stop: Value = serde_json::from_str(&run_stdin(
+            &["agy-stop"],
+            r#"{"terminationReason": "NO_TOOL_CALL"}"#,
+            &agy_vars,
+        ))
+        .unwrap();
+        assert_eq!(stop["decision"], "continue");
+        assert!(stop["reason"].as_str().unwrap().contains("control inbox"));
+        let delivered: Value = serde_json::from_str(&run_stdin(
+            &["agy-turn"],
+            r#"{"conversationId": "99b107c7-3c9a-486a-8176-262db249a338"}"#,
+            &agy_vars,
+        ))
+        .unwrap();
+        let body = delivered["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(body.contains("tests pass"), "{body}");
+        // Once delivered, Stop allows ending the turn.
+        let done: Value = serde_json::from_str(&run_stdin(
+            &["agy-stop"],
+            r#"{"terminationReason": "NO_TOOL_CALL"}"#,
+            &agy_vars,
+        ))
+        .unwrap();
+        assert_eq!(done, json!({}));
+
+        // SessionCheck checks $ANTIGRAVITY_APP_DATA_DIR/conversations for <id>.db.
+        let conversations = dir.path().join("agy-data/conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let saved = parse_session("agy:99b107c7-3c9a-486a-8176-262db249a338").unwrap();
+        let vars = vec![(
+            "ANTIGRAVITY_APP_DATA_DIR".to_owned(),
+            dir.path().join("agy-data").to_string_lossy().into_owned(),
+        )];
+        let check = SessionCheck::new(&Environment::Local, &vars, &saved).unwrap();
+        assert!(check.gone());
+        std::fs::write(
+            conversations.join("99b107c7-3c9a-486a-8176-262db249a338.db"),
+            "",
+        )
+        .unwrap();
+        assert!(!check.gone());
     }
 
     #[test]
@@ -4730,6 +5076,15 @@ cat "$out/second" "$out/second.err"
             resume_command(&vibe).unwrap(),
             ["vibe", "--resume", "5615f701-b3c2-9f9b-1bc7-ece5a439697f"]
         );
+        let agy = parse_session("agy:64432523-e722-4ba7-9ca7-f11a58f3f019").unwrap();
+        assert_eq!(
+            resume_command(&agy).unwrap(),
+            [
+                "agy",
+                "--conversation",
+                "64432523-e722-4ba7-9ca7-f11a58f3f019"
+            ]
+        );
         // Nothing the app would type into a shell as more than an id.
         for value in [
             "",
@@ -4775,9 +5130,10 @@ cat "$out/second" "$out/second.err"
             first_prompt(Agent::ClaudeCode, "fix it", Some(PromptVia::Paste)).unwrap(),
             (Vec::new(), Some("fix it".to_owned()))
         );
-        // Codex names its session only with the first prompt, so nothing
-        // tells when it reads one.
+        // Codex and Antigravity CLI name their session only with the first
+        // prompt, so nothing tells when they read one.
         assert!(first_prompt(Agent::Codex, "fix it", Some(PromptVia::Paste)).is_err());
+        assert!(first_prompt(Agent::Antigravity, "fix it", Some(PromptVia::Paste)).is_err());
         for agent in Agent::ALL {
             if agent.supports(Capability::Resume) {
                 assert!(agent.supports(Capability::Session), "{agent:?}");

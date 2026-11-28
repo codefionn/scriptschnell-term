@@ -149,6 +149,12 @@ impl AttentionCell {
         self.agent_session_revision.load(Ordering::Acquire)
     }
 
+    fn is_antigravity_session(&self) -> bool {
+        self.agent_session
+            .lock()
+            .is_ok_and(|session| session.as_str() == "agy" || session.starts_with("agy:"))
+    }
+
     /// The hooks set [`SESSION_VAR`] to `value`. Every report counts, also
     /// one that repeats the value: a resumed agent names the same session
     /// again. A session other than the one before it in this terminal
@@ -395,6 +401,7 @@ impl AttentionCell {
         let mut state = None;
         let mut kind: &[u8] = b"";
         let mut msg: &[u8] = b"";
+        let mut id: &[u8] = b"";
         for field in body.split(|&b| b == b':') {
             let Some(eq) = field.iter().position(|&b| b == b'=') else {
                 continue;
@@ -404,6 +411,7 @@ impl AttentionCell {
                 b"state" => state = Some(value),
                 b"kind" => kind = value,
                 b"msg" => msg = value,
+                b"id" => id = value,
                 _ => {}
             }
         }
@@ -419,6 +427,11 @@ impl AttentionCell {
             _ => return,
         };
         self.note_agent(attention);
+        // Antigravity CLI has no session-end hook, so its full OSC 7501
+        // clear on exit ends the saved session too.
+        if state == Some(b"clear") && id.is_empty() && self.is_antigravity_session() {
+            self.note_session("");
+        }
         if msg.is_empty() {
             self.set(attention, "");
             return;
@@ -684,6 +697,50 @@ mod tests {
         let cell = report("state=working");
         cell.apply_status_report(b"state=idle");
         assert_eq!(cell.get(), Attention::None);
+    }
+
+    #[test]
+    fn osc_7501_clear_ends_an_antigravity_session_without_touching_others() {
+        let cell = AttentionCell::new();
+        let session = |value: &str| Event::UserVar {
+            name: SESSION_VAR.into(),
+            value: value.into(),
+        };
+        cell.apply(session("agy:64432523-e722-4ba7-9ca7-f11a58f3f019"));
+        cell.apply_status_report(b"state=working:app=antigravity");
+        cell.apply(Event::Title("Fix the parser".into()));
+        cell.apply_status_report(b"state=done:app=antigravity");
+        // User types `/exit`, clearing Attention::Done before state=clear arrives.
+        cell.note_input();
+        assert_eq!(cell.get(), Attention::None);
+
+        // Idle and scoped clears leave the session active.
+        cell.apply_status_report(b"state=idle:app=antigravity");
+        assert_eq!(
+            cell.agent_session(),
+            "agy:64432523-e722-4ba7-9ca7-f11a58f3f019"
+        );
+        cell.apply_status_report(b"state=clear:id=subagent-1:app=antigravity");
+        assert_eq!(
+            cell.agent_session(),
+            "agy:64432523-e722-4ba7-9ca7-f11a58f3f019"
+        );
+
+        let rev = cell.revision();
+        let session_rev = cell.agent_session_revision();
+        cell.apply_status_report(b"state=clear:app=antigravity");
+        assert_eq!(cell.agent_session(), "");
+        assert!(cell.agent_session_revision() > session_rev);
+        assert!(cell.revision() > rev);
+        assert_eq!(cell.agent_title(), "Fix the parser");
+
+        // Agents with a session-end hook keep their session on OSC 7501 clear.
+        cell.apply(session("vibe:5615f701-b3c2-9f9b-1bc7-ece5a439697f"));
+        cell.apply_status_report(b"state=clear:app=vibe");
+        assert_eq!(
+            cell.agent_session(),
+            "vibe:5615f701-b3c2-9f9b-1bc7-ece5a439697f"
+        );
     }
 
     #[test]

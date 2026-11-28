@@ -33,8 +33,9 @@ Open **Settings > Agents** (`Ctrl+,`) to install integrations:
   with `SHELL` pointing to `bash` so agent tool commands work reliably even when your
   interactive shell is fish or nushell.
 
-For Mistral Vibe and Antigravity CLI, **Settings > Agents** installs the skills and the
-debug browser MCP server; their state marks work automatically via OSC 7501.
+For Mistral Vibe and Antigravity CLI, **Settings > Agents** installs the skills, the
+debug browser MCP server and session hooks (plus multi-agent coordination hooks for
+Antigravity CLI); their state marks work automatically via OSC 7501.
 
 ## Agents tab and merge checks
 

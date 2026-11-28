@@ -8,6 +8,15 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Antigravity CLI sessions in a panel resume after the app restarts and join the
+  control socket's agent list: the Antigravity CLI integration now installs
+  `SessionStart`, `PreInvocation` and `Stop` hooks under `"scriptschnell-term"` in
+  `~/.gemini/config/hooks.json` that name the active `conversationId` in
+  `cmdterm_session`, inject terminal context and deliver multi-agent messages, while
+  OSC 7501 `state=clear` ends the session on exit. A saved panel starts
+  `agy --conversation ID` again after checking the conversation still exists in
+  `$ANTIGRAVITY_APP_DATA_DIR/conversations` (default
+  `~/.gemini/antigravity-cli/conversations`).
 - Mistral Vibe sessions in a panel resume after the app restarts: the Vibe
   integration now installs `session_start`/`session_end` hooks in
   `~/.vibe/hooks.toml` that name the session in `cmdterm_session`, and a saved

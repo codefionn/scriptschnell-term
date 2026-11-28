@@ -1102,27 +1102,30 @@ the app resumes that session: a shell gets the agent's resume command typed once
 reads commands, after a prompt it marks (OSC 133, as fish does) or once its output paused
 (`claude --resume ID`, `codex resume ID`, `copilot --resume ID`,
 `qwen --resume ID`, `gemini --resume ID`, `kimi --session ID`, `pi --session ID`,
-`cursor-agent --resume ID`, `vibe --resume ID`), and a terminal that runs the agent
-itself, such as one an agent launched with a prompt, starts it with those arguments in
-place of the ones it first started with, so the prompt does not run again. Without an id
-the agent starts a new session.
+`cursor-agent --resume ID`, `vibe --resume ID`, `agy --conversation ID`), and a terminal
+that runs the agent itself, such as one an agent launched with a prompt, starts it with
+those arguments in place of the ones it first started with, so the prompt does not run
+again. Without an id the agent starts a new session.
 Before it resumes, the app checks where the agent runs that the session still exists:
 Claude Code's in `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), Codex's in
 `$CODEX_HOME/sessions` (default `~/.codex/sessions`), Copilot's in
-`~/.copilot/session-state`, Gemini's in `~/.gemini/tmp`, Qwen Code's in `~/.qwen` and
-Mistral Vibe's in `$VIBE_HOME/logs/session/unified` (default `~/.vibe/logs/session/unified`).
+`~/.copilot/session-state`, Gemini's in `~/.gemini/tmp`, Qwen Code's in `~/.qwen`,
+Mistral Vibe's in `$VIBE_HOME/logs/session/unified` (default `~/.vibe/logs/session/unified`)
+and Antigravity CLI's in `$ANTIGRAVITY_APP_DATA_DIR/conversations` (default
+`~/.gemini/antigravity-cli/conversations`).
 When that directory exists but has no trace of the session, the agent starts a new
 session instead and gets no prompt to continue. Extension agents name their directory
 with `sessions` in `term.agent`. When the directory is missing, and for the other
 agents, the app resumes without checking. A terminal that
 attaches to a session on a remote machine or a local VM finds its agent still running
-and gets nothing typed. opencode and Antigravity CLI report no session yet.
+and gets nothing typed. opencode reports no session yet.
 The entry also notes `"working": true` while the agent is in the middle of a turn: busy,
 or asking for a permission or an answer. When the app stopped then, the resumed agent
 gets a prompt telling it to continue, typed once its hooks report the resumed session
-and its screen has been still for a second. Codex runs its session-start hook only when
-a turn starts, so it gets the prompt once its screen has been still for a second and a
-half. An agent whose hooks report nothing within a minute gets no prompt.
+and its screen has been still for a second. Codex and Antigravity CLI run their
+session-start hook only when a turn starts, so they get the prompt once their screen has
+been still for a second and a half. An agent whose hooks report nothing within a minute
+gets no prompt.
 The Codex integration sets `daemon_auto_start = false` under `[features]` in
 `~/.codex/config.toml`, marked with a `# scriptschnell-term` comment, unless the file
 sets it already. By default Codex moves sessions into a shared background server, and
@@ -1409,11 +1412,11 @@ app's own.
 
 The socket also tells the agents of all terminals about each other, and none of this asks
 you. Each terminal with a token gets an id from its worktree's directory name, such as
-`app-3`. With the Claude Code, Codex, Copilot CLI, Qwen Code, Gemini CLI and Kimi Code
-integrations, the session-start hook puts the agent
+`app-3`. With the Claude Code, Codex, Copilot CLI, Qwen Code, Gemini CLI, Kimi Code and
+Antigravity CLI integrations, the session-start hook puts the agent
 on the app's list under that id, with the harness's session id as its own id next to it,
 and tells the agent its id. Cursor runs Claude Code's hooks too and joins as `cursor`.
-Other agents (pi, opencode, Mistral Vibe, Antigravity CLI, a shell script) join with
+Other agents (pi, opencode, Mistral Vibe, a shell script) join with
 `control join --agent NAME --id ID --note TEXT`. `control who` lists the agents of every
 project with their harness, note, project, worktree, machine, whether they are busy, idle
 or wait for you (from the same hook state the rail shows), when they last used the socket

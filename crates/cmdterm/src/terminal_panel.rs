@@ -493,6 +493,11 @@ impl TerminalPanel {
                 _ => true,
             };
             if (next.is_some() || value.is_empty()) && differs {
+                if next.is_none()
+                    && let Some(control) = &self.control
+                {
+                    control.leave();
+                }
                 *current = next;
                 changed = true;
             }

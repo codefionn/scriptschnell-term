@@ -519,6 +519,15 @@ impl Control {
         self.lock().bus.attach(token, status, input);
     }
 
+    /// Takes `token`'s agent off the agent list, as `DELETE /v1/agents/self`.
+    pub fn leave(&self, token: &str) {
+        let mut state = self.lock();
+        if state.bus.leave(token) {
+            drop(state);
+            self.bus_changed.notify_all();
+        }
+    }
+
     /// Forgets a terminal's token and what it staged, when it closes.
     pub fn unregister(&self, token: &str) {
         let mut state = self.lock();
@@ -1520,8 +1529,8 @@ impl Control {
             return Response::error(400, "\"event\" is a hook event name");
         }
         let shape = request.query("shape").unwrap_or_default();
-        if !matches!(shape.as_str(), "" | "flat" | "text") {
-            return Response::error(400, "\"shape\" is flat, text or empty");
+        if !matches!(shape.as_str(), "" | "flat" | "text" | "agy") {
+            return Response::error(400, "\"shape\" is flat, text, agy or empty");
         }
         let mut state = self.lock();
         if format == "stop" {
@@ -1529,10 +1538,11 @@ impl Control {
                 return Response::text(200, String::new());
             }
             // The reason shows as a hook error, so it carries no message text.
+            let decision = if shape == "agy" { "continue" } else { "block" };
             return Response::json(
                 200,
                 &json!({
-                    "decision": "block",
+                    "decision": decision,
                     "reason": "Messages from other agents wait for you. Read them with `sh ~/.local/share/cmdterm/control inbox` before you end the turn.",
                 }),
             );
@@ -1576,10 +1586,21 @@ impl Control {
                     bus::render(&messages, &suffix)
                 );
                 // Claude Code's shape by default; Copilot CLI reads a
-                // top-level field, Kimi Code plain text.
+                // top-level field, Kimi Code plain text, Antigravity CLI
+                // `injectSteps`.
                 match shape.as_str() {
                     "flat" => Response::json(200, &json!({ "additionalContext": context })),
                     "text" => Response::text(200, context),
+                    "agy" => Response::json(
+                        200,
+                        &json!({
+                            "injectSteps": [{
+                                "systemMessage": {
+                                    "systemMessage": context,
+                                }
+                            }]
+                        }),
+                    ),
                     _ => Response::json(
                         200,
                         &json!({
@@ -2383,6 +2404,11 @@ impl Registration {
     /// the bus type into it.
     pub fn attach(&self, status: crate::term::SessionStatus, input: crate::term::SessionInput) {
         self.control.attach(&self.token, status, input);
+    }
+
+    /// Takes this terminal's agent off the agent list.
+    pub fn leave(&self) {
+        self.control.leave(&self.token);
     }
 }
 
