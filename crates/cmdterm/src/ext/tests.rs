@@ -969,6 +969,55 @@ fn sandbox_rules_merge_across_extensions_and_leave_with_a_failed_one() {
 }
 
 #[test]
+fn a_reload_keeps_the_secrets_of_extensions_that_load_again_with_the_permission() {
+    let script = r#"term.secret{ value = "gho_0123456789abcdefghijKLMNOPqrstuvwxyz", hosts = { "api.github.com" }, name = "gh" }"#;
+    let mut before = ExtensionHost::new();
+    for name in ["forge", "revoked", "gone"] {
+        before.load_source(name, script).unwrap();
+    }
+    before.load_source("failed", script).unwrap();
+    assert_eq!(before.sandbox_rules().secrets.len(), 4);
+
+    // The reloaded extensions learn their values later, if at all.
+    let later = r#"term.sandbox{ hosts = { "api.github.com" } }"#;
+    let mut sandbox_only = Permissions::NONE;
+    sandbox_only.insert(Permission::Sandbox);
+    let mut after = ExtensionHost::new();
+    after.load_source("forge", later).unwrap();
+    after
+        .load_source_with("revoked", later, sandbox_only)
+        .unwrap();
+    after.load_source("failed", "error('broken')").unwrap_err();
+    after.keep_secrets(&before);
+    let rules = after.sandbox_rules();
+    assert_eq!(rules.secrets.len(), 1, "{rules:?}");
+    assert_eq!(
+        rules.secrets[0].real,
+        "gho_0123456789abcdefghijKLMNOPqrstuvwxyz"
+    );
+    assert_eq!(rules.secrets[0].hosts, ["api.github.com"]);
+    assert_eq!(after.secret_hosts("forge"), ["api.github.com"]);
+    assert!(after.secret_hosts("revoked").is_empty());
+    assert!(after.secret_hosts("failed").is_empty());
+
+    // A value the extension gave again while loading wins.
+    let mut again = ExtensionHost::new();
+    again
+        .load_source(
+            "forge",
+            r#"term.secret{ value = "gho_ZYXWVUTSRQPONMLKJIhgfedcba9876543210", hosts = { "api.github.com" }, name = "gh" }"#,
+        )
+        .unwrap();
+    again.keep_secrets(&after);
+    let rules = again.sandbox_rules();
+    assert_eq!(rules.secrets.len(), 1, "{rules:?}");
+    assert_eq!(
+        rules.secrets[0].real,
+        "gho_ZYXWVUTSRQPONMLKJIhgfedcba9876543210"
+    );
+}
+
+#[test]
 fn secrets_files_vars_and_guards_reach_the_rules() {
     let mut host = ExtensionHost::new();
     host.load_source(
@@ -1343,7 +1392,8 @@ fn forge_clis_give_sandboxes_fakes_and_refresh_oauth_logins_here() {
     let source = include_str!("../../../../extensions/forge-clis/init.lua")
         .replace("os.getenv(", "os_getenv(");
     let mut host = ExtensionHost::new();
-    host.load_source("forge-clis", &(stub + &source)).unwrap();
+    let script = stub + &source;
+    host.load_source("forge-clis", &script).unwrap();
     assert!(drain(&mut host).is_empty());
 
     let file = |host: &ExtensionHost, name: &str| {
@@ -1605,6 +1655,59 @@ fn forge_clis_give_sandboxes_fakes_and_refresh_oauth_logins_here() {
     assert_eq!(
         std::fs::read_to_string(home.join(keys_path)).unwrap(),
         fresh
+    );
+
+    // A reload, as after a change to the settings, forgets gh's token. The
+    // proxy keeps it, so sandboxes that hold the fake keep working, and the
+    // extension asks gh again for the terminals that start later.
+    let mut reloaded = ExtensionHost::new();
+    reloaded.load_source("forge-clis", &script).unwrap();
+    assert!(!file(&reloaded, "gh/hosts.yml").contains("oauth_token"));
+    reloaded.keep_secrets(&host);
+    assert_eq!(
+        fake(&reloaded, "gho_REALREALREALREALREALREAL0123").0,
+        gh_fake
+    );
+    reloaded.set_context(Context {
+        project: Some("app".into()),
+        project_id: Some("app-1".into()),
+        worktree: Some("/src/app".into()),
+        env: "local".into(),
+        runtime: "sandbox".into(),
+        ..Context::default()
+    });
+    reloaded.emit(&Event::AppStarted);
+    let mut runs: Vec<_> = drain(&mut reloaded)
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Run {
+                command,
+                on_host: true,
+                done: Some(done),
+                ..
+            } => Some((command, done)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        runs.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>(),
+        [vec!["gh", "auth", "token", "--hostname", "github.com"]]
+    );
+    let (_, gh_done) = runs.pop().unwrap();
+    reloaded
+        .complete(
+            gh_done,
+            &ok("gho_REALREALREALREALREALREAL0123
+"),
+        )
+        .unwrap();
+    let gh = file(&reloaded, "gh/hosts.yml");
+    assert!(
+        gh.contains(&format!(
+            "    oauth_token: {gh_fake}
+"
+        )),
+        "{gh}"
     );
 }
 

@@ -59,6 +59,11 @@ machine for every host in `hosts.yml` and writes the fake into the sandbox's cop
 `hosts.yml` as `oauth_token`. The first terminal of a sandbox may start before that
 finished; later ones get it.
 
+A reload of the extensions, such as after a change to the settings, starts the extension
+again without gh's tokens. The proxy keeps the real ones, so terminals that already run
+keep working, and the extension asks `gh auth token` again right away when the active
+project is on this machine.
+
 ## Permissions
 
 `env`, `filesystem`, `sandbox`, `secrets`, `run` and `process` (to run `fj`, `glab`, `tea` and `gh` on

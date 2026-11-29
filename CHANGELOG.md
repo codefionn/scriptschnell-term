@@ -6,6 +6,14 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Fixed
+
+- `gh` in sandboxes no longer fails with `401 Bad credentials` after the extensions
+  reload, such as when you allow a settings change an agent suggested. A reload now
+  keeps the secrets of every extension that loads again with the `secrets` permission,
+  so the proxy still swaps the fakes sandboxes hold, and the `forge-clis` extension
+  asks `gh auth token` again right away instead of at the next worktree switch.
+
 ## [0.1.5] - 2026-11-29
 
 ### Added

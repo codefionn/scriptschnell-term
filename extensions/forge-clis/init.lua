@@ -575,6 +575,28 @@ local function refresh_login(worktree, id, expiry, expire, cmd, login)
   }
 end
 
+-- Asks `gh auth token` on this machine for the token of every host in
+-- gh's hosts.yml that has none yet, or of every host with `again`. It runs
+-- for `worktree`, which must be of a project on this machine.
+local function gh_refresh(worktree, again)
+  for _, host in ipairs(gh_hosts()) do
+    if again or not gh_tokens[host] then
+      term.run{
+        cmd = { "gh", "auth", "token", "--hostname", host },
+        host = true,
+        worktree = worktree,
+        done = function(r)
+          local token = r.ok and trim(r.stdout or "") or ""
+          if token ~= "" and token ~= gh_tokens[host] then
+            gh_tokens[host] = token
+            apply()
+          end
+        end,
+      }
+    end
+  end
+end
+
 -- Runs the tools on this machine: fj, glab and tea for OAuth logins that
 -- are about to expire, after marking them expired, which refreshes them,
 -- and `gh auth token` for gh's keyring logins, which it asks for again
@@ -625,22 +647,7 @@ local function refresh(worktree, again)
       )
     end
   end
-  for _, host in ipairs(gh_hosts()) do
-    if again or not gh_tokens[host] then
-      term.run{
-        cmd = { "gh", "auth", "token", "--hostname", host },
-        host = true,
-        worktree = worktree,
-        done = function(r)
-          local token = r.ok and trim(r.stdout or "") or ""
-          if token ~= "" and token ~= gh_tokens[host] then
-            gh_tokens[host] = token
-            apply()
-          end
-        end,
-      }
-    end
-  end
+  gh_refresh(worktree, again)
 end
 
 apply()
@@ -652,6 +659,17 @@ term.on("environment_ready", function(e)
     if e.host == "local" then
       refresh(e.worktree, true)
     end
+  end
+end)
+
+-- A reload of the extensions, as after a change to the settings, runs this
+-- file again and forgets gh's tokens. The proxy keeps the real ones it has,
+-- but new sandboxed terminals would get a hosts.yml without a token until
+-- the next worktree switch, so ask gh again right away.
+term.on("app_started", function()
+  local context = term.context()
+  if context.env == "local" and context.worktree then
+    gh_refresh(context.worktree)
   end
 end)
 

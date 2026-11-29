@@ -474,6 +474,46 @@ impl ExtensionHost {
         &self.sandbox
     }
 
+    /// Keeps the `term.secret` values of `before`, the host this one
+    /// replaces, for every extension that loaded here again and still holds
+    /// the `secrets` permission. A reload starts each extension anew, and
+    /// one that learns a value only later, such as forge-clis from
+    /// `gh auth token`, would leave sandboxes that hold its fake without the
+    /// real value until then. Fakes stay the same for the whole run, so the
+    /// kept ones still match. A secret the extension gave again while
+    /// loading keeps its new value.
+    pub fn keep_secrets(&mut self, before: &ExtensionHost) {
+        {
+            let old = before.shared.borrow();
+            let mut shared = self.shared.borrow_mut();
+            let mut kept_any = false;
+            for (slot, ext) in self.extensions.iter().enumerate() {
+                let granted = ext.info.permissions.without(ext.info.missing);
+                if ext.lua.is_none() || !granted.contains(Permission::Secrets) {
+                    continue;
+                }
+                let Some(kept) = (before.extensions.iter())
+                    .position(|old| old.lua.is_some() && old.info.name == ext.info.name)
+                    .and_then(|index| old.slots.get(index))
+                else {
+                    continue;
+                };
+                let Some(secrets) = shared.slots.get_mut(slot).map(|s| &mut s.sandbox.secrets)
+                else {
+                    continue;
+                };
+                for secret in &kept.sandbox.secrets {
+                    if !secrets.iter().any(|known| known.fake == secret.fake) {
+                        secrets.push(secret.clone());
+                        kept_any = true;
+                    }
+                }
+            }
+            shared.sandbox_dirty |= kept_any;
+        }
+        self.sync_commands();
+    }
+
     /// Changes whenever [`Self::sandbox_rules`] changes. Unique across hosts,
     /// so a reloaded host never repeats the revision of the one it replaces.
     #[must_use]

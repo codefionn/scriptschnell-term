@@ -3040,6 +3040,9 @@ impl Workspace {
                 &setting_values(&inner.settings),
             );
             let mut errors = worth_a_notice(&host, errors);
+            // Sandboxes that already hold an extension's fakes keep working
+            // while it learns their values again.
+            host.keep_secrets(&inner.ext);
             host.set_context(inner.ext_context());
             crate::agents::set_custom(inner.ext.owner(), &[]);
             errors.extend(crate::agents::set_custom(host.owner(), host.agents()));

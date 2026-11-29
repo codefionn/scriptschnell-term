@@ -429,6 +429,11 @@ a new value returns the same fake, and the proxy sends the new value from then o
 for tokens this machine refreshes, such as OAuth access tokens, so that files a sandbox
 already read keep working. Names are per extension.
 
+A reload of the extensions, such as after a change to the settings, keeps the secrets an
+extension gave when it loads again with the `secrets` permission, so sandboxes that hold
+its fakes keep working while it learns their values again. A secret it gives again while
+loading takes the new value.
+
 ```lua
 local fake = term.secret{ value = os.getenv("NPM_TOKEN"), hosts = { "registry.npmjs.org" } }
 term.sandbox{ vars = { NPM_TOKEN = fake } }
