@@ -62,6 +62,16 @@ tests in `crates/cmdterm/src/ext` load them. `scriptschnell-term-remote image al
 
 Test single crates with `-p`.
 
+Before you hand off a change, clippy must pass for Linux and for Windows. CI runs
+both with `-D warnings`, and code behind `#[cfg(unix)]` leaves dead code on Windows
+that only the Windows run reports. The `x86_64-pc-windows-gnu` target is enough to
+check it from Linux:
+
+```sh
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+```
+
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
