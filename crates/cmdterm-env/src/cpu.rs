@@ -452,11 +452,23 @@ fn operate(env: &Environment, script: &str, args: &[String], op: &str) -> Option
     run_sh(base, script, args)
 }
 
+/// Whether `list` is a core list such as `0-3,8`, the only form a server
+/// takes from a client.
+fn valid_cores(list: &str) -> bool {
+    list.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-'))
+}
+
 /// Runs a CPU operation on this machine, as [`answer`] describes.
 #[cfg(windows)]
 fn local(op: &str, args: &[String]) -> Option<String> {
     let number = |index: usize| args.get(index)?.parse::<u32>().ok();
     let cores = |index: usize| args.get(index).map(|list| parse_list(list));
+    if matches!(op, "share" | "scope")
+        && (!(2..=3).contains(&args.len()) || args.get(2).is_some_and(|list| !valid_cores(list)))
+    {
+        return None;
+    }
     match op {
         "topology" => windows::topology().map(|topology| topology.to_text()),
         "share" => {
@@ -477,10 +489,6 @@ fn local(op: &str, args: &[String]) -> Option<String> {
 /// Runs a CPU operation on this machine, as [`answer`] describes.
 #[cfg(not(windows))]
 fn local(op: &str, args: &[String]) -> Option<String> {
-    let valid_cores = |list: &str| {
-        list.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-'))
-    };
     let valid_unit = |unit: &str| {
         unit.strip_prefix("scriptschnell-term-")
             .and_then(|rest| rest.strip_suffix(".scope"))

@@ -255,12 +255,18 @@ impl Log {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.written_count = 0;
-        if let Some(file) = &self.file
-            && file.set_len(0).is_ok()
-        {
-            self.size = 0;
-        }
+        // A file opened for appending only can't be truncated on Windows,
+        // so a second handle truncates it. Appends go to the new end.
         if let Some(path) = &self.path {
+            if self.file.is_some()
+                && OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(path)
+                    .is_ok()
+            {
+                self.size = 0;
+            }
             let _ = std::fs::remove_file(path.with_extension("log.1"));
         }
     }

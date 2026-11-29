@@ -1034,7 +1034,7 @@ mod tests {
         let pct = process_command_line(OsStr::new(r"C:\100%\tool.cmd"), &[]).unwrap();
         assert_eq!(
             String::from_utf16_lossy(&pct[..pct.len() - 1]),
-            r#"cmd.exe /e:ON /v:OFF /d /c ""C:\100%%cd:~,%\tool.cmd""#
+            r#"cmd.exe /e:ON /v:OFF /d /c ""C:\100%%cd:~,%\tool.cmd"""#
         );
     }
 

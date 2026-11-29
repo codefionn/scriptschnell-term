@@ -8,6 +8,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Clearing the log on Windows now empties the log file too, so the cleared entries
+  no longer come back at the next start.
+- Windows servers now refuse a `cmdterm-remote:cpu` share or scope request with the
+  wrong number of arguments or a core list holding anything but digits, commas and
+  dashes, as Linux servers already did.
 - `gh` in sandboxes no longer fails with `401 Bad credentials` after the extensions
   reload, such as when you allow a settings change an agent suggested. A reload now
   keeps the secrets of every extension that loads again with the `secrets` permission,
