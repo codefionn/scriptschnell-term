@@ -90,6 +90,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Ctrl+Shift+C and Ctrl+Shift+V copy and paste in terminals again on Wayland
+  compositors that report a held Shift only after the next key: the window now
+  tracks the Shift keys itself, as it already did for Ctrl, so the chords no longer
+  reach the shell as Ctrl+C and Ctrl+V.
 - Antigravity CLI's Google login works in sandboxes again: the default allowed hosts
   now include `oauth2.googleapis.com`, where the CLI exchanges and refreshes its OAuth
   token, so the login no longer fails with a 403 from the sandbox's proxy.

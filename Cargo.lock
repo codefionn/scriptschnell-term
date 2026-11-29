@@ -7166,7 +7166,7 @@ dependencies = [
 [[package]]
 name = "schnellui"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#e8d7d81fc3268192bdfc821e82a04114b59ed394"
+source = "git+https://github.com/codefionn/schnellui#0e0191c5645bca6ae6a2b656486baacddda424b4"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_winit",
@@ -7205,7 +7205,7 @@ dependencies = [
 [[package]]
 name = "schnellui-icons-md"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#e8d7d81fc3268192bdfc821e82a04114b59ed394"
+source = "git+https://github.com/codefionn/schnellui#0e0191c5645bca6ae6a2b656486baacddda424b4"
 dependencies = [
  "md-icons",
  "schnellui",
@@ -7214,7 +7214,7 @@ dependencies = [
 [[package]]
 name = "schnellui-macro"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#e8d7d81fc3268192bdfc821e82a04114b59ed394"
+source = "git+https://github.com/codefionn/schnellui#0e0191c5645bca6ae6a2b656486baacddda424b4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7225,7 +7225,7 @@ dependencies = [
 [[package]]
 name = "schnellui-servo"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#e8d7d81fc3268192bdfc821e82a04114b59ed394"
+source = "git+https://github.com/codefionn/schnellui#0e0191c5645bca6ae6a2b656486baacddda424b4"
 dependencies = [
  "cookie 0.18.3",
  "dpi",
@@ -7240,7 +7240,7 @@ dependencies = [
 [[package]]
 name = "schnellui-view-parser"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#e8d7d81fc3268192bdfc821e82a04114b59ed394"
+source = "git+https://github.com/codefionn/schnellui#0e0191c5645bca6ae6a2b656486baacddda424b4"
 dependencies = [
  "proc-macro2",
  "quote",
