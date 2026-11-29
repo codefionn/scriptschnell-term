@@ -338,7 +338,7 @@ impl NetworkProxy {
 
     /// Sets the programs and files signing uses, in place of the ones
     /// git's configuration names.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_signers(&self, signers: sign::Signers) {
         if let Ok(mut current) = self.shared.signers.write() {
             *current = Some(signers);

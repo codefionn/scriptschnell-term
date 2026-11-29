@@ -62,6 +62,7 @@ pub(crate) const END: u8 = b'.';
 pub(crate) const MAX_INPUT: usize = 16 << 20;
 
 /// The largest key, allowed signers or revocation file the bridge sends.
+#[cfg(unix)]
 pub(crate) const MAX_FILE: u64 = 1 << 20;
 
 /// The start of the name git gives the file of a literal ssh key
@@ -167,6 +168,7 @@ impl Request {
     }
 
     /// The request head, with the `Proxy-Authorization` value `auth`.
+    #[cfg(any(unix, test))]
     pub(crate) fn head(&self, auth: Option<&str>) -> String {
         let mut head = format!("{METHOD} {} HTTP/1.1\r\n", self.format.name());
         let mut header = |name: &str, value: &str| {
