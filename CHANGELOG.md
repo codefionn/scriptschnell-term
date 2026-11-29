@@ -6,6 +6,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-11-29
+
 ### Added
 
 - Antigravity CLI sessions in a panel resume after the app restarts and join the
@@ -423,7 +425,8 @@ Initial release.
 - Self-updates from GitHub releases and the codefionn.eu mirror, with signed release
   manifests.
 
-[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.5
 [0.1.4]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.4
 [0.1.3]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.3
 [0.1.2]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.2
