@@ -4782,7 +4782,12 @@ fn agents_start_agents_in_other_projects_through_the_control_socket() {
         ws.borrow().snapshots.contains_key(&app_id)
     });
     // The other project's repository has not loaded, as after a restart.
+    // The VCS worker drops a snapshot equal to the one it sent last, so the
+    // repository changes too: after a restart the worker has sent none.
     ws.borrow_mut().snapshots.remove(&api_id);
+    std::fs::write(api.join("NOTES"), "notes\n").unwrap();
+    git(&api, &["add", "NOTES"]);
+    git(&api, &["commit", "-qm", "notes"]);
     ws.borrow_mut().launches_allowed.push(app_id);
     let control = ws.borrow_mut().control().unwrap();
     let token = control.register(crate::control::Terminal {
