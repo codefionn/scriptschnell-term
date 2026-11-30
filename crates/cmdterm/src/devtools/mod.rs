@@ -70,10 +70,22 @@ pub(crate) fn text_through_proxy(
     text
 }
 
+/// Whether a browser that `choice` accepts is installed where the app
+/// looks for one.
+pub fn installed(choice: Choice) -> bool {
+    launch::resolve(&Config {
+        browser: choice,
+        executable: None,
+        headless: true,
+        profile_dir: std::path::PathBuf::new(),
+    })
+    .is_ok()
+}
+
 /// Which browser the settings ask for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Choice {
-    /// Chrome or Chromium when installed, else Firefox.
+    /// Chrome, Chromium or Edge when installed, else Firefox.
     #[default]
     Auto,
     Chrome,
@@ -83,7 +95,8 @@ pub enum Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub browser: Choice,
-    /// The browser's executable; `None` looks on `PATH`.
+    /// The browser's executable; `None` looks on `PATH` and where browsers
+    /// install themselves.
     pub executable: Option<std::path::PathBuf>,
     /// Runs without a window of its own; the panels show it.
     pub headless: bool,

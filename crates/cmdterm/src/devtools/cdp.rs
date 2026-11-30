@@ -1,7 +1,8 @@
 //! Chrome over the DevTools protocol, on the pipe of
 //! `--remote-debugging-pipe`: the browser reads commands from its fd 3 and
-//! writes answers and events to its fd 4, each message ended by a NUL byte.
-//! No port is opened, so no other process can drive this browser.
+//! writes answers and events to its fd 4 (on Windows, from and to the pipe
+//! handles of `--remote-debugging-io-pipes`), each message ended by a NUL
+//! byte. No port is opened, so no other process can drive this browser.
 //!
 //! One browser-level connection carries every tab: `Target.attachToTarget`
 //! with `flatten` gives each tab a session id that later commands name.
@@ -54,7 +55,8 @@ struct ProxyAuth {
 }
 
 impl Cdp {
-    /// Talks to the browser on `input` (its fd 3) and `output` (its fd 4).
+    /// Talks to the browser on `input` (its fd 3) and `output` (its fd 4),
+    /// or the Windows pipe handles that stand in for them.
     pub fn start(
         input: impl Write + Send + 'static,
         output: impl Read + Send + 'static,

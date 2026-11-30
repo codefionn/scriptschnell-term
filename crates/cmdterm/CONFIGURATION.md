@@ -773,9 +773,12 @@ agent used last and passes your clicks and keys to it. Agents drive the browser 
 MCP tools (see Debug browser tools below). It starts when a panel shows it or an agent
 first uses it, and stops when the app quits.
 
-- `debug_browser.browser`: `auto`, the default, starts Chrome or Chromium when one is on
-  `PATH` (or in `/Applications` on macOS), else Firefox. `chrome` and `firefox` pick one.
-- `debug_browser.executable`: the browser's program, for one that is not on `PATH`.
+- `debug_browser.browser`: `auto`, the default, starts Chrome, Chromium or Edge, in that
+  order, else Firefox. It looks on `PATH`, then in `/Applications` on macOS, and on Windows
+  under the `App Paths` that installers register and in `%LOCALAPPDATA%`,
+  `%ProgramFiles%` and `%ProgramFiles(x86)%`. `chrome` (any of the three) and `firefox`
+  pick one.
+- `debug_browser.executable`: the browser's program, for one the app does not find.
 - `debug_browser.headless`: on by default; the browser has no window and the panels show
   it. Turn it off to get the browser's own window as well.
 - `debug_browser.agents`: whose agents may use the tools. `local`, the default: terminals
@@ -783,8 +786,9 @@ first uses it, and stops when the app quits.
   machines and VMs. `off`: none.
 
 The browser has profiles of its own in `debug-browser/` of the cache directory, never
-yours. Chrome talks to the app over a pipe (`--remote-debugging-pipe`), so no other
-program can drive it. Firefox has no pipe: its WebDriver BiDi port listens on loopback,
+yours. Chrome and Edge talk to the app over a pipe (`--remote-debugging-pipe`; on Windows
+two pipe handles they inherit, named in `--remote-debugging-io-pipes`), so no other
+program can drive them. Firefox has no pipe: its WebDriver BiDi port listens on loopback,
 where other programs of this machine could reach it while it runs.
 
 The browser runs on this machine, outside every sandbox and container. An agent in a

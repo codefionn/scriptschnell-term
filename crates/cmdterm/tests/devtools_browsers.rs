@@ -1,8 +1,8 @@
 //! Drives the installed browsers through the MCP tools. Skips a browser
-//! that is not installed.
+//! that is not installed where the app looks for one.
 
 use cmdterm::devtools::mcp::{Caller, handle};
-use cmdterm::devtools::{Choice, Config, hub};
+use cmdterm::devtools::{Choice, Config, hub, installed};
 use serde_json::{Value, json};
 
 const PAGE: &str = "data:text/html,<title>Form</title><h1>Hello</h1>\
@@ -98,20 +98,10 @@ fn drive(choice: Choice) {
 
 #[test]
 fn chrome_and_firefox_answer_the_tools() {
-    if which("chromium")
-        .or_else(|| which("google-chrome"))
-        .is_some()
-    {
+    if installed(Choice::Chrome) {
         drive(Choice::Chrome);
     }
-    if which("firefox").is_some() {
+    if installed(Choice::Firefox) {
         drive(Choice::Firefox);
     }
-}
-
-fn which(name: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
 }

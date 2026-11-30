@@ -49,6 +49,8 @@ mod seatbelt;
 mod shells;
 mod trust;
 #[cfg(windows)]
+pub mod win32;
+#[cfg(windows)]
 mod windows_sandbox;
 // The Windows job's UI limits, tested on every platform.
 #[cfg(all(test, not(windows)))]

@@ -27,6 +27,13 @@ All notable changes to scriptschnell-term are in this file. The format is
   keeps the secrets of every extension that loads again with the `secrets` permission,
   so the proxy still swaps the fakes sandboxes hold, and the `forge-clis` extension
   asks `gh auth token` again right away instead of at the next worktree switch.
+- The debug browser and its MCP tools now work on Windows. The app finds Chrome,
+  Chromium and Edge in their install folders and under the `App Paths` installers
+  register, not only on `PATH`, and talks to them over two pipe handles they inherit
+  (`--remote-debugging-io-pipes`), so no port opens. Before, every tool failed with
+  `found neither Chrome, Chromium nor Firefox`, and naming the browser in
+  `debug_browser.executable` did not help either. Edge is also tried on Linux and
+  macOS when neither Chrome nor Chromium is installed.
 
 ## [0.1.5] - 2026-11-29
 

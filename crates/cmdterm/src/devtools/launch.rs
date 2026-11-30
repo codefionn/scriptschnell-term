@@ -19,19 +19,63 @@ const STARTUP: Duration = Duration::from_secs(30);
 /// Lines of the browser's stderr kept for error messages.
 const KEPT_LINES: usize = 12;
 
-const CHROME_NAMES: [&str; 5] = [
-    "google-chrome-stable",
-    "google-chrome",
-    "chromium",
-    "chromium-browser",
-    "chrome",
+/// The Chromium browsers in the order `auto` and `chrome` try them: each
+/// one's names on `PATH`, then where it installs itself.
+#[cfg(not(windows))]
+const CHROMES: [Program; 2] = [
+    Program {
+        names: &[
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "chrome",
+        ],
+        apps: &[
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ],
+    },
+    Program {
+        names: &["microsoft-edge-stable", "microsoft-edge"],
+        apps: &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+    },
 ];
-const CHROME_APPS: [&str; 2] = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+#[cfg(not(windows))]
+const FIREFOX: Program = Program {
+    names: &["firefox"],
+    apps: &["/Applications/Firefox.app/Contents/MacOS/firefox"],
+};
+
+/// On Windows, `apps` are relative to the folders programs install into
+/// (see [`install_dirs`]), and the names are also looked up under the
+/// `App Paths` that installers register.
+#[cfg(windows)]
+const CHROMES: [Program; 3] = [
+    Program {
+        names: &["chrome.exe"],
+        apps: &[r"Google\Chrome\Application\chrome.exe"],
+    },
+    Program {
+        names: &["chromium.exe"],
+        apps: &[r"Chromium\Application\chrome.exe"],
+    },
+    Program {
+        names: &["msedge.exe"],
+        apps: &[r"Microsoft\Edge\Application\msedge.exe"],
+    },
 ];
-const FIREFOX_NAMES: [&str; 1] = ["firefox"];
-const FIREFOX_APPS: [&str; 1] = ["/Applications/Firefox.app/Contents/MacOS/firefox"];
+#[cfg(windows)]
+const FIREFOX: Program = Program {
+    names: &["firefox.exe"],
+    apps: &[r"Mozilla Firefox\firefox.exe", r"Firefox\firefox.exe"],
+};
+
+/// A browser's executable names and install locations.
+struct Program {
+    names: &'static [&'static str],
+    apps: &'static [&'static str],
+}
 
 /// Prefs for the Firefox profile: no first-run pages, no telemetry, no
 /// prompts, and WebDriver BiDi only.
@@ -51,25 +95,67 @@ pub struct Launched {
     pub child: Child,
 }
 
-/// The executable on `PATH` named one of `names`, else the first of `apps`
-/// that exists.
-fn find(names: &[&str], apps: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+/// The executable on `PATH` named one of `program`'s names, else the first
+/// of its install locations that exists.
+fn find(program: &Program) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
-        for name in names {
+        for name in program.names {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-    apps.iter().map(PathBuf::from).find(|app| app.is_file())
+    installed(program)
+}
+
+#[cfg(not(windows))]
+fn installed(program: &Program) -> Option<PathBuf> {
+    program
+        .apps
+        .iter()
+        .map(PathBuf::from)
+        .find(|app| app.is_file())
+}
+
+#[cfg(windows)]
+fn installed(program: &Program) -> Option<PathBuf> {
+    program
+        .names
+        .iter()
+        .find_map(|name| cmdterm_env::win32::app_path(name))
+        .or_else(|| {
+            install_dirs()
+                .flat_map(|dir| program.apps.iter().map(move |app| dir.join(app)))
+                .find(|app| app.is_file())
+        })
+}
+
+/// The folders Windows programs install into: the user's own first, as
+/// Chrome does without administrator rights, then the machine's.
+#[cfg(windows)]
+fn install_dirs() -> impl Iterator<Item = PathBuf> {
+    [
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramW6432",
+        "ProgramFiles(x86)",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
 }
 
 /// The browser `config` names and its executable.
 pub fn resolve(config: &Config) -> Result<(Kind, PathBuf), String> {
-    let chrome = || find(&CHROME_NAMES, &CHROME_APPS).map(|path| (Kind::Chrome, path));
-    let firefox = || find(&FIREFOX_NAMES, &FIREFOX_APPS).map(|path| (Kind::Firefox, path));
+    let chrome = || {
+        CHROMES
+            .iter()
+            .find_map(find)
+            .map(|path| (Kind::Chrome, path))
+    };
+    let firefox = || find(&FIREFOX).map(|path| (Kind::Firefox, path));
     if let Some(executable) = &config.executable {
         let kind = match config.browser {
             Choice::Chrome => Kind::Chrome,
@@ -95,8 +181,8 @@ pub fn resolve(config: &Config) -> Result<(Kind, PathBuf), String> {
     };
     found.ok_or_else(|| {
         match config.browser {
-            Choice::Auto => "found neither Chrome, Chromium nor Firefox",
-            Choice::Chrome => "found neither Chrome nor Chromium",
+            Choice::Auto => "found neither Chrome, Chromium, Edge nor Firefox",
+            Choice::Chrome => "found neither Chrome, Chromium nor Edge",
             Choice::Firefox => "found no Firefox",
         }
         .to_owned()
@@ -159,46 +245,31 @@ fn failed(what: String, kept: &Mutex<Vec<String>>, drained: &mpsc::Receiver<()>)
     }
 }
 
-/// Starts Chrome with the DevTools protocol on its fd 3 and 4. `sh` moves
-/// our stdin and stdout pipes there, so no file descriptor juggling is
-/// needed here.
+/// Starts Chrome with the DevTools protocol on a pipe of its own, see
+/// [`spawn_chrome`].
 fn chrome(
     executable: &Path,
     profile: &Path,
     headless: bool,
     sink: Arc<Sink>,
 ) -> Result<Launched, String> {
-    let mut command = Environment::Local
-        .command("sh")
-        .arg("-c")
-        .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
-        .arg(executable)
-        .arg("--remote-debugging-pipe")
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-sync",
-            "--disable-features=Translate,MediaRouter",
-            "--password-store=basic",
-            "--use-mock-keychain",
-            "--window-size=1280,800",
-        ]);
+    let mut args = vec![
+        format!("--user-data-dir={}", profile.display()),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-sync".to_owned(),
+        "--disable-features=Translate,MediaRouter".to_owned(),
+        "--password-store=basic".to_owned(),
+        "--use-mock-keychain".to_owned(),
+        "--window-size=1280,800".to_owned(),
+    ];
     if headless {
-        command = command.arg("--headless=new");
+        args.push("--headless=new".to_owned());
     }
-    let mut child = command
-        .arg("about:blank")
-        .to_std()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let (mut child, input, output) = spawn_chrome(executable, &args)
         .map_err(|e| format!("cannot start {}: {e}", executable.display()))?;
     let kept = Arc::new(Mutex::new(Vec::new()));
     let drained = drain(child.stderr.take().expect("piped"), kept.clone(), None);
-    let input = child.stdin.take().expect("piped");
-    let output = child.stdout.take().expect("piped");
     match Cdp::start(input, output, sink) {
         Ok(cdp) => Ok(Launched {
             driver: Arc::new(cdp),
@@ -214,6 +285,67 @@ fn chrome(
             ))
         }
     }
+}
+
+/// Chrome reads the DevTools protocol from its fd 3 and writes it to its
+/// fd 4. `sh` moves our stdin and stdout pipes there, so no file descriptor
+/// juggling is needed here. Returns the child with its stderr piped, and the
+/// pipe to Chrome and the pipe from it.
+#[cfg(not(windows))]
+fn spawn_chrome(
+    executable: &Path,
+    args: &[String],
+) -> std::io::Result<(
+    Child,
+    impl std::io::Write + Send + 'static,
+    impl std::io::Read + Send + 'static,
+)> {
+    let mut child = Environment::Local
+        .command("sh")
+        .arg("-c")
+        .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
+        .arg(executable)
+        .arg("--remote-debugging-pipe")
+        .args(args)
+        .arg("about:blank")
+        .to_std()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let input = child.stdin.take().expect("piped");
+    let output = child.stdout.take().expect("piped");
+    Ok((child, input, output))
+}
+
+/// Windows has no fd 3 and 4 to hand a child: Chrome inherits two pipe
+/// handles instead and finds them in `--remote-debugging-io-pipes`. Like
+/// the fds elsewhere, only this process holds the other ends.
+#[cfg(windows)]
+fn spawn_chrome(
+    executable: &Path,
+    args: &[String],
+) -> std::io::Result<(
+    Child,
+    impl std::io::Write + Send + 'static,
+    impl std::io::Read + Send + 'static,
+)> {
+    let mut command = Environment::Local
+        .command(executable.as_os_str())
+        .arg("--remote-debugging-pipe")
+        .args(args)
+        .to_std();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (child, pipes) =
+        cmdterm_env::win32::spawn_with_pipes(&mut command, |command, read, write| {
+            command
+                .arg(format!("--remote-debugging-io-pipes={read},{write}"))
+                .arg("about:blank");
+        })?;
+    Ok((child, pipes.to_child, pipes.from_child))
 }
 
 /// Starts Firefox with WebDriver BiDi on a free loopback port and connects
@@ -285,7 +417,7 @@ fn firefox(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
