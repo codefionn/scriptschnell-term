@@ -1301,7 +1301,9 @@ suggests a host; `control worktree feature/x --prompt 'fix the test' claude` ask
 worktree with Claude Code in it, started with that prompt. `--from REV` starts a new
 branch at REV, `control worktree --detach --from v2.1 claude` checks out a revision
 without a branch, and `control agents --worktree feature/x codex` starts agents in an
-existing worktree.
+existing worktree. `--project api` on either starts them in another project of the app,
+named by its name, its main worktree's root or its id; without `--worktree`, `agents`
+then opens the worktree that project shows.
 
 The agent hooks tell the terminal their state with OSC 1337 SetUserVar, written to the
 terminal. A hook that finds no terminal, as Claude Code's hooks on Windows, where Git's
@@ -1314,6 +1316,9 @@ ask from the same project. "Allow in this session" holds until the app quits. "A
 allow in this project" is saved in `state.json` (`allows_launches`). Settings, Project,
 Allowed has the switch for it, and Settings, Extensions, scriptschnell-term lists it under
 "Always allowed", where Remove takes it back.
+Neither covers an ask to start agents in another project: that dialog says so and
+offers only Deny and Allow. The app shows that project first and creates the worktree
+once its repository loaded.
 
 ### Debug browser tools
 
@@ -1475,8 +1480,8 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `GET /extensions/NAME/staged` | What this terminal staged for `NAME` |
 | `POST /extensions/NAME/discard` | Drop it |
 | `POST /extensions/NAME/apply` | Ask the user; returns `{"applied": true, "extension": {...}}`, or 403 when denied, 408 after ten minutes without an answer, 400 for a `manifest.toml` that does not parse |
-| `POST /worktrees` | Body `{"branch": "feature/x", "agents": [...]}` or `{"detach": true, "agents": [...]}`, each with optional `"from"` and `"name"`: ask the user, create a worktree in this terminal's project next to the main one, switch to it and start the agents. `branch` is checked out when it exists and created at `from` when missing; `detach` checks out `from` without a branch. `from` is a revision: for git a branch, tag, commit or `origin/main`, for Mercurial a revision or revset, of which the first match counts, for jj a revset, of which the newest match counts. It defaults to the main worktree's revision and is refused for a branch that exists. In Mercurial a new branch is a bookmark and a detached worktree has no active bookmark. In jj a new branch is a bookmark on the new workspace's working-copy commit, which sits on `from`. `name` names the directory, `<repo>-NAME`; it defaults to the branch with `-` for `/`, else to `from`. Returns `{"worktree": PATH, "vcs": "git", "mercurial" or "jujutsu", "agents": [...]}` once the worktree exists, 403 when denied, 500 when the VCS fails |
-| `POST /agents` | Body `{"worktree": WORKTREE, "agents": [...]}`: ask the user, switch to that worktree of the project (default: this terminal's) and start the agents. `WORKTREE` is an absolute path, the branch checked out there or the directory's name. Returns like `POST /worktrees`, 500 for a worktree the project does not have |
+| `POST /worktrees` | Body `{"branch": "feature/x", "agents": [...]}` or `{"detach": true, "agents": [...]}`, each with optional `"from"` and `"name"`: ask the user, create a worktree in this terminal's project next to the main one, switch to it and start the agents. `"project"` (a name, a main worktree's root or an id) puts the worktree in another project of the app instead; an unknown one returns 500 with the list of projects. `branch` is checked out when it exists and created at `from` when missing; `detach` checks out `from` without a branch. `from` is a revision: for git a branch, tag, commit or `origin/main`, for Mercurial a revision or revset, of which the first match counts, for jj a revset, of which the newest match counts. It defaults to the main worktree's revision and is refused for a branch that exists. In Mercurial a new branch is a bookmark and a detached worktree has no active bookmark. In jj a new branch is a bookmark on the new workspace's working-copy commit, which sits on `from`. `name` names the directory, `<repo>-NAME`; it defaults to the branch with `-` for `/`, else to `from`. Returns `{"project": NAME, "project_id": ID, "worktree": PATH, "vcs": "git", "mercurial" or "jujutsu", "agents": [...]}` once the worktree exists, 403 when denied, 500 when the VCS fails |
+| `POST /agents` | Body `{"worktree": WORKTREE, "agents": [...]}`: ask the user, switch to that worktree of the project (default: this terminal's) and start the agents. `"project"` names another project as for `POST /worktrees`; without `"worktree"` that project's shown worktree opens. `WORKTREE` is an absolute path, the branch checked out there or the directory's name. Returns like `POST /worktrees`, 500 for a worktree the project does not have |
 | `GET /agents` | The agents, as a list of `id`, `aux_id`, `agent`, `note`, `joined`, `you`, `state` (`busy`, `idle`, `input`, `permission`, `exited` or `unknown`), `active`, `message`, `project`, `worktree`, `machine`, `environment`, `seen_secs`, `inbox`, `holds`, `waits` and `capabilities` (what the agent can do: `state`, `session`, `resume`, `messages`, `prompt`, `paste`). `?scope=worktree`, `project` or `all` (default), `&worktree=PATH` or `&project=NAME` for another one, `&format=text` for lines. Lists the agents that joined and terminals whose hooks report a state |
 | `GET /agents/self` | This terminal's entry |
 | `PUT /agents/self` | Body `{"agent": "claude", "id": "SESSION", "note": "..."}`, each optional: join the list or change what it shows. An extension agent without `messages` in its `supports` is refused. `?format=id` returns only the given id |

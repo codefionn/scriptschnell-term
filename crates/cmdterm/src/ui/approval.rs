@@ -262,14 +262,55 @@ impl Workspace {
             control.finish(id, Outcome::Denied);
             return;
         }
-        let Some(project) = launch.terminal.project_id else {
-            control.finish(
-                id,
-                Outcome::Failed("the terminal belongs to no project".into()),
-            );
-            return;
+        let project = match self.launch_project(&launch) {
+            Ok(project) => project,
+            Err(message) => {
+                control.finish(id, Outcome::Failed(message));
+                return;
+            }
         };
+        self.proceed_launch(&control, project, launch);
+    }
+
+    /// Carries out allowed launch `launch` in project `project`. Only the
+    /// shown project's repository is polled, so a launch into another one
+    /// that needs its worktrees shows that project first and goes on once
+    /// its repository loaded ([`Self::resume_launches`]).
+    fn proceed_launch(
+        &self,
+        control: &crate::control::Control,
+        project: u64,
+        launch: crate::control::Launch,
+    ) {
+        let (global, loaded, root, shown) = {
+            let inner = self.borrow();
+            let Some(state) = inner.state.project(project) else {
+                drop(inner);
+                control.finish(launch.id, Outcome::Failed("the project is gone".into()));
+                return;
+            };
+            (
+                state.is_global(),
+                inner.snapshots.contains_key(&project),
+                state.root.clone(),
+                state.current_worktree().to_path_buf(),
+            )
+        };
+        let needs_worktrees = match &launch.target {
+            Target::New { .. } => true,
+            Target::Existing(worktree) => Path::new(worktree) != root,
+            Target::Shown => false,
+        };
+        if needs_worktrees && !global && !loaded {
+            self.borrow_mut().unloaded_launches.push((project, launch));
+            self.select_project(project);
+            return;
+        }
         match launch.target.clone() {
+            Target::New { .. } if global => {
+                let message = "the project is a global session without a repository";
+                control.finish(launch.id, Outcome::Failed(message.into()));
+            }
             Target::New { branch, from, name } => {
                 self.borrow_mut().launches.push((project, launch));
                 let added = self.add_worktree_in(
@@ -285,13 +326,83 @@ impl Workspace {
             Target::Existing(worktree) => {
                 let Some(path) = self.find_worktree(project, &worktree) else {
                     let message = format!("{worktree} names no worktree of the project");
-                    control.finish(id, Outcome::Failed(message));
+                    control.finish(launch.id, Outcome::Failed(message));
                     return;
                 };
                 self.activate_worktree(project, &path);
-                self.start_agents(&control, launch, &path);
+                self.start_agents(control, project, launch, &path);
+            }
+            Target::Shown => {
+                let path = if launch.terminal.project_id == Some(project) {
+                    launch.terminal.worktree.clone()
+                } else {
+                    shown
+                };
+                self.activate_worktree(project, &path);
+                self.start_agents(control, project, launch, &path);
             }
         }
+    }
+
+    /// Goes on with the allowed launches into project `project` that
+    /// waited for its repository, now that a snapshot of it arrived.
+    pub(crate) fn resume_launches(&self, project: u64) {
+        let waiting = {
+            let mut inner = self.borrow_mut();
+            if !inner.unloaded_launches.iter().any(|(p, _)| *p == project) {
+                return;
+            }
+            let (waiting, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.unloaded_launches)
+                .into_iter()
+                .partition(|(p, _)| *p == project);
+            inner.unloaded_launches = rest;
+            waiting
+        };
+        let Some(control) = self.borrow().running_control() else {
+            return;
+        };
+        for (_, launch) in waiting {
+            self.proceed_launch(&control, project, launch);
+        }
+    }
+
+    /// Ends the launches waiting for project `project`'s repository, which
+    /// could not be read.
+    pub(crate) fn fail_unloaded_launches(&self, project: u64, message: &str) {
+        let waiting: Vec<_> = {
+            let mut inner = self.borrow_mut();
+            let (waiting, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.unloaded_launches)
+                .into_iter()
+                .partition(|(p, _)| *p == project);
+            inner.unloaded_launches = rest;
+            waiting
+        };
+        if let Some(control) = self.borrow().running_control() {
+            for (_, launch) in waiting {
+                control.finish(launch.id, Outcome::Failed(message.to_owned()));
+            }
+        }
+    }
+
+    /// The project launch `launch` starts its agents in: the one its
+    /// `project` names, by id, main worktree root or name, else the
+    /// terminal's own.
+    pub(crate) fn launch_project(&self, launch: &crate::control::Launch) -> Result<u64, String> {
+        let inner = self.borrow();
+        let Some(named) = launch.project.as_deref() else {
+            return launch
+                .terminal
+                .project_id
+                .ok_or_else(|| "the terminal belongs to no project".to_owned());
+        };
+        find_project(&inner.state.projects, named)
+    }
+
+    /// Whether launch `launch` asks to start agents outside its terminal's
+    /// project. Allowing a project's launches for the session or for good
+    /// never covers those.
+    pub(crate) fn launch_crosses_projects(&self, launch: &crate::control::Launch) -> bool {
+        launch.project.is_some() && self.launch_project(launch).ok() != launch.terminal.project_id
     }
 
     /// Allows launch `id`, and every later one from the same project:
@@ -299,6 +410,7 @@ impl Workspace {
     pub fn allow_launches(&self, id: u64, for_good: bool) {
         let project = (self.pending_launches().into_iter())
             .find(|launch| launch.id == id)
+            .filter(|launch| !self.launch_crosses_projects(launch))
             .and_then(|launch| launch.terminal.project_id);
         if let Some(project) = project {
             let mut inner = self.borrow_mut();
@@ -333,11 +445,29 @@ impl Workspace {
     }
 
     /// Allows the waiting launches of projects that allowed them for this
-    /// session or for good.
+    /// session or for good, as long as they stay in that project. A launch
+    /// naming no project the app has ends without a question.
     pub(crate) fn allow_launches_without_asking(&self) {
+        let pending = self.pending_launches();
+        let unknown: Vec<(u64, String)> = (pending.iter())
+            .filter(|launch| launch.project.is_some())
+            .filter_map(|launch| Some((launch.id, self.launch_project(launch).err()?)))
+            .collect();
+        let control = (!unknown.is_empty())
+            .then(|| self.borrow().running_control())
+            .flatten();
+        if let Some(control) = control {
+            for (id, message) in unknown {
+                if control.take_launch(id).is_some() {
+                    self.borrow_mut().dirty.approval = true;
+                    control.finish(id, Outcome::Failed(message));
+                }
+            }
+        }
         let allowed: Vec<u64> = {
             let inner = self.borrow();
-            (self.pending_launches().into_iter())
+            (pending.into_iter())
+                .filter(|launch| !self.launch_crosses_projects(launch))
                 .filter(|launch| {
                     launch.terminal.project_id.is_some_and(|project| {
                         inner.launches_allowed.contains(&project)
@@ -387,7 +517,7 @@ impl Workspace {
             return;
         };
         for launch in waiting {
-            self.start_agents(&control, launch, path);
+            self.start_agents(&control, project, launch, path);
         }
     }
 
@@ -410,10 +540,12 @@ impl Workspace {
         waiting.into_iter().map(|(_, launch)| launch).collect()
     }
 
-    /// Opens one terminal per agent in the active worktree and reports it.
+    /// Opens one terminal per agent in the active worktree, `path` of
+    /// project `project`, and reports it.
     fn start_agents(
         &self,
         control: &crate::control::Control,
+        project: u64,
         launch: crate::control::Launch,
         path: &Path,
     ) {
@@ -430,15 +562,22 @@ impl Workspace {
             }
             started.push(agent.program());
         }
-        let vcs = launch.terminal.project_id.and_then(|project| {
+        let (vcs, name) = {
             let inner = self.borrow();
-            Some(inner.snapshots.get(&project)?.repo.kind)
-        });
+            (
+                (inner.snapshots.get(&project)).map(|snapshot| snapshot.repo.kind),
+                (inner.state.project(project)).map(|p| p.name.clone()),
+            )
+        };
         control.finish(
             launch.id,
-            Outcome::Applied(
-                serde_json::json!({ "worktree": path, "vcs": vcs, "agents": started }),
-            ),
+            Outcome::Applied(serde_json::json!({
+                "project": name,
+                "project_id": project,
+                "worktree": path,
+                "vcs": vcs,
+                "agents": started,
+            })),
         );
     }
 
@@ -786,13 +925,15 @@ fn launch(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     let width = content_width(viewport);
     let id = launch.id;
     let terminal = &launch.terminal;
+    let crosses = ws.launch_crosses_projects(&launch);
+    let target = (ws.launch_project(&launch).ok())
+        .and_then(|project| Some(ws.borrow().state.project(project)?.name.clone()))
+        .unwrap_or_else(|| terminal.project.clone());
     let (question, start) = match &launch.target {
         Target::New { branch, from, .. } => {
             let question = match branch {
-                Some(branch) => {
-                    (tr.control_new_worktree)(&truncate(branch, LONG), &terminal.project)
-                }
-                None => (tr.control_new_detached)(&terminal.project),
+                Some(branch) => (tr.control_new_worktree)(&truncate(branch, LONG), &target),
+                None => (tr.control_new_detached)(&target),
             };
             let start = from.as_deref().map_or_else(
                 || tr.control_worktree_from_main.to_owned(),
@@ -801,6 +942,11 @@ fn launch(ws: &Workspace, viewport: Size) -> Box<dyn View> {
             (question, Some(start))
         }
         Target::Existing(worktree) => ((tr.control_open_worktree)(&truncate(worktree, LONG)), None),
+        Target::Shown if crosses => ((tr.control_open_worktree)(&truncate(&target, LONG)), None),
+        Target::Shown => {
+            let worktree = terminal.worktree.to_string_lossy();
+            ((tr.control_open_worktree)(&truncate(&worktree, LONG)), None)
+        }
     };
     let worktree = terminal.worktree.to_string_lossy();
     let source = (tr.control_source)(&truncate(&worktree, LONG), &terminal.machine, terminal.kind);
@@ -819,20 +965,29 @@ fn launch(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     if let Some(start) = start {
         body = body.child(line(start));
     }
+    if crosses {
+        body = body.child(line((tr.control_other_project)(&truncate(&target, LONG))));
+    }
     let body = body
         .child(note(scheme, source))
         .child(agents)
         .child(note(scheme, tr.control_launch_note));
     let (allow, deny, dismiss) = (ws.clone(), ws.clone(), ws.clone());
     let (session, always) = (ws.clone(), ws.clone());
-    let footer = footer(
-        width,
+    // Allowing a project's launches covers only those that stay in it.
+    let lasting = if crosses {
+        Vec::new()
+    } else {
         vec![
             lasting_button(tr.control_allow_session, move || {
                 session.allow_launches(id, false)
             }),
             lasting_button(tr.approval_always, move || always.allow_launches(id, true)),
-        ],
+        ]
+    };
+    let footer = footer(
+        width,
+        lasting,
         refuse_button(tr.control_deny, move || deny.answer_launch(id, false)).with_ref(focus),
         allow_button(tr.approval_allow, move || allow.answer_launch(id, true)),
     );
@@ -840,6 +995,40 @@ fn launch(ws: &Workspace, viewport: Size) -> Box<dyn View> {
         dialog(tr.control_launch_dialog, scheme, width, body, footer)
             .on_dismiss(move || dismiss.answer_launch(id, false)),
     )
+}
+
+/// The project of `projects` that `named` names: its id in `state.json`,
+/// its main worktree's root or its name. The error lists the projects, so
+/// an agent can name one in the next try.
+fn find_project(projects: &[crate::state::Project], named: &str) -> Result<u64, String> {
+    let by_id = named.parse::<u64>().ok();
+    if let Some(project) = projects.iter().find(|p| Some(p.id) == by_id) {
+        return Ok(project.id);
+    }
+    let path = Path::new(named);
+    if path.is_absolute()
+        && let Some(project) = projects.iter().find(|p| p.root == path)
+    {
+        return Ok(project.id);
+    }
+    let listed = |projects: &mut dyn Iterator<Item = &crate::state::Project>| {
+        projects
+            .map(|p| format!("{} ({}, id {})", p.name, p.root.display(), p.id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut same = projects.iter().filter(|p| p.name == named);
+    match (same.next(), same.next()) {
+        (Some(project), None) => Ok(project.id),
+        (Some(_), Some(_)) => Err(format!(
+            "{named} names more than one project; name one by its root or id: {}",
+            listed(&mut projects.iter().filter(|p| p.name == named))
+        )),
+        _ => Err(format!(
+            "{named} names no project of the app; it has {}",
+            listed(&mut projects.iter())
+        )),
+    }
 }
 
 /// `arg` as a shell would need it, so the dialog shows what runs.

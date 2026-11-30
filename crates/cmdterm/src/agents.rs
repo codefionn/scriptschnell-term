@@ -390,15 +390,19 @@ Usage: control COMMAND [ARGS]
                         the answer and prints the extension's new status
   push NAME DIR         stage DIR as extension NAME (files missing from DIR
                         are removed) and apply
-  worktree (BRANCH|--detach) [--from REV] [--name NAME] [--prompt TEXT [--paste]] [AGENT...]
+  worktree (BRANCH|--detach) [--project PROJECT] [--from REV] [--name NAME] [--prompt TEXT [--paste]] [AGENT...]
                         ask the user to create a worktree in this terminal's
                         project and start each AGENT there: BRANCH is checked
                         out, created at REV when missing; --detach checks out
                         REV without a branch (hg: bookmark). REV defaults to
                         the main worktree's revision, NAME to the branch
-  agents [--worktree PATH|BRANCH|NAME] [--prompt TEXT [--paste]] AGENT...
+  agents [--project PROJECT] [--worktree PATH|BRANCH|NAME] [--prompt TEXT [--paste]] AGENT...
                         ask the user to start each AGENT in an existing
-                        worktree of this project (default: this one)
+                        worktree of this project (default: this one; in
+                        another project the one it shows)
+                        PROJECT is another project of the app, by name, main
+                        worktree root or id; an unknown one fails with the
+                        list of projects
 
 Agents of all the app's terminals (none of these asks the user):
   join [--agent NAME] [--id ID] [--note TEXT]
@@ -593,6 +597,7 @@ case $command in
       case $command:$1 in
         *:--prompt) need 2 $#; prompt=$2; shift 2; continue ;;
         *:--paste) via=', "via": "paste"' ;;
+        *:--project) need 2 $#; fields="$fields\"project\": \"$(json "$2")\", "; shift 2; continue ;;
         worktree:--detach) detach=1 ;;
         worktree:--from) need 2 $#; fields="$fields\"from\": \"$(json "$2")\", "; shift 2; continue ;;
         worktree:--name) need 2 $#; fields="$fields\"name\": \"$(json "$2")\", "; shift 2; continue ;;

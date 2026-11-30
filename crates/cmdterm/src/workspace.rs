@@ -889,6 +889,9 @@ pub struct Inner {
     control_seen: u64,
     /// Allowed launches waiting for their new worktree, by project.
     pub(crate) launches: Vec<(u64, crate::control::Launch)>,
+    /// Allowed launches into another project, waiting for its repository
+    /// to load after the app showed it, by project.
+    pub(crate) unloaded_launches: Vec<(u64, crate::control::Launch)>,
     /// Projects whose launches pass without a question until the app quits,
     /// from the launch dialog's "Allow in this session".
     pub(crate) launches_allowed: Vec<u64>,
@@ -1107,6 +1110,7 @@ impl Workspace {
             control: None,
             control_seen: 0,
             launches: Vec::new(),
+            unloaded_launches: Vec::new(),
             launches_allowed: Vec::new(),
             forwarding: Arc::default(),
             debug_status_seen: 0,
@@ -3485,12 +3489,15 @@ impl Workspace {
                 }
                 // Change request pages may wait for this repository.
                 self.ask_waiting_discussions();
+                // So may launches of agents into this project.
+                self.resume_launches(project);
             }
             Reply::Error { project, message } => {
                 self.0.borrow_mut().errors.insert(project, message.clone());
                 if message.starts_with("could not add worktree") {
                     self.fail_launches(project, &message);
                 }
+                self.fail_unloaded_launches(project, &message);
                 self.notify(message);
             }
             Reply::WorktreeAdded { project, path } => {

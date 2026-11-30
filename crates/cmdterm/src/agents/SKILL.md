@@ -156,6 +156,8 @@ sh $control worktree fix/412 --from origin/main claude     # new branch from a r
 sh $control worktree --detach --from v2.1 --name v2.1-bisect codex   # no branch
 sh $control agents --worktree feature/x codex              # an existing worktree
 sh $control agents codex                                   # your current worktree
+sh $control worktree fix/9 --project api claude            # a worktree in another project
+sh $control agents --project api codex                     # the worktree it shows
 ```
 
 - In git, REV is any commit-ish. In Mercurial a new branch is a bookmark, a detached
@@ -165,6 +167,9 @@ sh $control agents codex                                   # your current worktr
   which VCS the project uses (`"vcs"`).
 - `--from` with a branch that exists fails; leave it out or pick a new branch name.
 - `--worktree` takes the worktree's path, its branch or its directory's name.
+- `--project` takes another project's name, its main worktree's root or its id; an
+  unknown one fails with the list of the app's projects. The user is always asked
+  about launches into another project, even where they allowed this project's.
 - `--name` names the directory, `<repo>-NAME`; it defaults to the branch.
 
 All of them wait for the user's answer and print the worktree's path. The app switches

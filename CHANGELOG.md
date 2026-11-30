@@ -6,6 +6,15 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Added
+
+- Agents can start worktrees and agents in another of the app's projects:
+  `control worktree` and `control agents` take `--project NAME` (a name, main worktree
+  root or id), and `POST /v1/worktrees` and `/v1/agents` take `"project"`. The dialog
+  always asks for these, even in a project that allowed its own launches, and the app
+  shows that project and waits for its repository to load before it creates the
+  worktree. An unknown project fails at once with the list of projects.
+
 ### Fixed
 
 - Clearing the log on Windows now empties the log file too, so the cleared entries

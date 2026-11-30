@@ -78,7 +78,7 @@ The agent integrations install a helper CLI at `~/.local/share/cmdterm/control` 
 - `control push NAME DIR`: stages and proposes a Lua extension update.
 - `control worktree feature/x --prompt 'fix the test' claude`: requests a new worktree
   with one or more agents started in it (`control agents --worktree ...` launches into an
-  existing worktree).
+  existing worktree, `--project NAME` into another project).
 - `control expose PORT`: exposes a port from a Linux sandbox to `127.0.0.1`.
 - `control expose-host HOST_PORT [PORT]`: the reverse, forwards a host port on
   `127.0.0.1` into the Linux sandbox, reachable there on its own `localhost`.

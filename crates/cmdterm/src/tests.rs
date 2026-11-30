@@ -4745,6 +4745,118 @@ fn launches_can_be_allowed_for_the_session_or_the_project() {
     assert_eq!(request.join().unwrap().0, 403);
 }
 
+/// An agent starts agents in another project: the dialog always asks,
+/// even where its own project allowed its launches, and Allow shows that
+/// project, waiting for its repository when it was not loaded.
+#[test]
+fn agents_start_agents_in_other_projects_through_the_control_socket() {
+    use crate::control::call;
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let app = repo(dir.path());
+    let api = dir.path().join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    git(&api, &["init", "-q"]);
+    std::fs::write(api.join("README"), "api\n").unwrap();
+    git(&api, &["add", "README"]);
+    git(&api, &["commit", "-qm", "init"]);
+    let api = cmdterm_env::canonicalize(&api).unwrap();
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &app);
+    add_project_and_wait(&ws, &api);
+    let (app_id, api_id, api_name) = {
+        let inner = ws.borrow();
+        let find = |root: &Path| {
+            inner
+                .state
+                .projects
+                .iter()
+                .find(|p| p.root == root)
+                .unwrap()
+        };
+        (find(&app).id, find(&api).id, find(&api).name.clone())
+    };
+    ws.select_project(app_id);
+    wait_until(|| {
+        ws.poll();
+        ws.borrow().snapshots.contains_key(&app_id)
+    });
+    // The other project's repository has not loaded, as after a restart.
+    ws.borrow_mut().snapshots.remove(&api_id);
+    ws.borrow_mut().launches_allowed.push(app_id);
+    let control = ws.borrow_mut().control().unwrap();
+    let token = control.register(crate::control::Terminal {
+        project_id: Some(app_id),
+        project: "app".into(),
+        worktree: app.clone(),
+        machine: "local".into(),
+        kind: "local",
+    });
+    let socket = control.socket().to_path_buf();
+    let post = |path: &'static str, body: String| {
+        let (socket, token) = (socket.clone(), token.clone());
+        std::thread::spawn(move || call(&socket, "POST", path, &token, body.as_bytes()))
+    };
+    let finish = |request: std::thread::JoinHandle<(u16, String)>| {
+        wait_until(|| {
+            ws.poll();
+            request.is_finished()
+        });
+        request.join().unwrap()
+    };
+
+    let request = post(
+        "/v1/worktrees",
+        format!(r#"{{"branch": "feature/z", "project": "{api_name}", "agents": ["codex"]}}"#),
+    );
+    wait_until(|| {
+        ws.poll();
+        ws.approval_is_open()
+    });
+    ws.take_dirty();
+    let mut view = crate::build_app(&ws, VIEWPORT);
+    view.frame();
+    let session = crate::i18n::EN.control_allow_session;
+    assert!(view.find_widget(Role::Button, Some(session)).is_none());
+    let allow = view
+        .find_widget(Role::Button, Some(crate::i18n::EN.approval_allow))
+        .unwrap();
+    view.dispatch_click(allow);
+    let (status, body) = finish(request);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("api-feature-z"), "{body}");
+    assert!(
+        body.contains(&format!(r#""project_id": {api_id}"#)),
+        "{body}"
+    );
+    assert_eq!(ws.borrow().state.active_project, Some(api_id));
+
+    // A project the app does not have ends at once, naming the ones it has.
+    let (status, body) = finish(post(
+        "/v1/agents",
+        r#"{"project": "nope", "agents": ["codex"]}"#.to_owned(),
+    ));
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains(&api_name), "{body}");
+
+    // `/agents` without a worktree opens the one the project shows.
+    ws.select_project(app_id);
+    let request = post(
+        "/v1/agents",
+        format!(r#"{{"project": {api_id}, "agents": ["codex"]}}"#),
+    );
+    wait_until(|| {
+        ws.poll();
+        ws.approval_is_open()
+    });
+    let launch = ws.borrow().pending_launch().unwrap();
+    ws.answer_launch(launch.id, true);
+    let (status, body) = finish(request);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("api-feature-z"), "{body}");
+    assert_eq!(ws.borrow().state.active_project, Some(api_id));
+}
+
 /// An agent suggests an allowed host; Allow puts it in the settings, on
 /// disk and in what the sandbox report shows.
 #[test]

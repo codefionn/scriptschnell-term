@@ -23,8 +23,9 @@
 //! applying with 403.
 //! `POST /v1/worktrees` and `POST /v1/agents` ask the same overlay to create
 //! a worktree in the terminal's project, or to open one of its worktrees,
-//! and to start coding agents in terminals there. On Allow the UI thread
-//! does it; the request returns once the worktree exists.
+//! and to start coding agents in terminals there. `"project"` names another
+//! of the app's projects instead. On Allow the UI thread does it; the
+//! request returns once the worktree exists.
 //!
 //! `GET /v1/sandbox` reports where the terminal runs and what its sandbox
 //! may reach, with the hosts the proxy refused lately, and `POST
@@ -187,6 +188,10 @@ pub struct Change {
 pub struct Launch {
     pub id: u64,
     pub terminal: Terminal,
+    /// Another project to start the agents in, as the request named it: its
+    /// id in `state.json`, its name or its main worktree's root. `None` is
+    /// the terminal's own project.
+    pub project: Option<String>,
     pub target: Target,
     /// Each agent with how it starts.
     pub agents: Vec<AgentStart>,
@@ -203,13 +208,16 @@ pub struct AgentStart {
     pub paste: Option<String>,
 }
 
-/// The worktree of the terminal's project that a [`Launch`] starts its
+/// The worktree of the launch's project that a [`Launch`] starts its
 /// agents in.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     /// An existing worktree: its absolute path, the branch checked out in
     /// it or its directory's name.
     Existing(String),
+    /// The terminal's own worktree, or in another project the worktree that
+    /// project shows.
+    Shown,
     /// A new worktree next to the main one. `branch` is checked out,
     /// created at `from` when missing; without it, the worktree is detached
     /// at `from`. `from` defaults to the main worktree's revision, `name`
@@ -889,14 +897,25 @@ impl Control {
 
     /// Queues a launch from `terminal` and waits for its outcome. `body` is
     /// what [`new_worktree`] reads for `/worktrees` or `{"worktree": ...}`
-    /// for `/agents`, both with `"agents"`.
+    /// for `/agents`, both with `"agents"` and an optional `"project"`.
     fn launch(&self, terminal: Terminal, body: &[u8], create: bool) -> Response {
         let body: Value = match serde_json::from_slice(body) {
             Ok(body) => body,
             Err(error) => return Response::error(400, &format!("body is not JSON: {error}")),
         };
-        if terminal.project_id.is_none() {
-            return Response::error(409, "this terminal belongs to no project");
+        let project = match &body["project"] {
+            // An id as `state.json` and `GET /v1/agents` show it.
+            Value::Number(id) => Some(id.to_string()),
+            _ => match text_field(&body, "project") {
+                Ok(project) => project,
+                Err(message) => return Response::error(400, &message),
+            },
+        };
+        if terminal.project_id.is_none() && project.is_none() {
+            return Response::error(
+                409,
+                "this terminal belongs to no project; name one with \"project\"",
+            );
         }
         let target = if create {
             match new_worktree(&body) {
@@ -906,7 +925,7 @@ impl Control {
         } else {
             match text_field(&body, "worktree") {
                 Ok(Some(worktree)) => Target::Existing(worktree),
-                Ok(None) => Target::Existing(terminal.worktree.to_string_lossy().into_owned()),
+                Ok(None) => Target::Shown,
                 Err(message) => return Response::error(400, &message),
             }
         };
@@ -923,6 +942,7 @@ impl Control {
         state.launches.push(Launch {
             id,
             terminal,
+            project,
             target,
             agents,
         });
@@ -3102,9 +3122,39 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(pending.project, None);
         control.take_launch(pending.id).unwrap();
         control.finish(pending.id, Outcome::Denied);
         assert_eq!(launch.join().unwrap().0, 403);
+
+        // Another project, by name or by id; `/agents` then opens the
+        // worktree that project shows.
+        for (body, named) in [
+            (r#"{"project": "api", "agents": ["claude"]}"#, "api"),
+            (r#"{"project": 7, "agents": ["claude"]}"#, "7"),
+        ] {
+            let launch = {
+                let (socket, token) = (socket.clone(), token.clone());
+                std::thread::spawn(move || {
+                    call(&socket, "POST", "/v1/agents", &token, body.as_bytes())
+                })
+            };
+            let pending = loop {
+                if let Some(pending) = control.pending_launch() {
+                    break pending;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(pending.project.as_deref(), Some(named));
+            assert_eq!(pending.target, Target::Shown);
+            control.take_launch(pending.id).unwrap();
+            control.finish(pending.id, Outcome::Denied);
+            assert_eq!(launch.join().unwrap().0, 403);
+        }
+        assert_eq!(
+            post("/v1/agents", r#"{"project": "", "agents": ["claude"]}"#).0,
+            400
+        );
     }
 
     #[test]

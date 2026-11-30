@@ -322,6 +322,9 @@ pub struct Strings {
     pub control_new_worktree: fn(&str, &str) -> String,
     pub control_open_worktree: fn(&str) -> String,
     pub control_new_detached: fn(&str) -> String,
+    /// Launch dialog line for agents started outside the asking terminal's
+    /// project.
+    pub control_other_project: fn(&str) -> String,
     pub control_worktree_from: fn(&str) -> String,
     pub control_worktree_from_main: &'static str,
     pub control_start_agent: fn(&str) -> String,
@@ -1828,6 +1831,9 @@ pub static EN: Strings = Strings {
     control_new_detached: |project| {
         format!("An agent wants to create a detached worktree in {project}")
     },
+    control_other_project: |project| {
+        format!("This starts agents in {project}, outside the agent's own project.")
+    },
     control_worktree_from: |revision| format!("starting at {revision}"),
     control_worktree_from_main: "starting at the main worktree's revision",
     control_start_agent: |command| format!("and start {command} there"),
@@ -3146,6 +3152,9 @@ pub static DE: Strings = Strings {
     control_open_worktree: |path| format!("Ein Agent möchte zu {path} wechseln"),
     control_new_detached: |project| {
         format!("Ein Agent möchte einen losgelösten Worktree in {project} anlegen")
+    },
+    control_other_project: |project| {
+        format!("Damit starten Agenten in {project}, außerhalb des eigenen Projekts des Agenten.")
     },
     control_worktree_from: |revision| format!("ab {revision}"),
     control_worktree_from_main: "ab der Revision des Haupt-Worktrees",
