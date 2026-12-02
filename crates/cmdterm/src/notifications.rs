@@ -1,17 +1,24 @@
 //! The notification center behind the bell in the rail's footer. It keeps
 //! the recent status bar notices, so they can be read after they expire,
 //! and what the update checks find: agent integrations an older
-//! scriptschnell-term installed, newer releases of agents installed with npm
-//! or mise, and newer releases of scriptschnell-term itself. Windows
-//! installs and AppImages install those releases, at once when
+//! scriptschnell-term installed, newer releases of agents installed with npm,
+//! mise, uv or Homebrew, and newer releases of scriptschnell-term itself.
+//! Windows installs and AppImages install those releases, at once when
 //! `auto_update` is on; other installations only tell the user.
+//!
+//! The checks also note which agents each environment has installed through
+//! one of those package managers ([`Installs`]). The bell updates them, so
+//! their terminals there get [`update_off_vars`], which turn off the agents'
+//! own update checks. Agents installed otherwise, such as Claude Code's
+//! native install, keep updating themselves.
 //!
 //! The list is shared with worker threads. Checks and updates run on their
 //! own thread, since npm asks the registry and an SSH environment can take
 //! seconds; the thread bumps `revision` and wakes the UI, and the next poll
 //! rebuilds the rail's badge and the open overlay.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -35,6 +42,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 pub enum Manager {
     Npm,
     Mise,
+    Uv,
+    Brew,
 }
 
 impl Manager {
@@ -42,6 +51,8 @@ impl Manager {
         match self {
             Manager::Npm => "npm",
             Manager::Mise => "mise",
+            Manager::Uv => "uv",
+            Manager::Brew => "Homebrew",
         }
     }
 }
@@ -209,9 +220,124 @@ pub struct Notifications {
     /// The app release this run installed. It runs after a restart, so
     /// later checks do not offer it again.
     installed_app: Arc<Mutex<Option<String>>>,
+    installs: Arc<Mutex<Installs>>,
+}
+
+/// The agents each environment has installed through a package manager the
+/// bell updates, from the last check there. A file keeps them across
+/// restarts, so the terminals a start restores get [`update_off_vars`]
+/// before the first check.
+#[derive(Default)]
+struct Installs {
+    /// The agents' programs per environment.
+    by_env: HashMap<Environment, Vec<String>>,
+    path: Option<PathBuf>,
+}
+
+/// One environment's entry in the file of [`Installs`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedInstalls {
+    env: Environment,
+    agents: Vec<String>,
+}
+
+/// The variables that turn off `agent`'s own update check or automatic
+/// update. Gemini CLI and Codex read theirs only from their settings files,
+/// and extension agents name none.
+pub(crate) fn update_off_vars(agent: Agent) -> &'static [(&'static str, &'static str)] {
+    match agent {
+        Agent::ClaudeCode => &[("DISABLE_AUTOUPDATER", "1")],
+        Agent::OpenCode => &[("OPENCODE_DISABLE_AUTOUPDATE", "true")],
+        Agent::Pi => &[("PI_SKIP_VERSION_CHECK", "1")],
+        Agent::Copilot => &[("COPILOT_AUTO_UPDATE", "false")],
+        // Qwen Code skips its check when this is "true" at every start.
+        Agent::Qwen => &[("QWEN_CODE_SKIP_UPDATE_CHECK_ONCE", "true")],
+        Agent::Kimi => &[("KIMI_CODE_NO_AUTO_UPDATE", "1")],
+        // Vibe reads its settings from `VIBE_` variables too.
+        Agent::Vibe => &[("VIBE_ENABLE_UPDATE_CHECKS", "false")],
+        Agent::Antigravity => &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        Agent::Codex | Agent::Gemini | Agent::Custom(_) => &[],
+    }
+}
+
+/// The environment whose installs a terminal in `env` runs: a sandbox
+/// runs its host's programs. A container has its own, which no check
+/// looks at.
+fn installs_env(env: &Environment) -> Option<&Environment> {
+    match env {
+        Environment::Sandbox(target) => installs_env(&target.host),
+        Environment::Container(_) => None,
+        other => Some(other),
+    }
 }
 
 impl Notifications {
+    /// Reads which agents the checks of an earlier run found installed
+    /// where, from `path`, and saves later findings there.
+    pub fn load_installs(&self, path: PathBuf) {
+        let saved: Vec<SavedInstalls> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if let Ok(mut installs) = self.installs.lock() {
+            installs.by_env = (saved.into_iter())
+                .map(|saved| (saved.env, saved.agents))
+                .collect();
+            installs.path = Some(path);
+        }
+    }
+
+    /// Records the agents a check found installed in `env` through a
+    /// package manager, and saves them when they changed.
+    fn set_installs(&self, env: &Environment, agents: &[Agent]) {
+        let mut programs: Vec<String> = agents.iter().map(|a| a.program().to_owned()).collect();
+        programs.sort();
+        programs.dedup();
+        let Ok(mut installs) = self.installs.lock() else {
+            return;
+        };
+        if installs.by_env.get(env) == Some(&programs) {
+            return;
+        }
+        installs.by_env.insert(env.clone(), programs);
+        let Some(path) = &installs.path else {
+            return;
+        };
+        let saved: Vec<SavedInstalls> = (installs.by_env.iter())
+            .map(|(env, agents)| SavedInstalls {
+                env: env.clone(),
+                agents: agents.clone(),
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_vec_pretty(&saved) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(error) = std::fs::write(path, json) {
+                crate::logs::warn("updates", format!("{}: {error}", path.display()));
+            }
+        }
+    }
+
+    /// The variables a terminal in `env` gets so that the agents the bell
+    /// updates there do not check for updates themselves. Cold: called
+    /// when a terminal starts.
+    pub fn update_vars(&self, env: &Environment) -> Vec<(&'static str, &'static str)> {
+        let Some(env) = installs_env(env) else {
+            return Vec::new();
+        };
+        let Ok(installs) = self.installs.lock() else {
+            return Vec::new();
+        };
+        let Some(programs) = installs.by_env.get(env) else {
+            return Vec::new();
+        };
+        (Agent::all().into_iter())
+            .filter(|agent| programs.iter().any(|program| program == agent.program()))
+            .flat_map(|agent| update_off_vars(agent).iter().copied())
+            .collect()
+    }
+
     /// The notifications, newest first.
     pub fn items(&self) -> Vec<Notification> {
         self.list
@@ -353,7 +479,8 @@ impl Notifications {
             .name("update-check".into())
             .spawn(move || {
                 for env in envs {
-                    let found = check_env(&env);
+                    let (found, installed) = check_env(&env);
+                    center.set_installs(&env, &installed);
                     center.edit(|list| {
                         list.items.retain(|item| {
                             item.busy || !item.topic.checked_on(&env) || found.contains(&item.topic)
@@ -610,8 +737,9 @@ fn run_command(env: &Environment, command: &[String]) -> Result<(), String> {
     Err(format!("{}: {last}", command.join(" ")))
 }
 
-/// What one environment has to report. Blocking.
-fn check_env(env: &Environment) -> Vec<Topic> {
+/// What one environment has to report, and the agents installed there
+/// through a package manager. Blocking.
+fn check_env(env: &Environment) -> (Vec<Topic>, Vec<Agent>) {
     let _ = agents::refresh_scripts(env);
     let mut found = Vec::new();
     for agent in Agent::all() {
@@ -622,9 +750,12 @@ fn check_env(env: &Environment) -> Vec<Topic> {
             });
         }
     }
-    found.extend(npm_updates(env));
-    found.extend(mise_updates(env));
-    found
+    let mut installed = Vec::new();
+    found.extend(npm_updates(env, &mut installed));
+    found.extend(mise_updates(env, &mut installed));
+    found.extend(uv_updates(env, &mut installed));
+    found.extend(brew_updates(env, &mut installed));
+    (found, installed)
 }
 
 /// The npm packages each agent is published as.
@@ -642,7 +773,7 @@ pub(crate) fn npm_packages(agent: Agent) -> &'static [&'static str] {
         Agent::Qwen => &["@qwen-code/qwen-code"],
         Agent::Gemini => &["@google/gemini-cli"],
         Agent::Kimi => &["@moonshot-ai/kimi-code"],
-        // Published on PyPI only.
+        // Published on PyPI only, see [`pypi_packages`].
         Agent::Vibe => &[],
         // Updates itself, or through its Homebrew cask.
         Agent::Antigravity => &[],
@@ -650,8 +781,42 @@ pub(crate) fn npm_packages(agent: Agent) -> &'static [&'static str] {
     }
 }
 
-/// The agent a mise tool name stands for: a registry short name, or an
-/// npm backend with one of [`npm_packages`].
+/// The PyPI packages each agent is published as, for uv and mise's pipx
+/// backend.
+pub(crate) fn pypi_packages(agent: Agent) -> &'static [&'static str] {
+    match agent {
+        Agent::Vibe => &["mistral-vibe"],
+        _ => &[],
+    }
+}
+
+/// The agent a PyPI package `name` is, compared by its normalized name
+/// (PEP 503: case and runs of `-`, `_` and `.` do not matter).
+fn pypi_agent(name: &str) -> Option<Agent> {
+    let normalize = |name: &str| {
+        let mut out = String::with_capacity(name.len());
+        for c in name.chars() {
+            if matches!(c, '-' | '_' | '.') {
+                if !out.ends_with('-') {
+                    out.push('-');
+                }
+            } else {
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+        out
+    };
+    let name = normalize(name);
+    Agent::all().into_iter().find(|agent| {
+        pypi_packages(*agent)
+            .iter()
+            .any(|package| normalize(package) == name)
+    })
+}
+
+/// The agent a mise tool name stands for: a registry short name, an npm
+/// backend with one of [`npm_packages`], or a pipx backend with one of
+/// [`pypi_packages`].
 fn mise_agent(tool: &str) -> Option<Agent> {
     let short = match tool {
         "claude" | "claude-code" => Some(Agent::ClaudeCode),
@@ -666,12 +831,14 @@ fn mise_agent(tool: &str) -> Option<Agent> {
             .into_iter()
             .find(|agent| agent.extension().is_some() && agent.program() == tool),
     };
-    short.or_else(|| {
-        let package = tool.strip_prefix("npm:")?;
-        Agent::all()
-            .into_iter()
-            .find(|agent| npm_packages(*agent).contains(&package))
-    })
+    short
+        .or_else(|| {
+            let package = tool.strip_prefix("npm:")?;
+            Agent::all()
+                .into_iter()
+                .find(|agent| npm_packages(*agent).contains(&package))
+        })
+        .or_else(|| pypi_agent(tool.strip_prefix("pipx:")?))
 }
 
 /// Agent packages in `npm ls -g --depth=0 --json` output, with their
@@ -741,7 +908,9 @@ fn first_line(env: &Environment, program: &str, args: &[&str]) -> Option<String>
     Some(line.to_owned())
 }
 
-fn npm_updates(env: &Environment) -> Vec<Topic> {
+/// Agents installed with `npm install -g` that have a newer release; the
+/// installed ones go to `installed`, also those npm cannot write to.
+fn npm_updates(env: &Environment, installed_agents: &mut Vec<Agent>) -> Vec<Topic> {
     // `npm ls` exits non-zero for problems in unrelated packages, so its
     // output counts even then.
     let Ok(output) = env
@@ -752,6 +921,10 @@ fn npm_updates(env: &Environment) -> Vec<Topic> {
         return Vec::new();
     };
     let installed = parse_npm_ls(&String::from_utf8_lossy(&output.stdout));
+    if installed.is_empty() {
+        return Vec::new();
+    }
+    installed_agents.extend(installed.iter().map(|(agent, ..)| *agent));
     let root = first_line(env, "npm", &["root", "-g"]);
     let mut found = Vec::new();
     for (agent, package, current) in installed {
@@ -807,19 +980,16 @@ fn npm_writable(env: &Environment, root: &str, package: &str) -> bool {
     }
 }
 
-fn mise_updates(env: &Environment) -> Vec<Topic> {
-    let Some(json) = env
-        .command("mise")
-        .args(["ls", "--json"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-    else {
+/// Agents installed with mise that have a newer release; the installed ones
+/// go to `installed`.
+fn mise_updates(env: &Environment, installed: &mut Vec<Agent>) -> Vec<Topic> {
+    let Some(json) = success_stdout(env, "mise", &["ls", "--json"]) else {
         return Vec::new();
     };
+    let tools = parse_mise_ls(&json);
+    installed.extend(tools.iter().map(|(agent, ..)| *agent));
     let mut found = Vec::new();
-    for (agent, tool, current, requested) in parse_mise_ls(&json) {
+    for (agent, tool, current, requested) in tools {
         let Some(latest) = first_line(env, "mise", &["latest", &tool]) else {
             continue;
         };
@@ -835,6 +1005,241 @@ fn mise_updates(env: &Environment) -> Vec<Topic> {
         }
     }
     found
+}
+
+/// An agent in `uv tool list --show-version-specifiers` output.
+#[derive(Debug, PartialEq, Eq)]
+struct UvTool {
+    agent: Agent,
+    package: String,
+    current: String,
+    /// The newest release, which `--outdated` adds.
+    latest: Option<String>,
+    /// Whether the install asked for a version, as in `[required: ==3.1]`.
+    pinned: bool,
+}
+
+/// Agents in `uv tool list --show-version-specifiers` output, with
+/// `--outdated` or without. A tool's line reads `mistral-vibe v3.1.5
+/// [required: ==3.1.5] [latest: 3.2.0]`, followed by its executables as
+/// `- vibe` lines.
+fn parse_uv_list(text: &str) -> Vec<UvTool> {
+    let mut found = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('-') {
+            continue;
+        }
+        let mut words = line.splitn(3, ' ');
+        let (Some(package), Some(version)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let Some(agent) = pypi_agent(package) else {
+            continue;
+        };
+        let rest = words.next().unwrap_or_default();
+        let latest = rest
+            .split_once("[latest: ")
+            .and_then(|(_, latest)| latest.split_once(']'))
+            .map(|(latest, _)| latest.trim())
+            .filter(|latest| !latest.is_empty())
+            .map(str::to_owned);
+        found.push(UvTool {
+            agent,
+            package: package.to_owned(),
+            current: version.strip_prefix('v').unwrap_or(version).to_owned(),
+            latest,
+            pinned: rest.contains("[required: "),
+        });
+    }
+    found
+}
+
+/// Agents installed with `uv tool install` that have a newer release; the
+/// installed ones go to `installed`. uv asks the index itself, and only
+/// when an agent is installed; an older uv without `--outdated` fails,
+/// which finds nothing.
+fn uv_updates(env: &Environment, installed: &mut Vec<Agent>) -> Vec<Topic> {
+    let list = ["tool", "list", "--show-version-specifiers"];
+    let Some(text) = success_stdout(env, "uv", &list) else {
+        return Vec::new();
+    };
+    let tools = parse_uv_list(&text);
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    installed.extend(tools.iter().map(|tool| tool.agent));
+    let outdated = ["tool", "list", "--outdated", "--show-version-specifiers"];
+    let Some(text) = success_stdout(env, "uv", &outdated) else {
+        return Vec::new();
+    };
+    parse_uv_list(&text)
+        .into_iter()
+        .filter_map(|tool| {
+            Some(Topic::AgentUpdate {
+                agent: tool.agent,
+                env: env.clone(),
+                manager: Manager::Uv,
+                command: uv_upgrade(&tool.package, tool.pinned),
+                current: tool.current,
+                latest: tool.latest?,
+            })
+        })
+        .collect()
+}
+
+/// The Homebrew agent `name` is, as a cask or a formula. A tap's formula,
+/// such as `anomalyco/tap/opencode-v2`, counts by its last name part.
+fn brew_agent(name: &str, cask: bool) -> Option<Agent> {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    let agent = if cask {
+        match name {
+            "claude-code" | "claude-code@latest" => Agent::ClaudeCode,
+            "codex" => Agent::Codex,
+            "copilot-cli" | "copilot-cli@prerelease" => Agent::Copilot,
+            "antigravity-cli" => Agent::Antigravity,
+            _ => return None,
+        }
+    } else {
+        match name {
+            "opencode" | "opencode-v2" => Agent::OpenCode,
+            "pi-coding-agent" => Agent::Pi,
+            "qwen-code" => Agent::Qwen,
+            "gemini-cli" => Agent::Gemini,
+            "kimi-code" => Agent::Kimi,
+            "mistral-vibe" => Agent::Vibe,
+            _ => return None,
+        }
+    };
+    Some(agent)
+}
+
+/// An outdated agent in `brew outdated --json=v2` output.
+#[derive(Debug, PartialEq, Eq)]
+struct BrewOutdated {
+    agent: Agent,
+    /// The formula's full name or the cask's token.
+    name: String,
+    cask: bool,
+    current: String,
+    latest: String,
+}
+
+/// Outdated agents in `brew outdated --json=v2` output. A pinned formula
+/// stays where the user pinned it.
+fn parse_brew_outdated(json: &str) -> Vec<BrewOutdated> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (key, cask) in [("formulae", false), ("casks", true)] {
+        for item in root
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(agent) = brew_agent(name, cask) else {
+                continue;
+            };
+            if item.get("pinned").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let current = (item.get("installed_versions").and_then(Value::as_array))
+                .and_then(|versions| versions.last())
+                .and_then(Value::as_str);
+            let latest = item.get("current_version").and_then(Value::as_str);
+            if let (Some(current), Some(latest)) = (current, latest) {
+                found.push(BrewOutdated {
+                    agent,
+                    name: name.to_owned(),
+                    cask,
+                    current: current.to_owned(),
+                    latest: latest.to_owned(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Agents installed with Homebrew that have a newer release; the installed
+/// ones go to `installed`. `brew outdated` only runs when an agent is
+/// installed. It includes casks that update themselves, such as Copilot
+/// CLI's, since the app turns that off in its terminals.
+fn brew_updates(env: &Environment, installed: &mut Vec<Agent>) -> Vec<Topic> {
+    let before = installed.len();
+    for (kind, cask) in [("--formula", false), ("--cask", true)] {
+        if let Some(list) = success_stdout(env, "brew", &["list", kind, "-1"]) {
+            installed
+                .extend((list.lines().map(str::trim)).filter_map(|name| brew_agent(name, cask)));
+        }
+    }
+    if installed.len() == before {
+        return Vec::new();
+    }
+    // Its exit status is no verdict on the list it prints.
+    let Ok(output) = env
+        .command("brew")
+        .args(["outdated", "--json=v2", "--greedy-auto-updates"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    parse_brew_outdated(&String::from_utf8_lossy(&output.stdout))
+        .into_iter()
+        .map(|item| Topic::AgentUpdate {
+            agent: item.agent,
+            env: env.clone(),
+            manager: Manager::Brew,
+            command: brew_upgrade(&item.name, item.cask),
+            current: item.current,
+            latest: item.latest,
+        })
+        .collect()
+}
+
+/// The command that installs the newest formula or cask `name`.
+/// `--greedy` lets a cask that updates itself upgrade too.
+fn brew_upgrade(name: &str, cask: bool) -> Vec<String> {
+    let args: &[&str] = if cask {
+        &["brew", "upgrade", "--cask", "--greedy", name]
+    } else {
+        &["brew", "upgrade", name]
+    };
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+/// The output of a successful command.
+fn success_stdout(env: &Environment, program: &str, args: &[&str]) -> Option<String> {
+    let output = env
+        .command(program)
+        .args(args.iter().copied())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The command that installs the newest `package`. `uv tool upgrade` keeps
+/// a pinned version, so a pinned install is replaced with `@latest`.
+fn uv_upgrade(package: &str, pinned: bool) -> Vec<String> {
+    if pinned {
+        vec![
+            "uv".to_owned(),
+            "tool".to_owned(),
+            "install".to_owned(),
+            format!("{package}@latest"),
+        ]
+    } else {
+        ["uv", "tool", "upgrade", package]
+            .map(str::to_owned)
+            .to_vec()
+    }
 }
 
 /// The command that installs the newest `tool`. A pinned version needs
@@ -932,6 +1337,142 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn mise_pipx_backend_finds_mistral_vibe() {
+        assert_eq!(mise_agent("pipx:mistral-vibe"), Some(Agent::Vibe));
+        assert_eq!(mise_agent("pipx:Mistral_Vibe"), Some(Agent::Vibe));
+        assert_eq!(mise_agent("pipx:black"), None);
+        let json = r#"{"pipx:mistral-vibe": [
+            {"version":"3.1.5","requested_version":"latest","installed":true,"active":true}
+        ]}"#;
+        assert_eq!(
+            parse_mise_ls(json),
+            [(
+                Agent::Vibe,
+                "pipx:mistral-vibe".into(),
+                "3.1.5".into(),
+                Some("latest".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn uv_list_finds_agent_tools() {
+        let text = "cowsay v5.0 [latest: 6.1]\n- cowsay\n\
+            mistral-vibe v3.1.5 [latest: 3.2.0]\n- vibe\n- vibe-acp\n\
+            Mistral_Vibe v3.0.0 [required: ==3.0.0]\n- vibe\n";
+        let found = parse_uv_list(text);
+        assert_eq!(
+            found,
+            [
+                UvTool {
+                    agent: Agent::Vibe,
+                    package: "mistral-vibe".into(),
+                    current: "3.1.5".into(),
+                    latest: Some("3.2.0".into()),
+                    pinned: false,
+                },
+                UvTool {
+                    agent: Agent::Vibe,
+                    package: "Mistral_Vibe".into(),
+                    current: "3.0.0".into(),
+                    latest: None,
+                    pinned: true,
+                },
+            ]
+        );
+        assert!(parse_uv_list("No tools installed").is_empty());
+        assert_eq!(
+            uv_upgrade("mistral-vibe", false),
+            ["uv", "tool", "upgrade", "mistral-vibe"]
+        );
+        assert_eq!(
+            uv_upgrade("mistral-vibe", true),
+            ["uv", "tool", "install", "mistral-vibe@latest"]
+        );
+    }
+
+    #[test]
+    fn brew_outdated_finds_agent_formulae_and_casks() {
+        let json = r#"{
+            "formulae": [
+                {"name":"gemini-cli","installed_versions":["0.70.0"],"current_version":"0.71.1","pinned":false,"pinned_version":null},
+                {"name":"anomalyco/tap/opencode-v2","installed_versions":["2.4.0"],"current_version":"2.4.3","pinned":false,"pinned_version":null},
+                {"name":"qwen-code","installed_versions":["0.29.0"],"current_version":"0.29.1","pinned":true,"pinned_version":"0.29.0"},
+                {"name":"wget","installed_versions":["1.24"],"current_version":"1.25","pinned":false,"pinned_version":null}
+            ],
+            "casks": [
+                {"name":"copilot-cli","installed_versions":["1.0.100"],"current_version":"1.0.119"},
+                {"name":"codex","installed_versions":["0.172.0"],"current_version":"0.173.0"},
+                {"name":"gemini-cli","installed_versions":["1"],"current_version":"2"}
+            ]
+        }"#;
+        let found = parse_brew_outdated(json);
+        let summary: Vec<_> = (found.iter())
+            .map(|item| {
+                (
+                    item.agent,
+                    item.name.as_str(),
+                    item.cask,
+                    item.latest.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Agent::Gemini, "gemini-cli", false, "0.71.1"),
+                (Agent::OpenCode, "anomalyco/tap/opencode-v2", false, "2.4.3"),
+                (Agent::Copilot, "copilot-cli", true, "1.0.119"),
+                (Agent::Codex, "codex", true, "0.173.0"),
+            ]
+        );
+        assert_eq!(found[0].current, "0.70.0");
+        assert!(parse_brew_outdated("not json").is_empty());
+        assert_eq!(
+            brew_upgrade("copilot-cli", true),
+            ["brew", "upgrade", "--cask", "--greedy", "copilot-cli"]
+        );
+        assert_eq!(
+            brew_upgrade("gemini-cli", false),
+            ["brew", "upgrade", "gemini-cli"]
+        );
+    }
+
+    #[test]
+    fn terminals_turn_off_the_update_checks_of_agents_the_bell_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-installs.json");
+        let center = Notifications::default();
+        center.load_installs(path.clone());
+        assert!(center.update_vars(&Environment::Local).is_empty());
+        center.set_installs(
+            &Environment::Local,
+            &[Agent::Vibe, Agent::ClaudeCode, Agent::Gemini, Agent::Vibe],
+        );
+        let vars = center.update_vars(&Environment::Local);
+        assert_eq!(
+            vars,
+            [
+                ("DISABLE_AUTOUPDATER", "1"),
+                ("VIBE_ENABLE_UPDATE_CHECKS", "false")
+            ]
+        );
+        // A sandbox runs its host's programs; a container its own.
+        let sandbox = Environment::Sandbox(Box::new(cmdterm_env::SandboxTarget::new(
+            Environment::Local,
+            cmdterm_env::SandboxPolicy::local(vec![], &[], true),
+        )));
+        assert_eq!(center.update_vars(&sandbox), vars);
+        let remote = Environment::Remote(cmdterm_env::RemoteTarget::new("box"));
+        assert!(center.update_vars(&remote).is_empty());
+
+        // The next start reads them back before any check.
+        let restarted = Notifications::default();
+        restarted.load_installs(path);
+        assert_eq!(restarted.update_vars(&Environment::Local), vars);
     }
 
     #[test]

@@ -21,6 +21,15 @@ All notable changes to scriptschnell-term are in this file. The format is
   the sandbox reach the window server; on Windows, the launcher runs commands on your
   desktop. Off by default, and never for projects on other machines.
 
+- The update check now finds newer Mistral Vibe releases installed with
+  `uv tool install`, which its install script uses, or with mise's pipx backend
+  (`pipx:mistral-vibe`). Update runs `uv tool upgrade mistral-vibe` (`uv tool install
+  mistral-vibe@latest` for a pinned version) or `mise upgrade pipx:mistral-vibe`.
+- The update check now finds newer releases of agents installed with Homebrew: the
+  `claude-code`, `codex`, `copilot-cli` and `antigravity-cli` casks and the
+  `opencode`, `pi-coding-agent`, `qwen-code`, `gemini-cli`, `kimi-code` and
+  `mistral-vibe` formulae, on every machine a project lives on. Update runs
+  `brew upgrade`. Pinned formulae are left alone.
 - Releases publish `scriptschnell-term-remote` as an OCI image for linux/amd64 and
   linux/arm64 on ghcr.io, quay.io and docker.io. It runs `serve` as an unprivileged
   user with keys and `server.json` under `/home/cmdterm`, and carries git, curl for
@@ -46,6 +55,13 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- Agents the bell updates no longer check for updates or update themselves in the
+  app's terminals, also in sandboxes and on remote machines. Once a check found an
+  agent installed on a machine through npm, mise, uv or Homebrew, terminals there get
+  the variable that turns off its own updater, such as `DISABLE_AUTOUPDATER=1` for
+  Claude Code or `VIBE_ENABLE_UPDATE_CHECKS=false` for Mistral Vibe, so updates come
+  from the bell instead of failing in a sandbox. Native installs keep updating
+  themselves, and Codex and Gemini CLI, which have no such variable, still check.
 - The app now lays out text with parley 0.13. The build with Servo browser panels
   moved to its own workspace, `crates/cmdterm-browser`, and stays on parley 0.11,
   because Servo 0.8 needs an older ICU. Build it with

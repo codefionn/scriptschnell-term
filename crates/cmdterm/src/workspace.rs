@@ -1103,7 +1103,11 @@ impl Workspace {
                 .find_map(|var| std::env::var(var).ok().filter(|p| !p.is_empty())),
             serving: None,
             fusion: crate::fusion::Fusion::default(),
-            notifications: crate::notifications::Notifications::default(),
+            notifications: {
+                let center = crate::notifications::Notifications::default();
+                center.load_installs(dirs.cache.join("agent-installs.json"));
+                center
+            },
             notifications_open: false,
             setup: None,
             tasks: crate::tasks::Schedule::default(),
@@ -5347,7 +5351,10 @@ impl Inner {
 
     /// What a terminal in `env` for `worktree` gets of the control socket:
     /// its token, the variables, and the socket to forward. Every terminal
-    /// gets `SCRIPTSCHNELL_TERM` and [`crate::term::identity::VARS`]; the
+    /// gets `SCRIPTSCHNELL_TERM` and [`crate::term::identity::VARS`], and
+    /// with `check_updates` the variables that keep the agents the bell
+    /// updates in `env` from updating themselves
+    /// ([`crate::notifications::Notifications::update_vars`]); the
     /// socket and the token only where the `agent_control` setting and the
     /// environment let it reach the socket. `saved` is what a remote
     /// session's shell got at an earlier start: its socket name and token
@@ -5371,6 +5378,13 @@ impl Inner {
                 .iter()
                 .map(|(key, value)| (key.into(), value.into())),
         );
+        // The bell updates these agents, so they do not update themselves.
+        if self.settings.check_updates {
+            vars.extend(
+                (self.notifications.update_vars(env).into_iter())
+                    .map(|(key, value)| (key.into(), value.into())),
+            );
+        }
         let reach = match self.settings.agent_control {
             AgentControl::On => true,
             AgentControl::Local => env.base().is_local(),

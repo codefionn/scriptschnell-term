@@ -1048,17 +1048,38 @@ A devcontainer isolates a worktree on Windows without these limits.
 
 - `check_updates`: on by default. Ten seconds after start and every 12 hours, the app
   checks every machine a project lives on for agent integrations that an older version
-  installed (Settings, Agents) and for newer releases of Claude Code, Codex, opencode,
-  pi, Copilot CLI, Qwen Code, Gemini CLI and Kimi Code installed with `npm install -g` or
-  mise. Mistral Vibe updates through uv or Homebrew and is not checked. Antigravity CLI
-  updates itself or through Homebrew, and only a mise install (`antigravity-cli`) is
-  checked. It runs `npm ls -g`,
-  `npm root -g`, `npm view`, `mise ls` and `mise latest`. An npm package the user cannot
+  installed (Settings, Agents) and for newer releases of the agents installed through a
+  package manager: Claude Code, Codex, opencode, pi, Copilot CLI, Qwen Code, Gemini CLI
+  and Kimi Code installed with `npm install -g`, any agent installed with mise
+  (registry names, `npm:` and `pipx:` tools such as `pipx:mistral-vibe`), Mistral Vibe
+  installed with `uv tool install` (as its install script does), and the Homebrew
+  casks `claude-code`, `codex`, `copilot-cli` and `antigravity-cli` and formulae
+  `opencode`, `pi-coding-agent`, `qwen-code`, `gemini-cli`, `kimi-code` and
+  `mistral-vibe`. A native install, such as Claude Code's or Antigravity CLI's install
+  script, updates itself and is not checked. The check runs `npm ls -g`, `npm root -g`,
+  `npm view`, `mise ls`, `mise latest`, `uv tool list` (`--outdated`, which older uv
+  versions lack, only when an agent is installed), `brew list` and, when an agent is
+  installed, `brew outdated --json=v2 --greedy-auto-updates`. A pinned Homebrew formula
+  is left alone. An npm package the user cannot
   write to, such as Gemini CLI installed by pacman into `/usr/lib/node_modules`, is left to
   the package manager that installed it. Results show under the bell in the bottom right corner of
   the sidebar, next to recent status bar notices. Update reinstalls the integration, or
-  runs `npm install -g <package>@latest` or `mise upgrade <tool>` (`--bump` for a pinned
-  version). The check also looks for a newer scriptschnell-term release. It asks the
+  runs `npm install -g <package>@latest`, `mise upgrade <tool>` (`--bump` for a pinned
+  version), `uv tool upgrade <package>` (`uv tool install <package>@latest` for a pinned
+  version), `brew upgrade <formula>` or `brew upgrade --cask --greedy <cask>`.
+  Since the bell updates them, the agents a check found installed through one of these
+  package managers on a machine do not check for updates themselves in the terminals the
+  app starts there, also in sandboxes and on remote machines: those terminals get
+  `DISABLE_AUTOUPDATER=1` (Claude Code), `OPENCODE_DISABLE_AUTOUPDATE=true`,
+  `PI_SKIP_VERSION_CHECK=1`, `COPILOT_AUTO_UPDATE=false`,
+  `QWEN_CODE_SKIP_UPDATE_CHECK_ONCE=true`, `KIMI_CODE_NO_AUTO_UPDATE=1`,
+  `VIBE_ENABLE_UPDATE_CHECKS=false` and `AGY_CLI_DISABLE_AUTO_UPDATE=true` for the
+  agents found there. Codex and Gemini CLI only take theirs from their settings files
+  (`check_for_update_on_startup`, `general.enableAutoUpdate`) and keep checking.
+  Devcontainers get none of these, since the check does not look inside them. The app
+  keeps what the last check found in `agent-installs.json` in the cache directory, so
+  the terminals a start restores get the variables too. A project's or worktree's own
+  environment variables win over them. Turning `check_updates` off sets none. The check also looks for a newer scriptschnell-term release. It asks the
   GitHub releases of `codefionn/scriptschnell-term` first and the mirror
   `https://releases.codefionn.eu/scriptschnell-term` only when GitHub fails. A release
   counts only when its
