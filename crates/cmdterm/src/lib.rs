@@ -530,6 +530,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ui::palette_list(&ws),
                 "palette list",
             ));
+        } else if dirty.palette_footer {
+            replacements.push(SubtreeReplacement::new(
+                regions.palette_footer,
+                ui::palette_footer(&ws),
+                "palette footer",
+            ));
         }
         if dirty.settings {
             let key = ws.settings_focus_key();

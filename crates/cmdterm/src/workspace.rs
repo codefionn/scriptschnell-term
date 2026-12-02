@@ -668,6 +668,9 @@ pub struct Dirty {
     pub palette: bool,
     /// Only the palette's result list, e.g. after the filter text changed.
     pub palette_list: bool,
+    /// Only the palette's footer, after a scroll brought other rows into
+    /// view.
+    pub palette_footer: bool,
     /// The settings overlay: opened, closed, or its content changed.
     pub settings: bool,
     /// The approval overlay: a sandbox request was asked or answered.
@@ -707,6 +710,7 @@ impl Dirty {
             || self.status
             || self.palette
             || self.palette_list
+            || self.palette_footer
             || self.settings
             || self.approval
             || self.notifications
@@ -746,6 +750,8 @@ pub struct Regions {
     pub palette: ComponentRef,
     /// The palette's result list, rebuilt alone while the user types.
     pub palette_list: ComponentRef,
+    /// The palette's footer under the list, rebuilt alone on a scroll.
+    pub palette_footer: ComponentRef,
     /// The palette's text input, which takes focus when the overlay opens.
     pub palette_input: ComponentRef,
     /// The settings overlay. Empty while closed.
@@ -1073,6 +1079,7 @@ impl Workspace {
                 status: ComponentRef::new(),
                 palette: ComponentRef::new(),
                 palette_list: ComponentRef::new(),
+                palette_footer: ComponentRef::new(),
                 palette_input: ComponentRef::new(),
                 settings: ComponentRef::new(),
                 settings_focus: ComponentRef::new(),

@@ -8,6 +8,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- The command palette's list scrolls with the mouse wheel and has a scroll bar. The
+  wheel moves the view without moving the highlight, the footer's `1–14 of 54` follows
+  the view, and the arrow keys bring the highlight back into view.
 - Session on a trusted machine's row under Remote machines opens a temporary global
   session in that machine's home directory, without typing its `cmdterm://` location.
 - Agents can start worktrees and agents in another of the app's projects:

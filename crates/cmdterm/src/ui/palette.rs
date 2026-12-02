@@ -21,7 +21,7 @@ use schnellui::layout::EdgeInsets;
 use schnellui::scene::{Color, Point, Size};
 use schnellui::widgets::{
     Align, Button, ButtonAppearance, Column, Dialog, DialogPosition, Justify, ListRow, Pad, Row,
-    Text, TextInput, Theme, ThemeProvider, View,
+    Scroll, Text, TextInput, Theme, ThemeProvider, View,
 };
 
 use super::rail::branch_name;
@@ -248,6 +248,14 @@ pub struct PaletteState {
     /// A row whose action cannot be undone, after its first Enter or click:
     /// the second one runs it.
     pub armed: Option<usize>,
+    /// How far the list is scrolled, in pixels.
+    pub offset: f32,
+    /// The user scrolled the list since the highlight last moved, so a
+    /// rebuild keeps their place instead of scrolling to the highlight.
+    pub wheeled: bool,
+    /// The first row in view, the end of the rows in view and the number of
+    /// rows, for the footer.
+    pub window: (usize, usize, usize),
 }
 
 /// Where a cloned repository goes.
@@ -1152,6 +1160,8 @@ impl Workspace {
         inner.palette.query.push_str(value);
         inner.palette.highlight = 0;
         inner.palette.armed = None;
+        inner.palette.offset = 0.0;
+        inner.palette.wheeled = false;
         match inner.palette.input {
             None => inner.dirty.palette_list = true,
             // The confirm button turns on with the first character and off
@@ -1204,6 +1214,7 @@ impl Workspace {
         };
         let before = asks_vm(palette);
         palette.highlight = index;
+        palette.wheeled = false;
         if palette.armed != Some(index) {
             palette.armed = None;
         }
@@ -1830,10 +1841,11 @@ fn clone_body(ws: &Workspace, body: Column, folder_input: impl View + 'static) -
 }
 
 /// The filtered rows with the highlight, or in [`InputMode::Clone`] the
-/// places to clone to. Clicking a place picks it; Enter clones.
+/// places to clone to. Clicking a place picks it; Enter clones. The rows
+/// scroll under the wheel; the arrow keys scroll the highlight into view.
 pub fn list(ws: &Workspace) -> impl View + use<> {
     let lists_panels = ws.borrow().palette.new_panel;
-    let (rows, keys, highlight, armed, headed, scheme, tr) = {
+    let (rows, keys, highlight, armed, headed, wheeled, offset, regions, scheme, tr) = {
         let inner = ws.borrow();
         let rows = if inner.palette.input == Some(InputMode::Clone) {
             // `palette_run` picks the row instead of running the action.
@@ -1864,6 +1876,9 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             inner.palette.highlight,
             inner.palette.armed,
             headed,
+            inner.palette.wheeled,
+            inner.palette.offset,
+            inner.regions,
             inner.scheme,
             inner.tr,
         )
@@ -1882,39 +1897,77 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             )),
         );
     }
-    let shown = ROWS.with(std::cell::Cell::get);
-    // A window of `shown` rows that follows the highlight, so the arrow
-    // keys reach every command and not only the first screen of them.
+    // Where each row starts, past the heading over it, and where its block
+    // with that heading starts, so the highlight scrolls into view with
+    // the heading of its group.
     let total = rows.len();
-    let first = (highlight + 1).saturating_sub(shown);
-    let dotted = rows
-        .iter()
-        .skip(first)
-        .take(shown)
-        .any(|entry| entry.lane.is_some());
+    let mut tops = Vec::with_capacity(total);
+    let mut starts = Vec::with_capacity(total);
+    let mut y = 0.0;
     let mut last = None;
-    for (index, (entry, keys)) in rows.into_iter().zip(keys).enumerate() {
-        if index < first || index >= first + shown {
-            continue;
-        }
+    for (index, entry) in rows.iter().enumerate() {
+        starts.push(y);
         if headed && last != Some(entry.group) {
             last = Some(entry.group);
-            column = column.child(
-                Pad::insets(EdgeInsets {
-                    // More room above than below, so a heading sits with
-                    // the group it names.
-                    top: if index == 0 { 2.0 } else { 12.0 },
-                    right: 12.0,
-                    bottom: 4.0,
-                    // In line with the labels, past the dots' room.
-                    left: if dotted { 12.0 + DOT_ROOM } else { 12.0 },
-                })
-                // Small, muted capitals, like the settings nav's groups, so
-                // a heading never reads as one more command.
-                .child(ThemeProvider::new(
-                    scheme.muted_theme(),
-                    Text::new(entry.group.title(tr).to_uppercase()).size(11.5),
-                )),
+            y += heading_height(index);
+        }
+        tops.push(y);
+        y += ROW_HEIGHT;
+    }
+    let content = y;
+    // The viewport has room for `shown` rows; a shorter list fits it.
+    let viewport = content.min(ROWS.with(std::cell::Cell::get) as f32 * ROW_HEIGHT);
+    let scrolls = content > viewport + 0.5;
+    // The highlight comes into view after it moved, and a rebuild after a
+    // wheel keeps the user's place.
+    let mut offset = offset;
+    if !wheeled && let (Some(&start), Some(&top)) = (starts.get(highlight), tops.get(highlight)) {
+        if start < offset {
+            offset = start;
+        } else if top + ROW_HEIGHT > offset + viewport {
+            offset = top + ROW_HEIGHT - viewport;
+        }
+    }
+    let offset = offset.clamp(0.0, content - viewport);
+    let (first, end) = rows_in_view(&tops, offset, viewport);
+    {
+        let mut inner = ws.borrow_mut();
+        inner.palette.offset = offset;
+        inner.palette.window = (first, end, total);
+    }
+    // The scroll bar takes its strip right of the rows while they scroll.
+    let width = PALETTE_WIDTH - PAD * 2.0;
+    let row_width = if scrolls { width - SCROLLBAR_ROOM } else { width };
+    let dotted = rows.iter().any(|entry| entry.lane.is_some());
+    let mut list = Column::new().width(row_width);
+    let mut last = None;
+    for (index, (entry, keys)) in rows.into_iter().zip(keys).enumerate() {
+        if headed && last != Some(entry.group) {
+            last = Some(entry.group);
+            list = list.child(
+                // A fixed height, so the offsets above know where each row
+                // is. More room above than below, so a heading sits with the
+                // group it names.
+                Column::new()
+                    .width(row_width)
+                    .height(heading_height(index))
+                    .justify(Justify::End)
+                    .child(
+                        Pad::insets(EdgeInsets {
+                            right: 12.0,
+                            bottom: 4.0,
+                            // In line with the labels, past the dots' room.
+                            left: if dotted { 12.0 + DOT_ROOM } else { 12.0 },
+                            ..EdgeInsets::default()
+                        })
+                        // Small, muted capitals, like the settings nav's
+                        // groups, so a heading never reads as one more
+                        // command.
+                        .child(ThemeProvider::new(
+                            scheme.muted_theme(),
+                            Text::new(entry.group.title(tr).to_uppercase()).size(11.5),
+                        )),
+                    ),
             );
         }
         let run = ws.clone();
@@ -1925,7 +1978,7 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             truncate(&entry.label, 64)
         };
         let mut row = ListRow::new(label)
-            .width(PALETTE_WIDTH - PAD * 2.0)
+            .width(row_width)
             .height(ROW_HEIGHT)
             .selected(index == highlight)
             .selected_background(scheme.selected())
@@ -1964,19 +2017,82 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             on_accent: scheme.ink,
             ..scheme.theme()
         };
-        column = column.child(ThemeProvider::new(theme, row));
+        list = list.child(ThemeProvider::new(theme, row));
     }
-    let below = total.saturating_sub(first + shown);
+    if total > 0 {
+        let scrolled = ws.clone();
+        column = column.child(
+            Scroll::new()
+                .label(if lists_panels {
+                    tr.new_panel
+                } else {
+                    tr.command_palette
+                })
+                .size(width, viewport)
+                .scrollbar(true)
+                .initial_offset(offset)
+                .on_scroll(move |offset| scrolled.scroll_palette(offset, &tops, viewport))
+                .child(list),
+        );
+    }
+    column.child(footer(ws).with_ref(regions.palette_footer))
+}
+
+/// Height of a group heading: the first one sits at the top of the list,
+/// the others keep more room above them.
+fn heading_height(index: usize) -> f32 {
+    if index == 0 { 22.0 } else { 32.0 }
+}
+
+/// Room the scroll bar takes right of the rows while the list scrolls.
+const SCROLLBAR_ROOM: f32 = 12.0;
+
+/// The first row and the end of the rows that are at least half in a
+/// `viewport` tall view scrolled to `offset`, of rows starting at `tops`.
+fn rows_in_view(tops: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
+    let half = ROW_HEIGHT / 2.0;
+    let first = tops.partition_point(|&top| top + half < offset);
+    let end = tops.partition_point(|&top| top + half <= offset + viewport);
+    (first, end.max(first))
+}
+
+impl Workspace {
+    /// Notes where the user scrolled the list to, so a rebuild keeps it,
+    /// and rebuilds the footer when other rows came into view. Runs per
+    /// wheel event and allocates nothing.
+    fn scroll_palette(&self, offset: f32, tops: &[f32], viewport: f32) {
+        let window = {
+            let (first, end) = rows_in_view(tops, offset, viewport);
+            (first, end, tops.len())
+        };
+        let mut inner = self.borrow_mut();
+        inner.palette.offset = offset;
+        inner.palette.wheeled = true;
+        if inner.palette.window != window {
+            inner.palette.window = window;
+            inner.dirty.palette_footer = true;
+        }
+    }
+}
+
+/// The palette's footer under its list: where the shown rows sit in a list
+/// longer than the view, and the keys. Its own region, so a scroll rebuilds
+/// only this line.
+pub fn footer(ws: &Workspace) -> impl View + use<> {
+    let ((first, end, total), scheme, tr) = {
+        let inner = ws.borrow();
+        (inner.palette.window, inner.scheme, inner.tr)
+    };
     // A rule sets the footer apart from the last command, in every list,
     // and the count of hidden rows sits under it.
     let mut footer =
         Column::new()
             .gap(6.0)
             .child(Fill::new(PALETTE_WIDTH - PAD * 2.0, 1.0, scheme.line));
-    // Where the window sits in a list longer than it, so a scrolled list
+    // Where the view sits in a list longer than it, so a scrolled list
     // says what is above as well as what is below.
-    if total > shown {
-        let to = (first + shown).min(total);
+    if end - first < total {
+        let below = total - end;
         footer = footer.child(
             Pad::insets(EdgeInsets {
                 left: 12.0,
@@ -1984,7 +2100,7 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             })
             .child(ThemeProvider::new(
                 scheme.muted_theme(),
-                Text::new((tr.palette_more)(first + 1, to, total, below)).size(12.0),
+                Text::new((tr.palette_more)(first + 1, end, total, below)).size(12.0),
             )),
         );
     }
@@ -2015,13 +2131,11 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             Text::new(keys).size(12.0),
         )),
     );
-    column.child(
-        Pad::insets(EdgeInsets {
-            top: 6.0,
-            ..EdgeInsets::default()
-        })
-        .child(footer),
-    )
+    Pad::insets(EdgeInsets {
+        top: 6.0,
+        ..EdgeInsets::default()
+    })
+    .child(footer)
 }
 
 #[cfg(test)]

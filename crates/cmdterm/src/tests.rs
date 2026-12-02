@@ -780,6 +780,46 @@ fn up_and_down_move_the_highlight() {
 }
 
 #[test]
+fn the_wheel_scrolls_the_palette_list_and_the_arrows_bring_the_highlight_back() {
+    use schnellui::UiKey;
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    ws.open_palette(None);
+    ws.take_dirty();
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let (first, end, total) = ws.borrow().palette.window;
+    assert_eq!(first, 0);
+    assert!(end < total, "the list overflows: {end} of {total}");
+    let list = app
+        .find_widget(Role::ScrollView, Some("Command palette"))
+        .unwrap();
+    assert!(app.dispatch_scroll(list, 200.0));
+    let (first, end, _) = ws.borrow().palette.window;
+    assert!(first > 0, "{first}");
+    assert!(ws.borrow().dirty.palette_footer);
+    // The wheel moves the view, not the highlight.
+    assert_eq!(ws.borrow().palette.highlight, 0);
+    // A rebuild keeps the user's place, and the footer says where it is.
+    ws.take_dirty();
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    assert_eq!(ws.borrow().palette.window.0, first);
+    let json = app.a11y_json();
+    let range = format!("{}–{end} of {total}", first + 1);
+    assert!(json.contains(&range), "{range}\n{json}");
+    // An arrow key scrolls the highlight back into view.
+    assert!(app.dispatch_key(UiKey::Down { shift: false }));
+    assert_eq!(ws.borrow().palette.highlight, 1);
+    ws.take_dirty();
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let (first, end, _) = ws.borrow().palette.window;
+    assert!(first <= 1 && 1 < end, "{first}..{end}");
+}
+
+#[test]
 fn the_open_url_input_mode_opens_a_browser_panel() {
     use schnellui::UiKey;
     let dir = tempfile::tempdir().unwrap();
