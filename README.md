@@ -88,6 +88,10 @@ Reference and project docs:
 - [Extension API reference](crates/cmdterm/src/ext/README.md)
 - [SOUL.md](SOUL.md), [AGENTS.md](AGENTS.md), [CHANGELOG.md](CHANGELOG.md)
 
+## AI Disclosure
+
+This project is being developed with AI assistance.
+
 ## License
 
 Licensed under either of
