@@ -35,6 +35,12 @@ On the extension's page of the settings (Ctrl+,):
 - Never blocked: hosts no list blocks, in the same form. Use it when a list blocks a host
   you need, such as `sentry.io`.
 
+## On remote machines
+
+The manifest says `server = true`, so the Project page of a project on a
+scriptschnell-term remote machine can turn this extension on for that machine. The server
+then downloads and caches the same lists itself and its proxy refuses their hosts.
+
 ## Permissions
 
 `sandbox` and `network`. A shipped copy has them from the start; Revoke on its page of

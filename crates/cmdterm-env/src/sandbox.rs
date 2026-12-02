@@ -268,6 +268,12 @@ pub struct SandboxPolicy {
     /// Only bubblewrap applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<PathBuf>,
+    /// The proxy bridge on the sandbox's host, as the command line that
+    /// starts it, when that host is not this machine: a scriptschnell-term
+    /// server names its own when it hands out a proxy. `None` runs this
+    /// machine's own (see `proxy.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<Vec<String>>,
 }
 
 fn yes() -> bool {
@@ -418,6 +424,7 @@ impl SandboxPolicy {
     /// path that does not exist.
     pub fn local(writable: Vec<PathBuf>, hidden: &[PathBuf], network: bool) -> Self {
         let mut policy = Self {
+            bridge: None,
             kind: SandboxKind::native(),
             writable,
             read_only: Vec::new(),
@@ -674,7 +681,7 @@ impl SandboxPolicy {
             vars.push(("GIT_SSH_VARIANT".into(), "ssh".into()));
         }
         if let Some(bridge) = self.git_sign_bridge() {
-            vars.extend(git_sign_vars(bridge));
+            vars.extend(git_sign_vars(&bridge));
         }
         if self.kind == SandboxKind::Windows && ca.is_some() {
             for (key, value) in [
@@ -702,7 +709,18 @@ impl SandboxPolicy {
         if !reaches_bridge {
             return None;
         }
-        git_ssh_command(known_proxy_bridge()?)
+        git_ssh_command(&self.bridge_command()?)
+    }
+
+    /// The command line of the proxy bridge on the sandbox's host:
+    /// [`Self::bridge`], else this machine's own when it is a file the app
+    /// knows.
+    fn bridge_command(&self) -> Option<Vec<OsString>> {
+        match &self.bridge {
+            Some(bridge) if !bridge.is_empty() => Some(bridge.iter().map(OsString::from).collect()),
+            Some(_) => None,
+            None => known_proxy_bridge().map(<[OsString]>::to_vec),
+        }
     }
 
     /// The bridge that git runs as `gpg` and `ssh-keygen`, so commits and
@@ -712,12 +730,12 @@ impl SandboxPolicy {
     /// in sandboxes with the host's network (see
     /// `SandboxTarget::lower_bwrap`), and Seatbelt reads it in place. The
     /// Windows launcher has no bridge.
-    fn git_sign_bridge(&self) -> Option<&'static str> {
+    fn git_sign_bridge(&self) -> Option<String> {
         if self.kind == SandboxKind::Windows {
             return None;
         }
-        match known_proxy_bridge()? {
-            [program] => program.to_str(),
+        match self.bridge_command()?.as_slice() {
+            [program] => program.to_str().map(str::to_owned),
             _ => None,
         }
     }
@@ -1352,7 +1370,10 @@ impl SandboxTarget {
             let proxy = self.policy.proxy.as_ref();
             let ports = self.policy.ports.as_ref();
             if proxy.is_some() || ports.is_some() {
-                wrapper.extend(proxy_bridge().iter().cloned());
+                match &self.policy.bridge {
+                    Some(bridge) => wrapper.extend(bridge.iter().map(OsString::from)),
+                    None => wrapper.extend(proxy_bridge().iter().cloned()),
+                }
                 if let Some(proxy) = proxy {
                     wrapper.push("--port".into());
                     wrapper.push(proxy.port.to_string().into());
@@ -1379,7 +1400,7 @@ impl SandboxTarget {
             .proxy
             .as_ref()
             .and(self.policy.git_sign_bridge())
-            && wrapper.first().is_none_or(|program| program != bridge)
+            && wrapper.first().is_none_or(|program| *program != *bridge)
         {
             bind_wrapper(&mut args, &[bridge.into()]);
         }
@@ -1961,6 +1982,7 @@ mod tests {
     fn seatbelt_allows_writes_then_hides_and_cuts_the_network() {
         let dir = tempfile::tempdir().unwrap();
         let policy = SandboxPolicy {
+            bridge: None,
             kind: SandboxKind::Seatbelt,
             writable: vec![dir.path().join("missing")],
             read_only: vec![],
@@ -2038,6 +2060,7 @@ mod tests {
     #[test]
     fn the_windows_launcher_parses_what_the_target_passes() {
         let policy = SandboxPolicy {
+            bridge: None,
             kind: SandboxKind::Windows,
             writable: vec![PathBuf::from("C:/work")],
             read_only: vec![],

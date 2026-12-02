@@ -2,14 +2,17 @@
 //! their bubblewrap sandboxes, which always keep the host's network, can
 //! scope themselves away from its abstract Unix sockets (see `landlock.rs`).
 //!
-//! Those hosts have no program of ours. [`install_host_bridge`] copies this
-//! machine's `scriptschnell-term-proxy-bridge` to
+//! Those hosts have no program of ours. [`install_host_bridge`] copies one
+//! of this machine's bridges ([`HostBridges`]) to
 //! `${XDG_CACHE_HOME:-~/.cache}/scriptschnell-term/bin/HASH/` there, with
-//! the directory and the file readable by the user alone, when the host
-//! runs Linux on this build's architecture. A file with the same SHA-256
-//! already there is used as it is; one with another is replaced. The copy
-//! must then run there, which an older C library would prevent. Only then
-//! do new sandboxes on that host start under it.
+//! the directory and the file readable by the user alone: the one for the
+//! architecture `uname -m` names on a Linux host. Releases put a static
+//! build for every architecture they support beside the app
+//! (`scriptschnell-term-proxy-bridge-x86_64`, `-aarch64`), which runs on
+//! any C library, so an x86_64 app also serves arm64 hosts. A file with the
+//! same SHA-256 already there is used as it is; one with another is
+//! replaced. The copy must then run there. Only then do new sandboxes on
+//! that host start under it.
 //!
 //! Each sandbox checks the file's SHA-256 again when it starts
 //! ([`SSH_SCOPE`]) and runs without the bridge, with a warning, when it
@@ -63,13 +66,105 @@ pub fn host_bridge_wanted(host: &Environment) -> bool {
 /// copy of. Only the standalone program, which release builds put beside
 /// the app: the app itself, which a `cargo build -p cmdterm` runs as the
 /// bridge, is far too large to copy. `None` off Linux.
-pub fn local_bridge_program() -> Option<PathBuf> {
+fn local_bridge_program() -> Option<PathBuf> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     match crate::proxy::known_proxy_bridge()? {
         [program] => Some(PathBuf::from(program)),
         _ => None,
+    }
+}
+
+/// The name of the static bridge for `arch`, as `uname -m` and
+/// `std::env::consts::ARCH` name it, that releases put beside their
+/// programs.
+fn static_bridge_name(arch: &str) -> String {
+    format!("scriptschnell-term-proxy-bridge-{arch}")
+}
+
+/// The Linux bridges this machine can hand other machines, by the
+/// architecture `uname -m` names. Containers and pods that a server starts
+/// on other nodes take theirs from here too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostBridges {
+    programs: Vec<(String, PathBuf)>,
+}
+
+impl HostBridges {
+    /// Only `program`, for hosts on `arch`.
+    pub fn only(arch: &str, program: PathBuf) -> Self {
+        Self {
+            programs: vec![(arch.to_owned(), program)],
+        }
+    }
+
+    /// The bridges of this install: every static
+    /// `scriptschnell-term-proxy-bridge-<arch>` beside the running program,
+    /// then [`local_bridge_program`] for this build's architecture where no
+    /// static one stands in for it.
+    pub fn local() -> Self {
+        static LOCAL: OnceLock<HostBridges> = OnceLock::new();
+        LOCAL
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok();
+                let beside = exe.as_deref().and_then(Path::parent);
+                let mut bridges = beside.map(Self::beside).unwrap_or_default();
+                if let Some(program) = local_bridge_program() {
+                    bridges.add(std::env::consts::ARCH, program);
+                }
+                bridges
+            })
+            .clone()
+    }
+
+    /// The static bridges in `dir`, sorted by architecture.
+    fn beside(dir: &Path) -> Self {
+        let prefix = static_bridge_name("");
+        let mut programs: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let arch = name.to_str()?.strip_prefix(&prefix)?;
+                let valid = !arch.is_empty()
+                    && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                let path = entry.path();
+                (valid && path.is_file()).then(|| (arch.to_owned(), path))
+            })
+            .collect();
+        programs.sort();
+        Self { programs }
+    }
+
+    /// Adds `program` for `arch` unless one is there for it already.
+    fn add(&mut self, arch: &str, program: PathBuf) {
+        if self.program(arch).is_none() {
+            self.programs.push((arch.to_owned(), program));
+        }
+    }
+
+    /// The bridge for hosts on `arch`.
+    pub fn program(&self, arch: &str) -> Option<&Path> {
+        self.programs
+            .iter()
+            .find(|(have, _)| have == arch)
+            .map(|(_, program)| program.as_path())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.programs.is_empty()
+    }
+
+    /// The architectures there is a bridge for, as `x86_64, aarch64`.
+    fn architectures(&self) -> String {
+        let names: Vec<&str> = self
+            .programs
+            .iter()
+            .map(|(arch, _)| arch.as_str())
+            .collect();
+        names.join(", ")
     }
 }
 
@@ -82,11 +177,15 @@ pub enum HostBridge {
     Reused(String),
 }
 
-/// Blocking: puts `local`, this machine's bridge, on `host` as the module
-/// documentation says, and lets later sandboxes there use it. An error says
-/// why the host gets none; its sandboxes then start as before.
-pub fn install_host_bridge(host: &Environment, local: &Path) -> Result<HostBridge, String> {
-    let result = install(host, local);
+/// Blocking: puts the one of `bridges` for the host's architecture on
+/// `host` as the module documentation says, and lets later sandboxes there
+/// use it. An error says why the host gets none; its sandboxes then start
+/// as before.
+pub fn install_host_bridge(
+    host: &Environment,
+    bridges: &HostBridges,
+) -> Result<HostBridge, String> {
+    let result = install(host, bridges);
     let state = match &result {
         Ok((path, sha256, _)) => State::Ready {
             path: path.clone(),
@@ -103,16 +202,28 @@ pub fn install_host_bridge(host: &Environment, local: &Path) -> Result<HostBridg
 
 /// Checks the host's system, then the copy there, and copies when needed.
 /// Returns the path there, the SHA-256 and what it did.
-fn install(host: &Environment, local: &Path) -> Result<(String, String, HostBridge), String> {
+fn install(
+    host: &Environment,
+    bridges: &HostBridges,
+) -> Result<(String, String, HostBridge), String> {
     if !takes_host_bridge(host) {
         return Err("only SSH hosts and extension environments take a copy".into());
     }
-    let ours = format!("Linux {}", std::env::consts::ARCH);
     let theirs = text(host.command("uname").arg("-sm").stdout())?;
-    if !cfg!(target_os = "linux") || theirs != ours {
-        return Err(format!("the host runs {theirs}, this bridge {ours}"));
-    }
-    if local.file_name() != Some("scriptschnell-term-proxy-bridge".as_ref()) {
+    let local = match theirs.split_once(' ') {
+        Some(("Linux", arch)) => bridges.program(arch).ok_or_else(|| {
+            format!(
+                "the host runs Linux {arch}, and this app has bridges for {}",
+                match bridges.architectures() {
+                    list if list.is_empty() => "no architecture".to_owned(),
+                    list => list,
+                }
+            )
+        })?,
+        _ => return Err(format!("the host runs {theirs}, not Linux")),
+    };
+    let named = local.file_name().and_then(|name| name.to_str());
+    if !named.is_some_and(|name| name.starts_with("scriptschnell-term-proxy-bridge")) {
         return Err(format!(
             "{} is not a scriptschnell-term-proxy-bridge",
             local.display()
@@ -131,9 +242,15 @@ fn install(host: &Environment, local: &Path) -> Result<(String, String, HostBrid
     let (path, done) = if let Some(path) = answer.strip_prefix("same ") {
         (path.to_owned(), HostBridge::Reused(path.to_owned()))
     } else if let Some(dir) = answer.strip_prefix("copy ") {
+        let path = format!("{dir}/scriptschnell-term-proxy-bridge");
         host.copy_in(local, dir, &[])
             .map_err(|error| format!("cannot copy the bridge: {error}"))?;
-        let path = format!("{dir}/scriptschnell-term-proxy-bridge");
+        // copy_in keeps the file's name, which is the static one's.
+        if let Some(name) = named.filter(|name| *name != "scriptschnell-term-proxy-bridge") {
+            let from = format!("{dir}/{name}");
+            text(host.command("mv").args(["-f", &from, &path]).stdout())
+                .map_err(|error| format!("cannot name the bridge: {error}"))?;
+        }
         (path.clone(), HostBridge::Copied(path))
     } else {
         return Err(format!("unexpected answer from the host: {answer}"));
@@ -193,4 +310,36 @@ pub(crate) fn scope_args(host: &Environment) -> Option<Vec<OsString>> {
     };
     let args = ["sh", "-c", SSH_SCOPE, "sh", path, sha256];
     Some(args.map(OsString::from).to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_bridges_beside_the_app_count_by_architecture() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "scriptschnell-term-proxy-bridge-x86_64",
+            "scriptschnell-term-proxy-bridge-aarch64",
+            "scriptschnell-term-proxy-bridge",
+            "scriptschnell-term-proxy-bridge.d",
+            "scriptschnell-term-proxy-bridge-x86_64.1234.part",
+            "scriptschnell-term-remote",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("scriptschnell-term-proxy-bridge-riscv64")).unwrap();
+        let mut bridges = HostBridges::beside(dir.path());
+        assert_eq!(bridges.architectures(), "aarch64, x86_64");
+        let x86 = dir.path().join("scriptschnell-term-proxy-bridge-x86_64");
+        assert_eq!(bridges.program("x86_64"), Some(x86.as_path()));
+        assert_eq!(bridges.program("riscv64"), None);
+        // A static bridge stands in for this build's own.
+        bridges.add("x86_64", dir.path().join("scriptschnell-term-proxy-bridge"));
+        assert_eq!(bridges.program("x86_64"), Some(x86.as_path()));
+        bridges.add("s390x", dir.path().join("scriptschnell-term-proxy-bridge"));
+        assert_eq!(bridges.architectures(), "aarch64, x86_64, s390x");
+        assert!(HostBridges::beside(&dir.path().join("missing")).is_empty());
+    }
 }

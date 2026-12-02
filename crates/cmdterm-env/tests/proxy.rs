@@ -193,6 +193,7 @@ fn a_sandbox_with_the_whole_network_sends_real_secrets_only_through_the_proxy() 
     proxy.allow_any_host(true);
     let fake = cmdterm_env::fake_secret("real-token-for-the-test-0123");
     proxy.set_rules(cmdterm_env::ProxyRules {
+        logins: Vec::new(),
         secrets: vec![cmdterm_env::SecretRule {
             fake: fake.clone(),
             real: "real-token-for-the-test-0123".into(),
@@ -249,6 +250,7 @@ fn a_guard_blocks_git_push_to_a_real_forge() {
     let proxy =
         NetworkProxy::start(&dir.path().join("proxy.sock"), vec!["github.com".into()]).unwrap();
     proxy.set_rules(cmdterm_env::ProxyRules {
+        logins: Vec::new(),
         secrets: Vec::new(),
         guards: vec![cmdterm_env::GuardRule {
             id: "git.push".into(),

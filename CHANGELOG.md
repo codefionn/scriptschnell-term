@@ -46,6 +46,35 @@ All notable changes to scriptschnell-term are in this file. The format is
   encrypted connection. `"allow_jump": false` in `server.json` turns it off.
 - `scriptschnell-term-remote serve --server-dir DIR` reads the host key,
   `authorized_keys` and `server.json` from DIR, such as a mounted Kubernetes Secret.
+- Sandboxes on a scriptschnell-term remote machine with a restricted network now get a
+  filtering proxy that the server runs, with the allowed hosts, guards, blocklists,
+  logins and secrets of the app's settings. Guarded requests such as pushes ask in
+  the app as on this machine. Before, they had no proxy and kept the server's whole
+  network. Servers without this keep the old behavior, and the app says so once.
+- Agents can log in inside a sandbox on a remote machine without it ever holding a
+  real token: the server's proxy keeps the tokens of Claude Code, Codex, Gemini CLI
+  and Qwen Code logins, and of agents whose extension names a `sandbox.login`, in the
+  server's vault, and gives the sandbox fakes. A JWT's fake keeps its claims. Login
+  files such as `~/.codex/auth.json` show sandboxes a copy with fakes.
+- Projects on a remote machine have secrets the server keeps: the Project page sets
+  and deletes them, with the hosts they go to and an optional variable, and never
+  shows a value again. Sandboxes there get fakes that the server's proxy swaps.
+- Extensions whose `manifest.toml` says `server = true` can give their sandbox rules
+  and secrets to a remote machine's proxy. The Project page of a project there turns
+  them on per machine (`remote.sandbox_extensions`).
+- The shipped `blocklist`, `cargo`, `forge-clis`, `git-credentials`, `npm`, `nuget`,
+  `pypi` and `toolchains` extensions are made for servers and can be turned on per
+  remote machine. Their logins reach the server's vault, and sandboxes there get the
+  same fakes as here. The proxies of running remote sandboxes get changed rules, such
+  as a renewed login, without a restart.
+- Sandboxes on a remote machine's proxy hide the same home paths as here, such as
+  `~/.ssh`, `~/.aws` and `~/.git-credentials`, plus the extensions' hidden paths, and
+  get the settings' and the extensions' writable home directories in the server's home.
+- A remote server keeps its vault on another server with `"vault": {"remote":
+  "store:7722"}` in `server.json`. The store authorizes its key with
+  `scriptschnell-term-remote authorize --storage`, which allows nothing but storing and
+  reading that server's own entries. The Kubernetes operator keeps each machine's
+  vault key in its host key Secret.
 - Programs in sandboxes can open windows when `sandbox.gui` is on (Windows on the
   Sandboxing page), or for one project with Windows on its Project page. On Linux,
   bubblewrap gets the Wayland socket, the local X11 display's socket with its
@@ -70,6 +99,13 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Sandboxes on SSH hosts with another processor architecture than the app's, such as
+  an arm64 host reached from the x86_64 AppImage, now get the proxy bridge that keeps
+  them from the host's abstract Unix sockets. The AppImage and both variants of the
+  remote server's OCI image carry static bridges for x86_64 and aarch64
+  (`scriptschnell-term-proxy-bridge-x86_64`, `-aarch64`), which also run on hosts whose C
+  library is too old for the app's own build, and the copy goes to the host as
+  `scriptschnell-term-proxy-bridge` for the architecture its `uname -m` names.
 - The app no longer crashes right after it starts when the window is resized before
   the GPU takes over drawing, as on Hyprland, which tiles a window once it maps.
   The panic read "range end index ... out of range for slice" in schnellui's

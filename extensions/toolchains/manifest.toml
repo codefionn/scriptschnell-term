@@ -1,5 +1,6 @@
 title = "Toolchains"
 description = "Supports language toolchains and global tools in sandboxed terminals, including rustup, nvm, fnm, volta, npx, pnpm, bun, deno, pyenv, uv, go, dotnet tools, mise, asdf, and sdkman."
+server = true
 permissions = ["env", "sandbox"]
 
 [[settings]]

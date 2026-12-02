@@ -264,6 +264,14 @@
 ---@field login_vars? string[] variables the agent logs in with, which sandboxes keep although they look like credentials; needs the `env` permission
 ---@field keyring? table<string, string>[] the keyring secrets the agent logs in with, each by attributes it has, such as `{ service = "my-agent" }`; Linux sandboxes read and renew them without asking; needs the `secrets` permission
 ---@field guarded? table<string, string[][]> per synced file, the key paths whose changes ask; `*` matches any key
+---@field login? term.AgentLogin how the agent logs in, so the proxy keeps its tokens and sandboxes get fakes
+
+---@class term.AgentLogin
+---@field token_hosts string[] hosts the agent gets its tokens from; not `*`
+---@field token_paths string[] paths of the token requests there, each starting with `/`
+---@field fields string[] JSON fields of the token answer that hold tokens, such as `access_token`
+---@field api_hosts? string[] hosts the tokens go to besides the token hosts
+---@field files? table<string, table<string, string>> per login file in the home directory, the dotted JSON key that holds each field
 
 ---@class term.AgentSessions
 ---@field dir string the directory relative to `$HOME`

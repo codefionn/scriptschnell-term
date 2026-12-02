@@ -498,6 +498,7 @@ mod tests {
             revoked: None,
         });
         proxy.set_rules(ProxyRules {
+            logins: Vec::new(),
             secrets: Vec::new(),
             guards: builtin_guards(),
         });

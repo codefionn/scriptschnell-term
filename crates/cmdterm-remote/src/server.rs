@@ -65,6 +65,22 @@ pub struct ServerConfig {
     /// can, as they could open the same connection themselves. Default true.
     #[serde(default = "yes")]
     pub allow_jump: bool,
+    /// Where the vault of clients' project secrets and agents' logins is
+    /// (see [`crate::vault`]).
+    #[serde(default)]
+    pub vault: VaultConfig,
+}
+
+/// `vault` in `server.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    /// Another server (`host:port`) that keeps this server's vault, under
+    /// this server's key. That server lists the key with the `storage`
+    /// option and this one trusts its host key (`known_hosts`). Unset
+    /// keeps the vault in this server's data directory.
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 fn yes() -> bool {
@@ -80,6 +96,7 @@ impl Default for ServerConfig {
             share_projects: true,
             web_links_vm_only: false,
             allow_jump: true,
+            vault: VaultConfig::default(),
         }
     }
 }
@@ -100,6 +117,7 @@ impl ServerConfig {
     pub fn link_options(&self) -> KeyOptions {
         if self.web_links_vm_only {
             KeyOptions {
+                storage: false,
                 host: Some(false),
                 projects: Some(false),
             }
@@ -187,6 +205,8 @@ pub struct Server {
     /// Pre-handshake attempt limit per address, so unauthenticated callers
     /// cannot keep the post-quantum handshake busy.
     attempts: crate::rate::Attempts,
+    /// Clients' sandboxes with this server's proxy, and the vault.
+    sandboxes: Arc<crate::sandboxes::Sandboxes>,
 }
 
 impl Server {
@@ -200,6 +220,24 @@ impl Server {
     pub fn with_config(paths: Paths, identity: Identity, config: ServerConfig) -> Arc<Self> {
         let vms = config.firecracker.clone().map(VmManager::new);
         let sessions = Sessions::new(config.detached_limit());
+        let vault = crate::vault::Vault::open(&paths, config.vault.remote.as_deref())
+            .map_err(|error| error.to_string());
+        if let Err(error) = &vault {
+            eprintln!("the vault did not open, so sandboxes get no proxy here: {error}");
+        }
+        let sandbox_dir = crate::runtime_dir().join(format!("sandboxes-{}", std::process::id()));
+        // Sandboxes see neither this server's keys and vault nor its VMs.
+        let hidden = vec![
+            paths.keys_dir().to_path_buf(),
+            paths.dir.clone(),
+            paths.data.clone(),
+        ];
+        let sandboxes = crate::sandboxes::Sandboxes::new(
+            vault,
+            sandbox_dir,
+            paths.data.join("sandboxes"),
+            hidden,
+        );
         Arc::new(Self {
             identity,
             paths,
@@ -213,6 +251,7 @@ impl Server {
             links: Mutex::default(),
             linked: Mutex::default(),
             attempts: crate::rate::Attempts::new(),
+            sandboxes,
         })
     }
 
@@ -421,6 +460,7 @@ impl Server {
     /// Ends sessions and stops VMs. Call before the process exits.
     pub fn shutdown(&self) {
         self.sessions.stop_all();
+        self.sandboxes.stop();
         if let Some(vms) = &self.vms {
             vms.stop_all();
         }
@@ -463,6 +503,29 @@ struct ConnectionBackend<'a> {
 
 impl Backend for ConnectionBackend<'_> {
     fn open(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
+        let special = !spec.shell && spec.vm.is_empty();
+        if self.options.storage {
+            // Another server's key: its own vault entries, nothing else.
+            if special && spec.program == crate::vault::PROGRAM {
+                return self.vault(id, spec, out);
+            }
+            return Err("this key may only keep vault entries here (storage)".into());
+        }
+        if special && spec.program == crate::vault::PROGRAM {
+            self.may_run("")?;
+            return self.vault(id, spec, out);
+        }
+        if special && spec.program == crate::sandboxes::PROGRAM {
+            self.may_run("")?;
+            return Ok(self.server.sandboxes.open(id, self.client.short_id(), out));
+        }
+        if special && spec.program == crate::sandboxes::EVENTS {
+            self.may_run("")?;
+            return Ok(self
+                .server
+                .sandboxes
+                .events(id, &self.client.short_id(), out));
+        }
         if !spec.shell && spec.program == projects::PROGRAM && spec.vm.is_empty() {
             return self.projects(id, out);
         }
@@ -497,6 +560,29 @@ impl Backend for ConnectionBackend<'_> {
 }
 
 impl ConnectionBackend<'_> {
+    /// Answers a [`crate::vault::PROGRAM`] open.
+    fn vault(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
+        let vault = self.server.sandboxes.vault()?;
+        let caller = crate::vault::Caller {
+            owner: self.client.short_id(),
+            storage: self.options.storage,
+        };
+        let sandboxes = Arc::downgrade(&self.server.sandboxes);
+        let on_change = Arc::new(move |owner: &str, kind, scope: &str, name: &str| {
+            if let Some(sandboxes) = sandboxes.upgrade() {
+                sandboxes.changed(owner, kind, scope, name);
+            }
+        });
+        Ok(crate::vault::open(
+            id,
+            spec.args.clone(),
+            caller,
+            vault,
+            on_change,
+            out,
+        ))
+    }
+
     /// Answers a [`projects::PROGRAM`] open. A key that may not run
     /// commands on the host learns nothing about it.
     fn projects(&self, id: u32, out: Outbox) -> Result<Box<dyn Channel>, String> {

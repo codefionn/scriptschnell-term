@@ -56,6 +56,14 @@ On the extension's page of the settings (Ctrl+,):
   directories stay read-only and their hosts are not added.
 - Additional writable paths: extra directories sandboxes may write to. Paths may start with `~/`.
 
+## On remote machines
+
+The manifest says `server = true`, so the Project page of a project on a
+scriptschnell-term remote machine can turn this extension on for that machine. Its hosts
+apply to the server's proxy, and its directories in the home become writable in the
+server's home, where they exist there. Directories outside the home, as set by a
+variable such as `CARGO_HOME=/opt/cargo`, stay read-only on servers.
+
 ## Permissions
 
 `env` and `sandbox`. A shipped copy has them from the start; Revoke on its page of the

@@ -27,7 +27,8 @@
 use std::sync::Arc;
 
 use super::Shared;
-use crate::proxy::rules::{GuardMode, GuardRule, ProxyRules};
+use super::login::{AnswerFilter, LoginHook};
+use crate::proxy::rules::{GuardMode, GuardRule, LoginRule, ProxyRules};
 
 /// Longest request head or chunk line the filter keeps while it waits for
 /// the rest.
@@ -58,9 +59,13 @@ enum State {
 struct HeldRequest {
     method: String,
     target: String,
-    /// The head as it goes upstream, secrets revealed.
+    /// The head as it goes upstream, secrets revealed. For a login it
+    /// lacks `Content-Length` and the empty line, which follow once the
+    /// body's secrets are revealed.
     head: Vec<u8>,
     body: Vec<u8>,
+    /// Set for a request to a login's token endpoint.
+    login: Option<LoginRule>,
 }
 
 pub(in crate::proxy) struct RequestFilter {
@@ -77,6 +82,9 @@ pub(in crate::proxy) struct RequestFilter {
     /// The incomplete head or line read so far.
     pending: Vec<u8>,
     held: Option<HeldRequest>,
+    /// Tells the answers' side of the connection when a login's answer
+    /// comes.
+    login: LoginHook,
 }
 
 /// A response for a refused request. The connection closes after it.
@@ -104,7 +112,13 @@ impl RequestFilter {
             state: State::Head,
             pending: Vec::new(),
             held: None,
+            login: LoginHook::default(),
         }
+    }
+
+    /// The filter for what comes back on this filter's connection.
+    pub(in crate::proxy) fn answers(&self) -> AnswerFilter {
+        AnswerFilter::new(Arc::clone(&self.shared), self.login.clone())
     }
 
     /// This filter, but it applies guards only and reveals no secret.
@@ -144,15 +158,7 @@ impl RequestFilter {
                         continue;
                     }
                     let held = self.held.take().expect("a held request");
-                    let rules = self.rules();
-                    let body = Some(held.body.as_slice());
-                    for guard in rules.body_guards_for(&self.host, &held.method, &held.target, body)
-                    {
-                        let detail = detail(&held.body);
-                        self.decide(guard, &held.method, &held.target, Some(detail), body)?;
-                    }
-                    out.extend_from_slice(&held.head);
-                    out.extend_from_slice(&held.body);
+                    self.release(held, out)?;
                     self.state = self.after_request();
                 }
                 State::Body(left) | State::ChunkData(left) => {
@@ -237,6 +243,35 @@ impl RequestFilter {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Sends a held request on once its body is in: the guards that read
+    /// bodies decide, and a login's body gets its secrets and the head its
+    /// length.
+    fn release(&mut self, held: HeldRequest, out: &mut Vec<u8>) -> Result<(), Vec<u8>> {
+        let rules = self.rules();
+        let body = Some(held.body.as_slice());
+        for guard in rules.body_guards_for(&self.host, &held.method, &held.target, body) {
+            let detail = detail(&held.body);
+            self.decide(guard, &held.method, &held.target, Some(detail), body)?;
+        }
+        out.extend_from_slice(&held.head);
+        let Some(login) = held.login else {
+            out.extend_from_slice(&held.body);
+            return Ok(());
+        };
+        let revealed = rules.reveal_body(&self.host, &held.body);
+        let body = revealed.as_deref().unwrap_or(&held.body);
+        if !body.is_empty() || held.method.eq_ignore_ascii_case("POST") {
+            out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        let scope = (self.shared.login_scope.read().ok())
+            .and_then(|scope| scope.clone())
+            .or_else(|| self.scope.clone());
+        self.login.arm(&login, scope);
         Ok(())
     }
 
@@ -332,6 +367,16 @@ impl RequestFilter {
             self.decide(guard, method, target, None, None)?;
         }
         let wants_body = rules.wants_body(&self.host, method, target);
+        let login = rules.login(&self.host, method, target).cloned();
+        // Over a connection that reveals no secret, the answer could come
+        // from anyone, and a token in it would reach the sandbox as it is.
+        if login.is_some() && !self.secrets {
+            let body = format!(
+                "cmdterm sandbox: logins to {} pass only over a verified connection\n",
+                self.host
+            );
+            return Err(refusal("403 Forbidden", &body));
+        }
         let start = out.len();
         out.extend_from_slice(method.as_bytes());
         out.push(b' ');
@@ -389,6 +434,21 @@ impl RequestFilter {
             } else if name.eq_ignore_ascii_case("content-encoding") {
                 encoded |= !value.eq_ignore_ascii_case("identity");
             }
+            // A login's request asks for a plain answer and the end of the
+            // connection after it, and gets its length once its body is in.
+            if login.is_some()
+                && [
+                    "accept-encoding",
+                    "connection",
+                    "keep-alive",
+                    "content-length",
+                    "te",
+                ]
+                .iter()
+                .any(|skip| name.eq_ignore_ascii_case(skip))
+            {
+                continue;
+            }
             // Only headers that carry credentials get the real value; a
             // server echoes others, such as Origin or a request id.
             let revealed = if self.secrets && carries_credentials(name) {
@@ -409,6 +469,33 @@ impl RequestFilter {
                 "Content-Length and Transfer-Encoding cannot both be set",
             ));
         }
+        if let Some(login) = login {
+            if chunked || encoded || length.is_some_and(|n| n > MAX_BODY) {
+                out.truncate(start);
+                return Err(bad_request(
+                    "a login's request needs a sized, uncompressed body of at most 1 MiB",
+                ));
+            }
+            out.extend_from_slice(b"Accept-Encoding: identity\r\nConnection: close\r\n");
+            let held = HeldRequest {
+                method: method.to_owned(),
+                target: target.to_owned(),
+                head: out.split_off(start),
+                body: Vec::new(),
+                login: Some(login),
+            };
+            match length {
+                Some(n) if n > 0 => {
+                    self.held = Some(held);
+                    self.state = State::Held(n);
+                }
+                _ => {
+                    self.release(held, out)?;
+                    self.state = self.after_request();
+                }
+            }
+            return Ok(());
+        }
         out.extend_from_slice(b"\r\n");
         if wants_body {
             let readable = !chunked && !encoded && length.is_none_or(|n| n <= MAX_BODY);
@@ -419,6 +506,7 @@ impl RequestFilter {
                         target: target.to_owned(),
                         head: out.split_off(start),
                         body: Vec::new(),
+                        login: None,
                     });
                     self.state = State::Held(n);
                     return Ok(());
@@ -602,6 +690,10 @@ mod tests {
 
     fn shared(rules: ProxyRules) -> Arc<Shared> {
         Arc::new(Shared {
+            base: RwLock::default(),
+            learned: RwLock::default(),
+            login_sink: RwLock::new(None),
+            login_scope: RwLock::new(None),
             allowed: RwLock::new(Vec::new()),
             any_host: AtomicBool::new(false),
             tls: RwLock::new(None),
@@ -619,6 +711,7 @@ mod tests {
 
     fn rules() -> ProxyRules {
         ProxyRules {
+            logins: Vec::new(),
             secrets: vec![SecretRule {
                 fake: "FAKEFAKEFAKE".into(),
                 real: "real-token".into(),
@@ -699,6 +792,7 @@ mod tests {
     #[test]
     fn body_guards_hold_the_request_until_its_body_is_read() {
         let graphql = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: vec![GuardRule {
                 id: "github.merge".into(),
@@ -938,6 +1032,7 @@ mod tests {
             kind: None,
         };
         let shared = shared(ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: vec![
                 guard("create", GuardMode::Allow, "createPullRequest"),

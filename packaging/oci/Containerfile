@@ -5,6 +5,13 @@
 #
 #     bin/amd64/scriptschnell-term-remote  bin/amd64/scriptschnell-term-proxy-bridge
 #     bin/arm64/scriptschnell-term-remote  bin/arm64/scriptschnell-term-proxy-bridge
+#     bin/bridges/scriptschnell-term-proxy-bridge-x86_64
+#     bin/bridges/scriptschnell-term-proxy-bridge-aarch64
+#
+# Both images carry the static bridges of both architectures, which run on
+# any C library: the server copies the one for a host's `uname -m` to SSH
+# hosts, and containers and pods it starts on nodes of either architecture
+# can take theirs from /usr/local/bin, also by mounting this image.
 #
 # The server runs as cmdterm (uid 10000) with its keys, server.json and the
 # home directory's files under /home/cmdterm; mount a volume there to keep
@@ -39,6 +46,7 @@ RUN apt-get update \
       --shell /bin/bash cmdterm
 
 COPY --chmod=755 bin/${TARGETARCH}/scriptschnell-term-remote bin/${TARGETARCH}/scriptschnell-term-proxy-bridge /usr/local/bin/
+COPY --chmod=755 bin/bridges/scriptschnell-term-proxy-bridge-x86_64 bin/bridges/scriptschnell-term-proxy-bridge-aarch64 /usr/local/bin/
 
 USER 10000:10000
 WORKDIR /home/cmdterm

@@ -603,6 +603,7 @@ mod tests {
                 .unwrap();
         proxy.set_ssh_program(program);
         proxy.set_rules(ProxyRules {
+            logins: Vec::new(),
             secrets: Vec::new(),
             guards: builtin_guards(),
         });

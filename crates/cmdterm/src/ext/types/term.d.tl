@@ -371,6 +371,21 @@ global record Term
       keyring: {{string: string}}
       -- per synced file, key paths whose changes ask
       guarded: {string: {{string}}}
+      -- how the agent logs in, so the proxy keeps its tokens
+      login: AgentLogin
+   end
+
+   record AgentLogin
+      -- hosts the tokens come from; not "*"
+      token_hosts: {string}
+      -- paths of the token requests, each starting with "/"
+      token_paths: {string}
+      -- JSON fields of the token answer that hold tokens
+      fields: {string}
+      -- hosts the tokens go to besides the token hosts
+      api_hosts: {string}
+      -- per login file in $HOME, the dotted JSON key of each field
+      files: {string: {string: string}}
    end
 
    record AgentSessions

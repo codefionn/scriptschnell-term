@@ -213,9 +213,7 @@ impl Workspace {
             if !inner.settings.sandbox.allow_group(group, on) {
                 return;
             }
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
         }
         self.save_settings();
     }

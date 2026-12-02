@@ -1803,8 +1803,12 @@ fn ssh_hosts_get_the_sandbox_bridge_once_and_never_run_a_changed_one() {
         "kind": "ssh", "destination": "fakehost", "program": shim,
     }))
     .unwrap();
-    // A stand-in for the bridge that says when it runs.
-    let local = dir.path().join("bin/scriptschnell-term-proxy-bridge");
+    // A stand-in for the bridge that says when it runs, named like the
+    // static bridges releases put beside the app.
+    let local = dir.path().join("bin").join(format!(
+        "scriptschnell-term-proxy-bridge-{}",
+        std::env::consts::ARCH
+    ));
     std::fs::create_dir(local.parent().unwrap()).unwrap();
     std::fs::write(
         &local,
@@ -1818,18 +1822,25 @@ fn ssh_hosts_get_the_sandbox_bridge_once_and_never_run_a_changed_one() {
     .unwrap();
     std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let copied = cmdterm_env::install_host_bridge(&host, &local).unwrap();
+    let bridges = cmdterm_env::HostBridges::only(std::env::consts::ARCH, local.clone());
+    let copied = cmdterm_env::install_host_bridge(&host, &bridges).unwrap();
     let HostBridge::Copied(path) = copied else {
         panic!("expected a copy, got {copied:?}");
     };
     let cache = home.join(".cache/scriptschnell-term/bin");
     assert!(Path::new(&path).starts_with(&cache), "{path}");
+    assert!(path.ends_with("/scriptschnell-term-proxy-bridge"), "{path}");
+    let copies: Vec<_> = std::fs::read_dir(Path::new(&path).parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(copies, ["scriptschnell-term-proxy-bridge"]);
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(Path::new(&path)), 0o700);
     assert_eq!(mode(Path::new(&path).parent().unwrap()), 0o700);
     // Asked again, the host keeps its copy.
     assert_eq!(
-        cmdterm_env::install_host_bridge(&host, &local),
+        cmdterm_env::install_host_bridge(&host, &bridges),
         Ok(HostBridge::Reused(path.clone()))
     );
 
@@ -1871,10 +1882,18 @@ fn ssh_hosts_get_the_sandbox_bridge_once_and_never_run_a_changed_one() {
 
     // The next install replaces it.
     assert_eq!(
-        cmdterm_env::install_host_bridge(&host, &local),
+        cmdterm_env::install_host_bridge(&host, &bridges),
         Ok(HostBridge::Copied(path))
     );
     assert!(run().1.contains("bridge-ran"));
+
+    // A host on an architecture without a bridge gets none.
+    let elsewhere = cmdterm_env::HostBridges::only("not-this-arch", local);
+    let refused = cmdterm_env::install_host_bridge(&host, &elsewhere).unwrap_err();
+    assert!(
+        refused.contains("this app has bridges for not-this-arch"),
+        "{refused}"
+    );
 }
 
 /// A worktree's variables reach the shell on an SSH host, not only the

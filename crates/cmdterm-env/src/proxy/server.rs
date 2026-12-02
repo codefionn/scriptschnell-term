@@ -27,15 +27,17 @@ use std::time::Duration;
 
 use super::approval::Approvals;
 use super::blocklist::Blocking;
-use super::rules::ProxyRules;
+use super::rules::{ProxyRules, SecretRule};
 use super::{ProxyToken, SandboxProxy, host_allowed};
 
 mod http;
+mod login;
 mod sign;
 mod ssh;
 mod tls;
 
 use http::RequestFilter;
+pub use login::{LoginSink, LoginToken, login_fake_name};
 
 struct Shared {
     allowed: RwLock<Vec<String>>,
@@ -46,7 +48,17 @@ struct Shared {
     /// With `tls`, every tunnel is intercepted, not only the ones to hosts
     /// the rules inspect.
     intercept_all: AtomicBool,
+    /// The rules in force: [`Self::base`] with the [`Self::learned`]
+    /// secrets.
     rules: RwLock<Arc<ProxyRules>>,
+    /// The rules of [`NetworkProxy::set_rules`].
+    base: RwLock<Arc<ProxyRules>>,
+    /// The tokens kept from logins' answers, as secrets, by fake.
+    learned: RwLock<Vec<(String, SecretRule)>>,
+    /// Gets every token kept from a login's answer.
+    login_sink: RwLock<Option<LoginSink>>,
+    /// The scope logins' fakes are named by, in place of the endpoint's.
+    login_scope: RwLock<Option<Arc<str>>>,
     /// Hosts refused even when allowed.
     blocking: RwLock<Arc<Blocking>>,
     /// Where guards in `Ask` mode ask. Without it they refuse.
@@ -61,6 +73,48 @@ struct Shared {
     /// read from git's configuration for each request until set.
     signers: RwLock<Option<sign::Signers>>,
     stop: AtomicBool,
+}
+
+impl Shared {
+    /// Puts `base` and the learned secrets in force together.
+    fn apply_rules(&self) {
+        let base = self.base.read().map(|b| Arc::clone(&b)).unwrap_or_default();
+        let learned = self.learned.read().map(|l| l.clone()).unwrap_or_default();
+        let rules = if learned.is_empty() {
+            base
+        } else {
+            let mut rules = (*base).clone();
+            for (_, secret) in learned {
+                if !rules.secrets.iter().any(|s| s.fake == secret.fake) {
+                    rules.secrets.push(secret);
+                }
+            }
+            Arc::new(rules)
+        };
+        if let Ok(mut current) = self.rules.write() {
+            *current = rules;
+        }
+    }
+
+    /// Keeps a token from a login's answer in force.
+    fn keep(&self, token: &LoginToken) {
+        let name = login_fake_name(token.scope.as_deref(), &token.login, &token.field);
+        if let Ok(mut learned) = self.learned.write() {
+            learned.retain(|(kept, secret)| *kept != name && secret.fake != token.fake);
+            learned.push((name, login::secret(token)));
+        }
+        self.apply_rules();
+    }
+
+    /// Keeps a token the proxy just read from a login's answer, and tells
+    /// the sink.
+    fn learn(&self, token: &LoginToken) {
+        self.keep(token);
+        let sink = self.login_sink.read().ok().and_then(|sink| sink.clone());
+        if let Some(sink) = sink {
+            sink(token);
+        }
+    }
 }
 
 /// Opens a link a program in a sandbox asked for, see [`super::OPEN_HOST`]:
@@ -221,6 +275,10 @@ impl NetworkProxy {
             tls: RwLock::new(None),
             intercept_all: AtomicBool::new(false),
             rules: RwLock::default(),
+            base: RwLock::default(),
+            learned: RwLock::default(),
+            login_sink: RwLock::new(None),
+            login_scope: RwLock::new(None),
             blocking: RwLock::default(),
             approvals: RwLock::new(None),
             opener: RwLock::new(None),
@@ -309,9 +367,50 @@ impl NetworkProxy {
     /// Replaces the secrets and guards. Requests already read keep the
     /// rules they were read with.
     pub fn set_rules(&self, rules: ProxyRules) {
-        if let Ok(mut current) = self.shared.rules.write() {
-            *current = Arc::new(rules);
+        if let Ok(mut base) = self.shared.base.write() {
+            *base = Arc::new(rules);
         }
+        self.shared.apply_rules();
+    }
+
+    /// Hands every token the proxy keeps from a login's answer to `sink`,
+    /// which keeps it for the next start (see [`Self::learn`]).
+    pub fn set_login_sink(&self, sink: Option<LoginSink>) {
+        if let Ok(mut current) = self.shared.login_sink.write() {
+            *current = sink;
+        }
+    }
+
+    /// Names the fakes of logins' tokens by `scope` instead of the scope of
+    /// the endpoint the login came through, so endpoints of several
+    /// projects share one login, as the agent's files on the host do.
+    pub fn set_login_scope(&self, scope: Option<&str>) {
+        if let Ok(mut current) = self.shared.login_scope.write() {
+            *current = scope.map(Arc::from);
+        }
+    }
+
+    /// Puts a token kept before back in force, as if the proxy had just
+    /// read it from a login's answer, without telling the sink. Its fake
+    /// becomes the one its name hands out (see [`login_fake_name`]).
+    pub fn learn(&self, token: &LoginToken) {
+        let name = login_fake_name(token.scope.as_deref(), &token.login, &token.field);
+        let fake = super::rules::remember_named_fake(&name, &token.fake);
+        let token = LoginToken {
+            fake,
+            ..token.clone()
+        };
+        self.shared.keep(&token);
+    }
+
+    /// Forgets the tokens of `login` in `scope`, such as after the user
+    /// logged the agent out.
+    pub fn forget_login(&self, scope: Option<&str>, login: &str) {
+        let prefix = login_fake_name(scope, login, "");
+        if let Ok(mut learned) = self.shared.learned.write() {
+            learned.retain(|(name, _)| !name.starts_with(&prefix));
+        }
+        self.shared.apply_rules();
     }
 
     /// Replaces the blocked hosts and lists. Open connections keep their
@@ -473,8 +572,10 @@ pub(crate) fn splice<A: Duplex, B: Duplex>(a: A, b: B, early: &[u8]) {
     let _ = forward.join();
 }
 
-/// [`splice`] with `filter` between the client `a` and the upstream `b`.
+/// [`splice`] with `filter` between the client `a` and the upstream `b`,
+/// and its [`RequestFilter::answers`] the other way.
 fn splice_filtered<A: Duplex, B: Duplex>(a: A, b: B, mut filter: RequestFilter) {
+    let mut answers = filter.answers();
     let (Ok(mut a_read), Ok(mut a_reply), Ok(mut b_write)) = (a.split(), a.split(), b.split())
     else {
         return;
@@ -502,7 +603,22 @@ fn splice_filtered<A: Duplex, B: Duplex>(a: A, b: B, mut filter: RequestFilter) 
         b_write.close_write();
     });
     let (mut a, mut b) = (a, b);
-    let _ = io::copy(&mut b, &mut a);
+    let mut chunk = [0u8; 16 * 1024];
+    let mut out = Vec::new();
+    loop {
+        let n = match b.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        out.clear();
+        let done = answers.feed(&chunk[..n], &mut out);
+        if a.write_all(&out).is_err() || done {
+            break;
+        }
+    }
+    out.clear();
+    answers.finish(&mut out);
+    let _ = a.write_all(&out);
     a.close_write();
     let _ = forward.join();
 }
@@ -1394,6 +1510,7 @@ mod tests {
         let proxy =
             NetworkProxy::start(&dir.path().join("p.sock"), vec!["localhost".into()]).unwrap();
         proxy.set_rules(ProxyRules {
+            logins: Vec::new(),
             secrets: vec![SecretRule {
                 fake: "FAKE".into(),
                 real: "REAL".into(),
@@ -1526,6 +1643,7 @@ mod tests {
         );
         assert!(other.starts_with("HTTP/1.1 403"), "{other}");
         proxy.set_rules(ProxyRules {
+            logins: Vec::new(),
             secrets: Vec::new(),
             guards: vec![GuardRule {
                 id: "t.push".into(),
@@ -1553,6 +1671,7 @@ mod tests {
         assert!(ask(tcp(), &get).starts_with("HTTP/1.1 403"));
         proxy.set_allowed(vec!["localhost".into()]);
         proxy.set_rules(ProxyRules {
+            logins: Vec::new(),
             secrets: vec![SecretRule {
                 fake: "FAKE".into(),
                 real: "REAL".into(),

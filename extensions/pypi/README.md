@@ -18,6 +18,15 @@ Reload extensions after you change a login.
 The Registry logins page under Accounts (Ctrl+, then Accounts, then Registry logins) lists where it
 reads logins and the hosts it found logins for.
 
+## On remote machines
+
+The manifest says `server = true`, so the Project page of a project on a
+scriptschnell-term remote machine can turn this extension on for that machine. The
+extension still runs here and reads `~/.pypirc` and `TWINE_PASSWORD` on this machine. The server gets the real
+values once, keeps them in its vault and gives its sandboxes the same fakes, which its
+proxy swaps on the way out. The stand-in files go into the sandbox in the server's home
+directory. Turn it on only for servers you would trust with these logins.
+
 ## Permissions
 
 `env`, `filesystem`, `sandbox`, `secrets`, `guards`. A shipped copy has them from the start;

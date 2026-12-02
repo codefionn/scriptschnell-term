@@ -1,5 +1,6 @@
 title = "NuGet"
 description = "NuGet package cache and feed logins for sandboxes. Fake passwords stand in for real ones."
+server = true
 permissions = ["env", "filesystem", "sandbox", "secrets", "guards"]
 
 [logins]

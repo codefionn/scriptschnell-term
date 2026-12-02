@@ -1,5 +1,6 @@
 title = "Forge CLIs"
 description = "Logins of fj, tea, glab and gh for sandboxes. Fake tokens stand in for real ones."
+server = true
 permissions = ["env", "filesystem", "sandbox", "secrets", "run", "process"]
 
 [logins]

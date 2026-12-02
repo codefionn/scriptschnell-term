@@ -467,7 +467,14 @@ every project, a project can choose for itself on its Project page (`runtime` in
   session without Xwayland, a sandboxed program can bind `@/tmp/.X11-unix/X0`. The next
   X11 program you start outside the sandbox connects to it, so the sandbox sees what
   that program draws and copies, and can send it fake input.
-  Sandboxes on a remote machine or a VM always keep that machine's network and its
+  Sandboxes on a scriptschnell-term remote machine (not a VM) with a restricted network
+  get a proxy that the server runs, with the allowed hosts, guards, blocklists, logins
+  and secrets of this machine's settings and of the extensions turned on for that
+  machine (`remote.sandbox_extensions`). The server keeps real tokens and secrets in its
+  vault and gives the sandbox fakes; `crates/cmdterm-remote/README.md` covers it. When
+  the server has no such proxy, as older servers, the app shows a notice once and the
+  sandbox keeps that machine's network. Sandboxes on a VM, and those with a full network
+  on a remote machine, always keep that machine's network and its
   abstract sockets. A scriptschnell-term server there (`scriptschnell-term-remote serve`, or an app
   that serves its machine) restricts them the same way when that machine's kernel has
   Landlock ABI 6. Older servers and kernels start them without the restriction, and no
@@ -479,10 +486,14 @@ every project, a project can choose for itself on its Project page (`runtime` in
   sandboxes run that copy to restrict themselves as above, after checking its SHA-256
   again; a copy that changed is not run, and the sandbox prints a warning and starts
   without the restriction. The copy happens in the background, so sandboxes that start
-  before it is done start without it. Hosts that do not run Linux on this machine's
-  processor architecture, hosts whose C library is too old for the program, and app
-  builds without a `scriptschnell-term-proxy-bridge` beside the app (a plain `cargo build -p
-  cmdterm`) get no copy, and their sandboxes start without the restriction.
+  before it is done start without it. The AppImage carries static bridges for x86_64 and
+  aarch64 (`scriptschnell-term-proxy-bridge-x86_64`, `-aarch64` beside the app), which run on
+  any C library, and the app copies the one for the architecture the host's `uname -m`
+  names. Hosts that do not run Linux, hosts on an architecture without a bridge, and
+  app builds without one beside the app (a plain `cargo build -p cmdterm`, which only
+  serves hosts on this machine's architecture with its own
+  `scriptschnell-term-proxy-bridge`, if that runs there) get no copy, and their sandboxes start
+  without the restriction.
 - `sandbox.windows_appcontainer`: experimental, Windows only, off by default. The
   `scriptschnell-term-sandbox` launcher runs commands in an AppContainer (profile
   `cmdterm-sandbox-<project id>`) instead of under a write-restricted token. Writable
@@ -743,6 +754,23 @@ machine's row under Remote machines, or by hand:
   meanwhile.
 - `remote.fused[].hidden`: roots of that machine's projects you removed from the
   sidebar. They stay out until you delete them from this list.
+
+### Sandboxes on other machines
+
+A remote machine's server runs the proxy of sandboxes there (see Sandboxes above), so
+extensions' rules only reach it when the extension is made for servers (`server = true`
+in its `manifest.toml`) and you turned it on for that machine. The Project page of a
+project on a remote machine lists them with a switch each, and also sets the project's
+secrets there, which the server keeps and never sends back.
+
+Such a sandbox hides the `sandbox.hidden` paths in the home and makes the
+`sandbox.writable` ones writable, both in the server's home and only where they exist
+there. Paths outside your home on this machine are left out, since they mean nothing
+on the server. A writable path never uncovers a hidden one or the server's own
+directories.
+
+- `remote.sandbox_extensions`: per machine address, the extensions turned on there, as
+  `{"box:7722": ["npm", "cargo"]}`. A machine without an entry gets none.
 
 A machine shares the repositories in its own `state.json`, the ones its scriptschnell-term
 sidebar lists, and only those on the machine itself. A project the machine stops

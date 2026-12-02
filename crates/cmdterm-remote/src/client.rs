@@ -126,6 +126,85 @@ pub fn connect(paths: &Paths, address: &str) -> io::Result<Session<TcpStream>> {
     })
 }
 
+/// What a command run with [`call`] printed and its exit code.
+pub struct CallOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs `program` with `args` on the server at `address` over a direct
+/// connection with this machine's identity (see [`connect`]), gives it
+/// `input` and waits up to `timeout` for it to end. Servers use it to
+/// reach other servers, such as the one that keeps their vault.
+pub fn call(
+    paths: &Paths,
+    address: &str,
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> io::Result<CallOutput> {
+    let session = connect(paths, address)?;
+    let (mut reader, mut writer) = (session.reader, session.writer);
+    let spec = OpenSpec {
+        program: program.to_owned(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        ..OpenSpec::default()
+    };
+    let mut buf = Vec::new();
+    for msg in [
+        Msg::Open(1, spec),
+        Msg::Data(1, input.to_vec()),
+        Msg::Eof(1),
+    ] {
+        if matches!(&msg, Msg::Data(_, data) if data.is_empty()) {
+            continue;
+        }
+        msg.encode(&mut buf);
+        writer.write_frame(&buf)?;
+    }
+    buf.fill(0);
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut out = CallOutput {
+            code: -1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let mut frame = Vec::new();
+        let result = loop {
+            match reader.read_frame(&mut frame) {
+                Ok(true) => {}
+                Ok(false) => break Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                Err(error) => break Err(error),
+            }
+            match Msg::decode(&frame) {
+                Ok(Msg::Data(1, data)) => out.stdout.extend_from_slice(&data),
+                Ok(Msg::Stderr(1, data)) => out.stderr.extend_from_slice(&data),
+                Ok(Msg::Exit(1, code)) => {
+                    out.code = code;
+                    break Ok(out);
+                }
+                Ok(Msg::OpenFailed(1, why)) => break Err(io::Error::other(why)),
+                Ok(_) => {}
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    let result = rx.recv_timeout(timeout).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{address} did not answer within {}s", timeout.as_secs()),
+        )
+    })?;
+    let mut close = Vec::new();
+    Msg::Close(1).encode(&mut close);
+    let _ = writer.write_frame(&close);
+    result
+}
+
 fn connect_with(
     paths: &Paths,
     address: &str,

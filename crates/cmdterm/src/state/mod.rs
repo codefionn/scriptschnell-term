@@ -1099,6 +1099,11 @@ pub struct RemoteSettings {
     /// machine's own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fused: Vec<FusedMachine>,
+    /// Per remote machine (`host:port`), the extensions whose sandbox
+    /// rules its sandboxes get. Only extensions whose manifest says
+    /// `server = true` count.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sandbox_extensions: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for RemoteSettings {
@@ -1107,6 +1112,7 @@ impl Default for RemoteSettings {
             serve: false,
             listen: "0.0.0.0:7722".to_owned(),
             fused: Vec::new(),
+            sandbox_extensions: std::collections::BTreeMap::new(),
         }
     }
 }

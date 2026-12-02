@@ -344,6 +344,8 @@ struct Raw {
     settings: Vec<RawSetting>,
     #[serde(default)]
     logins: Option<Logins>,
+    #[serde(default)]
+    server: bool,
 }
 
 #[derive(Deserialize)]
@@ -436,6 +438,10 @@ pub struct Manifest {
     pub hosts: Vec<String>,
     pub settings: Vec<SettingSpec>,
     pub logins: Option<Logins>,
+    /// From `server`: its sandbox rules also work for sandboxes on a
+    /// scriptschnell-term server, which applies them there (its secrets,
+    /// guards, hosts and files). Default false.
+    pub server: bool,
 }
 
 impl Default for Manifest {
@@ -449,6 +455,7 @@ impl Default for Manifest {
             hosts: Vec::new(),
             settings: Vec::new(),
             logins: None,
+            server: false,
         }
     }
 }
@@ -488,6 +495,7 @@ impl Manifest {
             hosts,
             settings,
             logins: raw.logins,
+            server: raw.server,
         })
     }
 

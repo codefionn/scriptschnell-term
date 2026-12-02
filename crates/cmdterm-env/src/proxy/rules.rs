@@ -90,7 +90,7 @@ impl fmt::Debug for SecretRule {
 }
 
 /// Requests that publish something, such as `git push` or `cargo publish`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GuardRule {
     /// `<extension>.<name>`, the key of the user's choice in the settings.
     pub id: String,
@@ -163,18 +163,90 @@ impl GuardRule {
     }
 }
 
+/// A coding agent's login: the token endpoint where it trades a code, or a
+/// refresh token, for new tokens, and the hosts that take those tokens. The
+/// proxy reads the answers of the endpoint, keeps the tokens in them and
+/// gives the sandbox fakes instead (see `server/login.rs`), and puts the
+/// real ones back in requests to the token and API hosts, also in the body
+/// of the next token request. So an agent logs in and refreshes its login
+/// in a sandbox that never holds a real token.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LoginRule {
+    /// The agent's name, such as `claude-code`, which fakes are named by.
+    pub id: String,
+    /// Hosts of the token endpoint, as in the allowed hosts. Never `*`.
+    pub token_hosts: Vec<String>,
+    /// Paths of the token endpoint, without the query. A trailing `*`
+    /// matches every path that starts with the rest.
+    pub token_paths: Vec<String>,
+    /// Names of the fields in an answer's JSON or form body that hold
+    /// tokens, such as `access_token` and `refresh_token`. JSON fields
+    /// count at any depth.
+    pub fields: Vec<String>,
+    /// More hosts that take the tokens, such as the agent's API. Never `*`.
+    #[serde(default)]
+    pub api_hosts: Vec<String>,
+}
+
+impl LoginRule {
+    /// True when `method target` to `host` asks the token endpoint.
+    pub fn matches(&self, host: &str, method: &str, target: &str) -> bool {
+        if !method.eq_ignore_ascii_case("POST") || !host_allowed(&self.token_hosts, host) {
+            return false;
+        }
+        let target = normalize_target(target);
+        let path = target
+            .split_once('?')
+            .map_or(target.as_str(), |(path, _)| path);
+        self.token_paths.iter().any(|want| {
+            let want = want.to_ascii_lowercase();
+            match want.strip_suffix('*') {
+                Some(prefix) => path.starts_with(prefix),
+                None => path == want.trim_end_matches('/') || path == want,
+            }
+        })
+    }
+
+    /// The hosts its tokens go to: the token hosts and the API hosts.
+    pub fn hosts(&self) -> Vec<String> {
+        let mut hosts = self.token_hosts.clone();
+        for host in &self.api_hosts {
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
+            }
+        }
+        hosts
+    }
+
+    /// True when the rule names hosts and fields, and no host is `*`.
+    pub fn is_valid(&self) -> bool {
+        !self.id.is_empty()
+            && !self.token_hosts.is_empty()
+            && !self.token_paths.is_empty()
+            && !self.fields.is_empty()
+            && self
+                .hosts()
+                .iter()
+                .all(|host| !host.is_empty() && host != "*")
+    }
+}
+
 /// Everything the proxy does to requests besides filtering hosts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ProxyRules {
     pub secrets: Vec<SecretRule>,
     pub guards: Vec<GuardRule>,
+    /// Agents' logins whose tokens the proxy keeps from the sandbox.
+    pub logins: Vec<LoginRule>,
 }
 
 impl ProxyRules {
-    /// True when the proxy has no request to read: no secrets, and every
-    /// guard allows.
+    /// True when the proxy has no request to read: no secrets, no logins,
+    /// and every guard allows.
     pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty() && self.guards.iter().all(|g| g.mode == GuardMode::Allow)
+        self.secrets.is_empty()
+            && self.logins.is_empty()
+            && self.guards.iter().all(|g| g.mode == GuardMode::Allow)
     }
 
     /// True when the proxy reads the requests to `host`.
@@ -183,9 +255,35 @@ impl ProxyRules {
             .iter()
             .any(|secret| host_allowed(&secret.hosts, host))
             || self
+                .logins
+                .iter()
+                .any(|login| host_allowed(&login.hosts(), host))
+            || self
                 .guards
                 .iter()
                 .any(|guard| guard.mode != GuardMode::Allow && host_matches(&guard.hosts, host))
+    }
+
+    /// The login whose token endpoint `method target` to `host` asks.
+    pub fn login(&self, host: &str, method: &str, target: &str) -> Option<&LoginRule> {
+        self.logins
+            .iter()
+            .find(|login| login.matches(host, method, target))
+    }
+
+    /// `body` with the fakes of `host`'s secrets replaced by the real
+    /// values, or `None` when it holds none. Only the bodies of requests to
+    /// a token endpoint get this, for the refresh token they carry.
+    pub(crate) fn reveal_body(&self, host: &str, body: &[u8]) -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(body).ok()?;
+        let mut out: Option<String> = None;
+        for secret in self.secrets.iter().filter(|s| host_allowed(&s.hosts, host)) {
+            let current = out.as_deref().unwrap_or(text);
+            if !secret.fake.is_empty() && current.contains(&secret.fake) {
+                out = Some(current.replace(&secret.fake, &secret.real));
+            }
+        }
+        out.map(String::into_bytes)
     }
 
     /// The first guard that holds back `method target` to `host` by its
@@ -583,6 +681,20 @@ pub fn named_fake_secret(name: &str, real: &str) -> String {
     fake
 }
 
+/// Makes `fake` the fake of the credential `name` in this process, as
+/// [`named_fake_secret`] hands it out from then on, unless the name has
+/// one. A server that kept a login's fake across a restart puts it back
+/// this way, since sandboxes hold it in their files. Returns the fake the
+/// name has now.
+pub fn remember_named_fake(name: &str, fake: &str) -> String {
+    let mut fakes = fakes();
+    fakes
+        .by_name
+        .entry(name.to_owned())
+        .or_insert_with(|| fake.to_owned())
+        .clone()
+}
+
 #[derive(Default)]
 struct Fakes {
     by_real: HashMap<String, String>,
@@ -606,6 +718,64 @@ fn fakes() -> std::sync::MutexGuard<'static, Fakes> {
     static FAKES: OnceLock<Mutex<Fakes>> = OnceLock::new();
     let fakes = FAKES.get_or_init(Mutex::default);
     fakes.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The fake a login's token `name` goes by. A JSON Web Token keeps its
+/// header and claims and gets a random signature, so an agent can still
+/// read when it expires and who it belongs to, and a refreshed one gets a
+/// fake of its own. Other tokens keep one fake per name, see
+/// [`named_fake_secret`].
+pub fn login_fake(name: &str, real: &str) -> String {
+    let Some(fake) = jwt_fake(real) else {
+        return named_fake_secret(name, real);
+    };
+    let mut fakes = fakes();
+    if let Some(existing) = fakes.by_name.get(name)
+        && jwt_body(existing).is_some()
+        && jwt_body(existing) == jwt_body(real)
+    {
+        return existing.clone();
+    }
+    fakes.by_name.insert(name.to_owned(), fake.clone());
+    fake
+}
+
+/// The header and claims of a JSON Web Token, without its signature.
+fn jwt_body(token: &str) -> Option<&str> {
+    let (body, signature) = token.rsplit_once('.')?;
+    let (header, claims) = body.split_once('.')?;
+    let base64url = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if claims.contains('.')
+        || signature.len() < 16
+        || ![header, claims, signature].into_iter().all(base64url)
+    {
+        return None;
+    }
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header)
+        .ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    header.get("alg")?;
+    Some(body)
+}
+
+/// `real` with a random signature of the same length.
+fn jwt_fake(real: &str) -> Option<String> {
+    let body = jwt_body(real)?;
+    let length = real.len() - body.len() - 1;
+    let mut random = vec![0u8; length];
+    getrandom::fill(&mut random).ok()?;
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let signature: String = random
+        .iter()
+        .map(|&r| ALPHABET[usize::from(r) % ALPHABET.len()] as char)
+        .collect();
+    Some(format!("{body}.{signature}"))
 }
 
 fn new_fake(real: &str) -> String {
@@ -656,6 +826,39 @@ fn token_prefix(real: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn jwt_fakes_keep_the_claims_and_follow_refreshes() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let claims = |exp: u32| URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+        let token = |exp| format!("{header}.{}.{}", claims(exp), "s1gnature_".repeat(4));
+        let first = login_fake("test:jwt", &token(1));
+        assert_ne!(first, token(1));
+        assert_eq!(first.len(), token(1).len());
+        assert!(
+            first.starts_with(&format!("{header}.{}.", claims(1))),
+            "{first}"
+        );
+        assert_eq!(
+            login_fake("test:jwt", &token(1)),
+            first,
+            "the same token, the same fake"
+        );
+        let refreshed = login_fake("test:jwt", &token(2));
+        assert!(
+            refreshed.starts_with(&format!("{header}.{}.", claims(2))),
+            "{refreshed}"
+        );
+        assert_ne!(refreshed, first);
+        // Anything else keeps one fake per name.
+        let plain = login_fake("test:plain", "sk-ant-oat01-aaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            login_fake("test:plain", "sk-ant-oat01-bbbbbbbbbbbbbbbbbbbbbbbb"),
+            plain
+        );
+        assert!(jwt_body("a.b.c").is_none() && jwt_body("not-a-jwt").is_none());
+    }
+
     fn guard(hosts: &[&str], requests: &[&str], mode: GuardMode) -> GuardRule {
         GuardRule {
             id: "test.publish".into(),
@@ -683,6 +886,7 @@ mod tests {
     #[test]
     fn guards_see_through_escapes_dots_and_case() {
         let rules = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: vec![guard(
                 &["crates.io"],
@@ -716,6 +920,7 @@ mod tests {
         assert!(!rules.inspects("static.crates.io"));
 
         let git = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: vec![guard(
                 &["*"],
@@ -749,6 +954,7 @@ mod tests {
         );
 
         let allowed = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: vec![guard(&["*"], &["* /*"], GuardMode::Allow)],
         };
@@ -760,6 +966,7 @@ mod tests {
     #[test]
     fn the_builtin_guards_catch_pushes_and_let_fetches_through() {
         let rules = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: builtin_guards(),
         };
@@ -828,6 +1035,7 @@ mod tests {
     #[test]
     fn body_patterns_need_the_body() {
         let rules = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![],
             guards: vec![guard(
                 &["api.github.com"],
@@ -925,6 +1133,7 @@ mod tests {
     fn fakes_turn_real_only_for_their_hosts() {
         let fake = fake_secret("ghp_0123456789abcdefghijABCDEFGHIJ");
         let rules = ProxyRules {
+            logins: Vec::new(),
             secrets: vec![SecretRule {
                 fake: fake.clone(),
                 real: "ghp_0123456789abcdefghijABCDEFGHIJ".into(),

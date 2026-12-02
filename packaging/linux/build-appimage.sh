@@ -4,7 +4,10 @@
 #     packaging/linux/build-appimage.sh <target dir> <version> <out file>
 #
 # <target dir> holds scriptschnell-term, scriptschnell-term-remote and
-# scriptschnell-term-proxy-bridge from `cargo build --release`. APPIMAGETOOL names the
+# scriptschnell-term-proxy-bridge from `cargo build --release`. BRIDGES names a
+# directory of static bridges, scriptschnell-term-proxy-bridge-<arch> for every
+# architecture `uname -m` names (x86_64, aarch64), which the app copies to SSH
+# hosts of that architecture; the release requires both. APPIMAGETOOL names the
 # appimagetool binary (default: appimagetool on PATH). APPIMAGE_RUNTIME names
 # the type2 runtime file; without it appimagetool downloads the runtime
 # itself. fontconfig and
@@ -26,6 +29,11 @@ mkdir -p "$appdir/usr/bin" \
 for bin in scriptschnell-term scriptschnell-term-remote scriptschnell-term-proxy-bridge; do
   install -m 755 "$target_dir/$bin" "$appdir/usr/bin/$bin"
 done
+if [ -n "${BRIDGES:-}" ]; then
+  for arch in x86_64 aarch64; do
+    install -m 755 "$BRIDGES/scriptschnell-term-proxy-bridge-$arch" "$appdir/usr/bin/"
+  done
+fi
 install -m 755 "$here/AppRun" "$appdir/AppRun"
 install -m 644 "$here/scriptschnell-term.desktop" "$appdir/scriptschnell-term.desktop"
 install -m 644 "$here/scriptschnell-term.desktop" "$appdir/usr/share/applications/"

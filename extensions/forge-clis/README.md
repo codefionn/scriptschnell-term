@@ -64,6 +64,15 @@ again without gh's tokens. The proxy keeps the real ones, so terminals that alre
 keep working, and the extension asks `gh auth token` again right away when the active
 project is on this machine.
 
+## On remote machines
+
+The manifest says `server = true`, so the Project page of a project on a
+scriptschnell-term remote machine can turn this extension on for that machine. The
+extension still runs here and reads the CLIs' configuration files and `gh auth token` on this machine. The server gets the real
+values once, keeps them in its vault and gives its sandboxes the same fakes, which its
+proxy swaps on the way out. The stand-in files go into the sandbox in the server's home
+directory. OAuth logins renew here, and the server gets the new tokens with the next rules. Turn it on only for servers you would trust with these logins.
+
 ## Permissions
 
 `env`, `filesystem`, `sandbox`, `secrets`, `run` and `process` (to run `fj`, `glab`, `tea` and `gh` on

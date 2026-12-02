@@ -901,3 +901,120 @@ fn server_config_edits_keep_other_fields_and_reject_bad_values() {
     assert!(error.to_string().contains("offer_hots"), "{error}");
     assert!(!ServerConfig::load(&paths).unwrap().offer_host);
 }
+
+/// A server can keep its vault on another server, which keeps each storing
+/// server's entries apart and lets no client read them.
+#[test]
+fn a_server_keeps_its_vault_on_another() {
+    use cmdterm_remote::client;
+    use cmdterm_remote::vault::PROGRAM;
+    let store = setup(ServerConfig::default(), "");
+    let timeout = Duration::from_secs(20);
+    let call = |paths: &Paths, address: &str, args: &[&str], input: &[u8]| {
+        client::call(paths, address, PROGRAM, args, input, timeout).unwrap()
+    };
+
+    // Server a stores on the store server, with the storage option.
+    let a_paths = Paths::new(Some(store.root.join("a")));
+    let a_identity = Identity::load_or_generate(&a_paths.identity()).unwrap();
+    keys::authorize(
+        &Paths::new(Some(store.root.join("server"))).authorized_keys(),
+        &format!("storage {}", a_identity.public().to_line("a")),
+    )
+    .unwrap();
+    keys::trust_host(
+        &a_paths.known_hosts(),
+        &store.address,
+        store.server.public_key(),
+    )
+    .unwrap();
+    let config: ServerConfig =
+        serde_json::from_value(serde_json::json!({"vault": {"remote": store.address}})).unwrap();
+    let client_id = Identity::load(&store.client.identity()).unwrap();
+    keys::authorize(&a_paths.authorized_keys(), &client_id.public().to_line("c")).unwrap();
+    let a = Server::with_config(a_paths.clone(), a_identity, config);
+    let a_address = a.spawn("127.0.0.1:0").unwrap().to_string();
+    keys::trust_host(&store.client.known_hosts(), &a_address, a.public_key()).unwrap();
+
+    // The client sets a secret on a, which a keeps on the store server.
+    let secret = br#"{"value":"sk-delegated","hosts":["api.example"],"var":"API_KEY"}"#;
+    let out = call(
+        &store.client,
+        &a_address,
+        &["set", "secret", "/p", "api"],
+        secret,
+    );
+    assert_eq!(out.code, 0, "{}", text(&out.stderr));
+    let out = call(&store.client, &a_address, &["list", "secret", "/p"], b"");
+    assert!(
+        text(&out.stdout).contains("API_KEY"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!text(&out.stdout).contains("sk-delegated"));
+    assert!(
+        !a_paths.data.join("vault.redb").exists(),
+        "a keeps no vault of its own"
+    );
+
+    // On the store server the entry is a's, under the client's key.
+    let owner = client_id.public().short_id();
+    let out = call(
+        &a_paths,
+        &store.address,
+        &["store-get", &owner, "secret", "/p", "api"],
+        b"",
+    );
+    assert!(
+        text(&out.stdout).contains("sk-delegated"),
+        "{}",
+        text(&out.stderr)
+    );
+    // The store server's own client reads nothing, and sees no entries of a.
+    let out = call(
+        &store.client,
+        &store.address,
+        &["store-get", &owner, "secret", "/p", "api"],
+        b"",
+    );
+    assert_ne!(out.code, 0);
+    let out = call(
+        &store.client,
+        &store.address,
+        &["list", "secret", "/p"],
+        b"",
+    );
+    assert_eq!(text(&out.stdout), "[]");
+    // Another storing server sees none of a's entries.
+    let b_paths = Paths::new(Some(store.root.join("b")));
+    let b_identity = Identity::load_or_generate(&b_paths.identity()).unwrap();
+    keys::authorize(
+        &Paths::new(Some(store.root.join("server"))).authorized_keys(),
+        &format!("storage {}", b_identity.public().to_line("b")),
+    )
+    .unwrap();
+    keys::trust_host(
+        &b_paths.known_hosts(),
+        &store.address,
+        store.server.public_key(),
+    )
+    .unwrap();
+    let out = call(
+        &b_paths,
+        &store.address,
+        &["store-get", &owner, "secret", "/p", "api"],
+        b"",
+    );
+    assert_eq!(text(&out.stdout), "null", "{}", text(&out.stderr));
+    // A storage key runs nothing else.
+    let shell = client::call(
+        &a_paths,
+        &store.address,
+        "sh",
+        &["-c", "echo hi"],
+        b"",
+        timeout,
+    );
+    assert!(shell.is_err(), "a storage key ran a command");
+    a.shutdown();
+}

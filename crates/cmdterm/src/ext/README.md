@@ -31,7 +31,10 @@ extensions and skips your `extensions/` entirely.
 
 Every start writes the shipped extensions into the data directory: `aspnet-devcerts`, `azure-devops`, `bitbucket`, `blocklist`, `cargo`,
 `claude-code`, `coder`, `dotfiles`, `forge-clis`, `forgejo`, `git-credentials`, `gitea`, `github`, `gitlab`, `knowledge`, `kubernetes`, `npm`, `nuget`, `pypi` and `toolchains`, each with a `README.md`
-that says what it does. `aspnet-devcerts`, `coder` and `kubernetes` are off until you turn them on. They have the permissions their shipped `manifest.toml` declares without a grant,
+that says what it does. `aspnet-devcerts`, `coder` and `kubernetes` are off until you turn them on.
+`blocklist`, `cargo`, `forge-clis`, `git-credentials`, `npm`, `nuget`, `pypi` and
+`toolchains` are made for servers (`server = true`) and can be turned on for remote
+machines; the forge extensions' guards reach servers without that. They have the permissions their shipped `manifest.toml` declares without a grant,
 so they load right away; Revoke on their page takes that away, and a manifest you widened
 waits for a grant of the rest. A new version of the app updates their
 files, unless you changed or deleted them; `.bundled.json` in the data directory
@@ -90,6 +93,14 @@ permission" and not loaded. Grants are saved per extension under
 that later declares more waits for a grant of the new ones. Shipped extensions start
 with a grant of what their shipped manifest declares. A single
 `.lua` file, or a directory without a manifest, has no permissions.
+
+`server = true` says the extension's sandbox rules also work on a scriptschnell-term
+server, whose proxy then applies them to sandboxes there: its hosts, guards,
+blocklists, logins and the secrets it set with `term.secret`. Its Lua still runs only
+in the app; the server gets the rules it made, with the secrets' values, and keeps those
+in its vault. Set it only when the rules do not depend on this machine, such as on
+files only it has. The user turns such an extension on per remote machine, on the
+Project page of a project there.
 
 | Permission | Allows |
 | --- | --- |
@@ -824,6 +835,16 @@ with `~/`. They hold letters, digits and `._-/+@`, and no `..`.
   of one entry without asking under the `cmdterm.keyring` guard, as they may write the
   agent's login files; deleting it still asks. Use this for an agent that gives up on
   the keyring before the user could answer. It needs the `secrets` permission.
+  `login` says how the agent logs in, so sandboxes never see its real tokens:
+  `{ token_hosts = { "auth.example.com" }, token_paths = { "/oauth/token" },
+  fields = { "access_token", "refresh_token" }, api_hosts = { "api.example.com" },
+  files = { [".my-agent/auth.json"] = { ["tokens.access_token"] = "access_token" } } }`.
+  When a sandbox's request to a token host and path gets an answer with those JSON
+  fields, the proxy keeps their values and gives the sandbox fakes, which it swaps back
+  on requests to the token and API hosts. `files` maps a login file in the home
+  directory to the JSON keys (dotted paths) that hold each field; sandboxes on a
+  scriptschnell-term server see a copy with fakes in their place. Hosts may not be `*`;
+  paths start with `/`.
 - `npm` names the packages the agent is published as. The update check offers to
   update a global npm or mise install of one.
 

@@ -1,5 +1,6 @@
 title = "Git over HTTPS"
 description = "HTTPS logins for git hosts in sandboxes. Fake tokens stand in for real ones."
+server = true
 permissions = ["env", "filesystem", "sandbox", "secrets"]
 
 [logins]

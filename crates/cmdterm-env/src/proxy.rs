@@ -79,15 +79,18 @@ pub(crate) use ssh::GIT_SSH_FLAG;
 pub use approval::{Approval, Approvals};
 pub use blocklist::{Blocking, Blocklist};
 pub use rules::{
-    AGENT_SETTINGS_GUARD, GuardKind, GuardMode, GuardRule, KEYRING_GUARD, OPEN_URL_GUARD,
-    ProxyRules, SecretRule, builtin_guards, fake_secret, named_fake_secret, valid_request_pattern,
+    AGENT_SETTINGS_GUARD, GuardKind, GuardMode, GuardRule, KEYRING_GUARD, LoginRule,
+    OPEN_URL_GUARD, ProxyRules, SecretRule, builtin_guards, fake_secret, login_fake,
+    named_fake_secret, remember_named_fake, valid_request_pattern,
 };
 #[cfg(unix)]
 pub use server::proxy_bridge_main;
 pub(crate) use server::{
     Duplex, authorized, connect, read_head, respond, splice, split_authority, unauthorized,
 };
-pub use server::{LinkOpener, NetworkProxy, Refusal, RefusalLog};
+pub use server::{
+    LinkOpener, LoginSink, LoginToken, NetworkProxy, Refusal, RefusalLog, login_fake_name,
+};
 pub use sign::GIT_SIGN_GUARD;
 
 /// The host name programs in a sandbox ask the proxy to open a link at, as
@@ -295,6 +298,17 @@ pub(crate) fn proxy_bridge() -> &'static [OsString] {
         let exe = std::env::current_exe().ok();
         bridge_command(exe.as_deref(), BUILT_IN_BRIDGE.get(), Path::is_file)
     })
+}
+
+/// The command line of this machine's proxy bridge, for a sandbox policy
+/// built elsewhere ([`crate::SandboxPolicy::bridge`]): a server hands it
+/// to the clients whose sandboxes run here. `None` when the bridge is not
+/// a file the app knows.
+pub fn proxy_bridge_command() -> Option<Vec<String>> {
+    known_proxy_bridge()?
+        .iter()
+        .map(|word| word.to_str().map(str::to_owned))
+        .collect()
 }
 
 /// [`proxy_bridge`], unless it is only the name of a program on `PATH`

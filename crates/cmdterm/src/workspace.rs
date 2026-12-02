@@ -2899,9 +2899,7 @@ impl Workspace {
             let inner = &mut *inner;
             inner.settings = Settings::default();
             inner.tr = Lang::resolve(&inner.settings.language).strings();
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.full = true;
         }
         self.stop_serving();
@@ -3145,9 +3143,7 @@ impl Workspace {
             let inner = &mut *inner;
             inner.settings = settings;
             inner.tr = Lang::resolve(&inner.settings.language).strings();
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.full = true;
         }
         self.apply_font();
@@ -3180,7 +3176,8 @@ impl Workspace {
         {
             let mut inner = self.0.borrow_mut();
             let probed = inner.settings_ui.machines.probe.changed()
-                | inner.settings_ui.machines.vpn.changed();
+                | inner.settings_ui.machines.vpn.changed()
+                | inner.settings_ui.machines.secrets.changed();
             let agents = inner.settings_ui.agents.changed();
             if (agents || probed) && inner.settings_ui.open {
                 inner.dirty.settings = true;

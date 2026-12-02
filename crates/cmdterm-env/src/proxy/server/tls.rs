@@ -39,6 +39,7 @@ use rustls::{
 
 use super::Duplex;
 use super::http::RequestFilter;
+use super::login::AnswerFilter;
 
 /// Leaf certificates kept per host before the cache starts over.
 const MAX_LEAVES: usize = 1024;
@@ -416,18 +417,20 @@ fn relay<A: Duplex, B: Duplex>(
     else {
         return;
     };
+    let answers = filter.as_ref().map(RequestFilter::answers);
     let forward = {
         let (a_conn, b_conn) = (Arc::clone(&a_conn), Arc::clone(&b_conn));
-        thread::spawn(move || pump(a_read, &a_conn, a_write, &b_conn, b, filter))
+        thread::spawn(move || pump(a_read, &a_conn, a_write, &b_conn, b, filter, None))
     };
-    pump(b_read, &b_conn, b_write, &a_conn, a, None);
+    pump(b_read, &b_conn, b_write, &a_conn, a, None, answers);
     let _ = forward.join();
 }
 
 /// Reads records from `from_sock` into `from`, and writes the plaintext
 /// into `to`, through `filter` if there is one. Stops at the end of
 /// `from`'s stream, on an error or when the filter refuses a request (its
-/// response goes back to `from`), then closes `to` for writing.
+/// response goes back to `from`), then closes `to` for writing. The
+/// answers' direction has `answers` instead, which can end it too.
 fn pump<A: Duplex, B: Duplex>(
     mut from_sock: A,
     from: &Mutex<Connection>,
@@ -435,6 +438,7 @@ fn pump<A: Duplex, B: Duplex>(
     to: &Mutex<Connection>,
     mut to_out: B,
     mut filter: Option<RequestFilter>,
+    mut answers: Option<AnswerFilter>,
 ) {
     let mut raw = [0u8; 16 * 1024];
     let mut plain = [0u8; 16 * 1024];
@@ -477,9 +481,15 @@ fn pump<A: Duplex, B: Duplex>(
         }
         if !data.is_empty() {
             let mut refused = None;
+            let mut answered = false;
             if let Some(filter) = filter.as_mut() {
                 filtered.clear();
                 refused = filter.feed(&data, &mut filtered).err();
+                std::mem::swap(&mut data, &mut filtered);
+            }
+            if let Some(answers) = answers.as_mut() {
+                filtered.clear();
+                answered = answers.feed(&data, &mut filtered);
                 std::mem::swap(&mut data, &mut filtered);
             }
             let Ok(mut conn) = to.lock() else {
@@ -490,6 +500,9 @@ fn pump<A: Duplex, B: Duplex>(
             }
             drop(conn);
             data.clear();
+            if answered {
+                break;
+            }
             if let Some(response) = refused {
                 if let Ok(mut conn) = from.lock() {
                     let _ = conn.writer().write_all(&response);
@@ -511,6 +524,11 @@ fn pump<A: Duplex, B: Duplex>(
         chunk = &raw[..n];
     }
     if let Ok(mut conn) = to.lock() {
+        if let Some(answers) = answers.as_mut() {
+            filtered.clear();
+            answers.finish(&mut filtered);
+            let _ = conn.writer().write_all(&filtered);
+        }
         conn.send_close_notify();
         let _ = flush(&mut conn, &mut to_out);
     }
@@ -715,6 +733,7 @@ mod tests {
             NetworkProxy::start(&dir.path().join("p.sock"), vec!["localhost".into()]).unwrap();
         let port = &proxy.endpoint();
         proxy.set_rules(ProxyRules {
+            logins: Vec::new(),
             secrets: vec![SecretRule {
                 fake: "npm_FAKE".into(),
                 real: "npm_REAL".into(),

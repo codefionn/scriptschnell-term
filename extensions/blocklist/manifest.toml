@@ -1,5 +1,6 @@
 title = "Blocklist"
 description = "Blocks ad, tracker, and malware hosts in sandboxes using HaGeZi's DNS blocklist, cached for a week."
+server = true
 permissions = ["sandbox", "network"]
 # Where the HaGeZi lists come from. The hosts of "More lists" are allowed as well.
 hosts = ["raw.githubusercontent.com", "codeberg.org"]

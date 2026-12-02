@@ -86,6 +86,11 @@ enum Command {
         /// Never share this machine's projects with the key.
         #[arg(long)]
         no_projects: bool,
+        /// The key is another server's, which keeps its vault here
+        /// (server.json's vault.remote). It may keep and read back its own
+        /// entries and do nothing else.
+        #[arg(long, conflicts_with_all = ["host", "projects"])]
+        storage: bool,
     },
     /// Fetch a server's key and add it to known_hosts after you confirm it.
     Trust {
@@ -355,6 +360,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             host,
             projects,
             no_projects,
+            storage,
         } => {
             let line = match key {
                 Some(key) => key,
@@ -369,6 +375,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             let options = keys::KeyOptions {
                 host: (vm_only || host).then_some(host),
                 projects: (projects || no_projects).then_some(projects),
+                storage,
             };
             let line = options.prefix(line.trim());
             keys::authorize(&paths.authorized_keys(), &line)?;

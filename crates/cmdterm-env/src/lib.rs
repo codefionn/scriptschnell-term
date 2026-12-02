@@ -68,12 +68,13 @@ pub use dirs::AppDirs;
 pub use display::pass_display;
 pub use engines::{hide_engines, pass_engines};
 pub use host_bridge::{
-    HostBridge, host_bridge_wanted, install_host_bridge, local_bridge_program, takes_host_bridge,
+    HostBridge, HostBridges, host_bridge_wanted, install_host_bridge, takes_host_bridge,
 };
 #[cfg(target_os = "linux")]
 pub use keyring::{Action as KeyringAction, KeyringBus};
 pub use landlock::{BUILT_IN_BRIDGE_FLAG, SCOPE_EXE_VAR, landlock_scopes, scope_exe};
 pub use ports::{ListeningPort, PortHub};
+pub use proxy::proxy_bridge_command;
 #[cfg(unix)]
 pub use proxy::proxy_bridge_main;
 pub use proxy::{
@@ -82,7 +83,10 @@ pub use proxy::{
     SandboxProxy, SecretRule, builtin_guards, fake_secret, host_allowed, named_fake_secret,
     set_built_in_proxy_bridge, set_proxy_bridge, valid_host_pattern, valid_request_pattern,
 };
-pub use proxy::{NetworkProxy, PROXY_USER, ProxyToken, Refusal, RefusalLog};
+pub use proxy::{
+    LoginRule, LoginSink, LoginToken, NetworkProxy, PROXY_USER, ProxyToken, Refusal, RefusalLog,
+    login_fake, login_fake_name, remember_named_fake,
+};
 pub use sandbox::{SandboxKind, SandboxLaunch, SandboxPolicy, SandboxTarget, set_sandbox_launcher};
 pub use seatbelt::{
     SandboxWarning, sandbox_warnings_pending, take_sandbox_warnings, warm_seatbelt_probe,

@@ -97,6 +97,7 @@ fn git_in_a_sandbox_clones_and_pushes_over_ssh() {
     .unwrap();
     proxy.set_ssh_program(fake_ssh(dir.path(), &server));
     proxy.set_rules(ProxyRules {
+        logins: Vec::new(),
         secrets: Vec::new(),
         guards: builtin_guards(),
     });

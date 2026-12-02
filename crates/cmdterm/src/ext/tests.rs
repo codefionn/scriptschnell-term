@@ -3951,6 +3951,7 @@ fn shipped_forges_guard_change_requests_on_their_accounts() {
         ]
     );
     let proxy = ProxyRules {
+        logins: Vec::new(),
         secrets: vec![],
         guards: rules.guards.clone(),
     };
@@ -4025,6 +4026,7 @@ fn every_shipped_forge_guards_create_comment_and_merge() {
     }
     let azure = shipped_alone("azure-devops", &["network", "guards"], Default::default());
     let proxy = cmdterm_env::ProxyRules {
+        logins: Vec::new(),
         secrets: vec![],
         guards: azure.sandbox_rules().guards.clone(),
     };
@@ -4292,4 +4294,77 @@ fn agents_need_their_permissions_and_are_checked() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn agents_name_their_logins_and_only_server_extensions_reach_servers() {
+    let all: Permissions = [Permission::Agents, Permission::Sandbox]
+        .into_iter()
+        .collect();
+    let source = r#"term.agent{ name = "ext-test-oauth", config_dir = ".oauth",
+        sandbox = { login = {
+            token_hosts = { "auth.example.com" }, token_paths = { "/oauth/token" },
+            fields = { "access_token", "refresh_token" }, api_hosts = { "api.example.com" },
+            files = { [".oauth/auth.json"] = { ["tokens.access_token"] = "access_token" } },
+        } } }"#;
+    let mut host = ExtensionHost::new();
+    host.load_source_with("oauth", source, all).unwrap();
+    let login = host.agents()[0].sandbox.login.clone().unwrap();
+    assert_eq!(login.token_hosts, ["auth.example.com"]);
+    assert_eq!(login.token_paths, ["/oauth/token"]);
+    assert_eq!(login.fields, ["access_token", "refresh_token"]);
+    assert_eq!(login.api_hosts, ["api.example.com"]);
+    assert_eq!(
+        login.files,
+        [(
+            ".oauth/auth.json".to_owned(),
+            vec![("tokens.access_token".to_owned(), "access_token".to_owned())]
+        )]
+    );
+    // A login that would send tokens anywhere, or names no fields, fails.
+    for bad in [
+        r#"{ token_hosts = { "*" }, token_paths = { "/t" }, fields = { "a" } }"#,
+        r#"{ token_hosts = { "a.example" }, token_paths = { "t" }, fields = { "a" } }"#,
+        r#"{ token_hosts = { "a.example" }, token_paths = { "/t" }, fields = {} }"#,
+        r#"{ token_hosts = { "a.example" }, token_paths = { "/t" }, fields = { "a" },
+            files = { ["/etc/passwd"] = { a = "a" } } }"#,
+    ] {
+        let source = format!(
+            r#"term.agent{{ name = "ext-test-bad-oauth", config_dir = ".bad",
+                sandbox = {{ login = {bad} }} }}"#
+        );
+        assert!(
+            ExtensionHost::new()
+                .load_source_with("bad-oauth", &source, all)
+                .is_err(),
+            "{bad}"
+        );
+    }
+
+    // Only extensions made for servers, and turned on for that one, give
+    // their sandbox rules to a server.
+    let rules = r#"term.sandbox{ hosts = { "registry.example" } }"#;
+    let (local, errors) = load_with_manifest(
+        "local-only",
+        "permissions = [\"sandbox\"]\n",
+        rules,
+        &Default::default(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(local.server_sandbox_rules(|_| true).hosts.is_empty());
+    let (server, errors) = load_with_manifest(
+        "for-servers",
+        "server = true\npermissions = [\"sandbox\"]\n",
+        rules,
+        &Default::default(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(server.extensions().any(|ext| ext.server));
+    assert_eq!(
+        server
+            .server_sandbox_rules(|name| name == "for-servers")
+            .hosts,
+        ["registry.example"]
+    );
+    assert!(server.server_sandbox_rules(|_| false).hosts.is_empty());
 }

@@ -138,6 +138,7 @@ pub fn client<S: Duplex>(
             writer,
             peer: server_key,
             options: KeyOptions {
+                storage: false,
                 host: flags
                     .first()
                     .is_some_and(|f| f & FLAG_VM_ONLY != 0)

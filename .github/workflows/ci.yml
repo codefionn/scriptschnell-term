@@ -170,8 +170,64 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  appimage:
+  # The static bridges, built natively for each architecture on musl, so they
+  # run on any C library. The AppImage and the server image carry both: the
+  # app and the server copy the one for a host's architecture to SSH hosts,
+  # and containers and pods on other nodes take theirs from the image.
+  bridges:
     needs: [check, version]
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install musl-gcc
+        run: |
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | sudo xargs -0r rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-bridge-${{ matrix.arch }}
+
+      # ring's C parts build with musl-gcc, which cc only finds by itself for
+      # x86_64.
+      - name: Build
+        run: |
+          set -euo pipefail
+          target_env="$(echo "$TARGET" | tr - _)"
+          export "CC_$target_env=musl-gcc"
+          cargo build --release --locked -p cmdterm-env \
+            --bin scriptschnell-term-proxy-bridge --target "$TARGET"
+          mkdir -p dist/bridges
+          bridge="dist/bridges/scriptschnell-term-proxy-bridge-${{ matrix.arch }}"
+          cp "target/$TARGET/release/scriptschnell-term-proxy-bridge" "$bridge"
+          file "$bridge" | tee /dev/stderr | grep -Eq 'static(ally|-pie) linked'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bridge-linux-${{ matrix.arch }}
+          path: dist/bridges
+          if-no-files-found: error
+
+  appimage:
+    needs: [check, version, bridges]
     # The oldest supported runner, so the AppImage runs on older glibc.
     runs-on: ubuntu-22.04
     env:
@@ -214,6 +270,12 @@ jobs:
       # name carries no version: it stays right after an update.
       # packaging/linux/sign-release.sh signs it, and release.yml checks that
       # the signed copy is this AppImage with only a signature added.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bridge-linux-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bridges
+
       - name: Pack the AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -221,7 +283,8 @@ jobs:
           set -euo pipefail
           out="$GITHUB_WORKSPACE/dist/linux-x86_64"
           mkdir -p "$out"
-          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" packaging/linux/build-appimage.sh \
+          BRIDGES="$RUNNER_TEMP/bridges" APPIMAGETOOL="$RUNNER_TEMP/appimagetool" \
+            packaging/linux/build-appimage.sh \
             target/release "$VERSION" "$out/scriptschnell-term.AppImage"
 
       - uses: actions/upload-artifact@v7
@@ -274,7 +337,7 @@ jobs:
   # signs the digest in oci-unsigned with cosign, and release.yml checks the
   # signatures before it tags the digest <version>, <major>.<minor> and latest.
   oci:
-    needs: [version, appimage, remote-arm64]
+    needs: [version, appimage, remote-arm64, bridges]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -299,6 +362,12 @@ jobs:
         with:
           name: remote-linux-arm64
           path: oci/bin/arm64
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bridge-linux-*
+          merge-multiple: true
+          path: oci/bin/bridges
 
       # Only the base image's own commands run for arm64, under QEMU.
       - uses: docker/setup-qemu-action@v4

@@ -1141,6 +1141,13 @@ impl Workspace {
                 self.refresh_machines();
                 self.refresh_vpn();
             }
+            // A remote project's page lists the secrets its server keeps.
+            SettingsSection::Project => {
+                let active = self.borrow().state.active().map(|project| project.id);
+                if let Some(id) = active {
+                    self.load_remote_secrets(id);
+                }
+            }
             _ => {}
         }
     }

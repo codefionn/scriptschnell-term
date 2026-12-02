@@ -1934,6 +1934,159 @@ pub fn project_answers_section(
     page(title, column)
 }
 
+/// What the Project page shows of a project on a scriptschnell-term server.
+struct RemotePage {
+    address: String,
+    secrets: crate::machines::RemoteSecrets,
+    name: String,
+    value: String,
+    var: String,
+    hosts: String,
+    error: Option<String>,
+    /// Server-ready extensions as (name, title, on for this machine).
+    extensions: Vec<(String, String, bool)>,
+}
+
+/// The Project page's secrets on the project's server and the extensions
+/// its sandboxes get there.
+fn project_remote_section(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    id: u64,
+    remote: RemotePage,
+) -> Column {
+    use crate::machines::RemoteSecrets;
+    let tr = ws.tr();
+    column = column
+        .child(section_title(tr.remote_secrets))
+        .child(note(scheme, tr.remote_secrets_note));
+    match &remote.secrets {
+        RemoteSecrets::Loaded { project, entries } if *project == id => {
+            if entries.is_empty() {
+                column = column.child(label(scheme, tr.remote_secrets_none));
+            }
+            for entry in entries {
+                let mut subtitle = entry.hosts.join(", ");
+                if let Some(var) = &entry.var {
+                    subtitle = format!("${var}  {subtitle}");
+                }
+                let remove = ws.clone();
+                let target = entry.name.clone();
+                column = column.child(item(
+                    entry.name.clone(),
+                    subtitle,
+                    vec![Box::new(
+                        remove_icon((tr.remove_named)(&entry.name))
+                            .on_click(move || remove.remove_remote_secret(id, &target)),
+                    )],
+                    REMOVE_WIDTH,
+                ));
+            }
+        }
+        RemoteSecrets::Failed { project, error } if *project == id => {
+            column = column.child(label(scheme, (tr.remote_secrets_failed)(error)));
+        }
+        _ => column = column.child(label(scheme, tr.remote_secrets_loading)),
+    }
+    let refresh = ws.clone();
+    column = column.child(
+        button(tr.remote_secrets_refresh, tr.remote_secrets_refresh)
+            .width(BUTTON_WIDTH)
+            .on_click(move || refresh.load_remote_secrets(id)),
+    );
+    let half = ((page_width() - GAP) / 2.0).floor();
+    column = column.child(
+        Row::new()
+            .gap(GAP)
+            .align(Align::Center)
+            .child(hinted(
+                scheme,
+                input(
+                    ws,
+                    MachineText::SecretName,
+                    tr.remote_secret_name,
+                    remote.name,
+                    half,
+                ),
+            ))
+            .child(hinted(
+                scheme,
+                input(
+                    ws,
+                    MachineText::SecretVar,
+                    tr.remote_secret_var,
+                    remote.var,
+                    half,
+                ),
+            )),
+    );
+    let typed_value = ws.clone();
+    let add = ws.clone();
+    let value_width = page_width() - BUTTON_WIDTH - GAP;
+    column = column
+        .child(hinted(
+            scheme,
+            input(
+                ws,
+                MachineText::SecretHosts,
+                tr.remote_secret_hosts,
+                remote.hosts,
+                page_width(),
+            ),
+        ))
+        .child(
+            Row::new()
+                .gap(GAP)
+                .align(Align::Center)
+                .child(hinted(
+                    scheme,
+                    PasswordInput::new(remote.value)
+                        .text_size(INPUT_TEXT_SIZE)
+                        .hint(tr.remote_secret_value)
+                        .height(INPUT_HEIGHT)
+                        .width(value_width)
+                        .on_input(move |value| {
+                            typed_value.set_machine_text(MachineText::SecretValue, value);
+                        }),
+                ))
+                .child(
+                    button(tr.remote_secret_add, tr.remote_secret_add)
+                        .width(BUTTON_WIDTH)
+                        .on_click(move || add.add_remote_secret(id)),
+                ),
+        );
+    if let Some(error) = remote.error {
+        column = column.child(label(scheme, error));
+    }
+    column = column
+        .child(section_title(tr.remote_extensions))
+        .child(note(scheme, tr.remote_extensions_note));
+    if remote.extensions.is_empty() {
+        column = column.child(label(scheme, tr.remote_extensions_none));
+    }
+    for (name, title, on) in remote.extensions {
+        let toggle = ws.clone();
+        let address = remote.address.clone();
+        let switch = Named(
+            title.clone().into(),
+            ThemeProvider::new(
+                scheme.switch_theme(),
+                Switch::new(on).on_toggle(move |on| {
+                    toggle.set_remote_sandbox_extension(&address, &name, on);
+                }),
+            ),
+        );
+        column = column.child(item(
+            title,
+            String::new(),
+            vec![Box::new(switch)],
+            SWITCH_ROOM,
+        ));
+    }
+    column
+}
+
 pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     let inner = ws.borrow();
     let tr = inner.tr;
@@ -1973,6 +2126,26 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         Some((id, typed)) if *id == project.id => typed.clone(),
         _ => project.base.clone().unwrap_or_default(),
     };
+    let remote = crate::remote_sandbox::server_of(&project.env).map(|address| {
+        let form = &inner.settings_ui.machines.form;
+        let enabled = crate::remote_sandbox::enabled(&inner.settings, address);
+        RemotePage {
+            address: address.to_owned(),
+            secrets: inner.settings_ui.machines.secrets.get(),
+            name: form.secret_name.clone(),
+            value: form.secret_value.clone(),
+            var: form.secret_var.clone(),
+            hosts: form.secret_hosts.clone(),
+            error: form.secret_error.clone(),
+            extensions: (inner.ext.extensions())
+                .filter(|ext| ext.server)
+                .map(|ext| {
+                    let on = enabled.contains(&ext.name);
+                    (ext.name.clone(), ext.display_name().to_owned(), on)
+                })
+                .collect(),
+        }
+    });
     drop(inner);
 
     let place = format!("{}  {}", project.env.label(), project.root.display());
@@ -2145,6 +2318,10 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     );
     if let Some(error) = env_error {
         column = column.child(label(scheme, error));
+    }
+
+    if let Some(remote) = remote {
+        column = project_remote_section(ws, scheme, column, id, remote);
     }
 
     column = column

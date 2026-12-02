@@ -1639,6 +1639,11 @@ fn agent_sandbox(runtime: &Runtime, table: TableHandle) -> RuntimeResult<AgentSa
         }
         _ => return Err(agent_error("'sandbox.guarded' must be a table")),
     }
+    let login = match runtime.table_get(table, &Value::from("login"))? {
+        Value::Nil => None,
+        Value::Table(login) => Some(agent_login(runtime, login)?),
+        _ => return Err(agent_error(LOGIN)),
+    };
     Ok(AgentSandbox {
         writable,
         read_only,
@@ -1647,6 +1652,78 @@ fn agent_sandbox(runtime: &Runtime, table: TableHandle) -> RuntimeResult<AgentSa
         login_vars,
         keyring,
         guarded,
+        login,
+    })
+}
+
+const LOGIN: &str = "'sandbox.login' must be a table with 'token_hosts', 'token_paths' and 'fields', and optional 'api_hosts' and 'files'";
+
+/// `sandbox.login` of `term.agent`.
+fn agent_login(runtime: &Runtime, table: TableHandle) -> RuntimeResult<crate::ext::AgentLogin> {
+    let list = |key: &str| -> RuntimeResult<Vec<String>> {
+        match runtime.table_get(table, &Value::from(key))? {
+            Value::Nil => Ok(Vec::new()),
+            Value::Table(list) => string_list(runtime, list, key),
+            _ => Err(agent_error(LOGIN)),
+        }
+    };
+    let token_hosts = list("token_hosts")?;
+    let token_paths = list("token_paths")?;
+    let fields = list("fields")?;
+    let api_hosts = list("api_hosts")?;
+    let host_ok = |host: &String| host != "*" && cmdterm_env::valid_host_pattern(host);
+    if token_hosts.is_empty()
+        || token_paths.is_empty()
+        || fields.is_empty()
+        || !token_hosts.iter().chain(&api_hosts).all(host_ok)
+        || !token_paths.iter().all(|path| path.starts_with('/'))
+        || token_hosts.len() + api_hosts.len() > 32
+        || fields.len() > 16
+    {
+        return Err(agent_error(LOGIN));
+    }
+    let mut files = Vec::new();
+    match runtime.table_get(table, &Value::from("files"))? {
+        Value::Nil => {}
+        Value::Table(map) => {
+            let mut key = Value::Nil;
+            loop {
+                let (next, keys) = runtime.table_next(map, &key)?;
+                if matches!(next, Value::Nil) {
+                    break;
+                }
+                let Value::String(path) = &next else {
+                    return Err(agent_error(LOGIN));
+                };
+                let path = lossy(path);
+                key = next.clone();
+                let path = home_relative(&path).ok_or_else(|| {
+                    agent_error(format!(
+                        "'sandbox.login.files' names '{path}', which is not a path in the home directory"
+                    ))
+                })?;
+                let Value::Table(keys) = keys else {
+                    return Err(agent_error(
+                        "'sandbox.login.files' maps a file to { [\"json.key\"] = \"field\" }",
+                    ));
+                };
+                let mut pairs = string_map(runtime, keys, LOGIN)?;
+                pairs.sort();
+                files.push((path, pairs));
+            }
+        }
+        _ => return Err(agent_error(LOGIN)),
+    }
+    if files.len() > 8 {
+        return Err(agent_error(LOGIN));
+    }
+    files.sort();
+    Ok(crate::ext::AgentLogin {
+        token_hosts,
+        token_paths,
+        fields,
+        api_hosts,
+        files,
     })
 }
 

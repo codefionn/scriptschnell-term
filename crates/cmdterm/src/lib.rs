@@ -33,6 +33,7 @@ mod monitor;
 mod notifications;
 mod open_url;
 mod project_env;
+mod remote_sandbox;
 mod runtime;
 mod search;
 pub mod state;

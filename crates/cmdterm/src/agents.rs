@@ -1035,6 +1035,13 @@ fn render(template: &str, config: &str, docs: &str) -> String {
 use custom::CustomIntegration;
 pub use custom::{CustomAgent, revision as custom_revision, set as set_custom};
 
+/// How an agent logs in, see [`Agent::sandbox_login`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxLogin {
+    pub rule: cmdterm_env::LoginRule,
+    pub files: Vec<cmdterm_remote::sandboxes::CredentialFile>,
+}
+
 /// Names and programs extension agents may not take: those of [`Agent::ALL`]
 /// and the other agents the helper names in `cmdterm_session`.
 const BUILTIN_NAMES: &[&str] = &[
@@ -1710,6 +1717,129 @@ impl Agent {
             Agent::Custom(agent) => agent.synced,
             _ => &[],
         }
+    }
+
+    /// How the agent logs in, for sandboxes on a scriptschnell-term server
+    /// that keeps logins itself (`cmdterm_remote::sandboxes`): its token
+    /// endpoint, the fields of the answer that hold tokens, the hosts that
+    /// take them, and the files it keeps them in. The server's proxy keeps
+    /// the tokens and hands the sandbox fakes. `None` for agents whose
+    /// login the app does not know; their API keys still pass as fakes
+    /// through [`Self::login_vars`].
+    pub fn sandbox_login(self) -> Option<SandboxLogin> {
+        let strings = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let file =
+            |path: &str, fields: &[(&str, &str)]| cmdterm_remote::sandboxes::CredentialFile {
+                path: path.to_owned(),
+                login: self.program().to_owned(),
+                fields: (fields.iter())
+                    .map(|(key, field)| ((*key).to_owned(), (*field).to_owned()))
+                    .collect(),
+            };
+        let rule =
+            |token_hosts: &[&str], token_paths: &[&str], fields: &[&str], api_hosts: &[&str]| {
+                cmdterm_env::LoginRule {
+                    id: self.program().to_owned(),
+                    token_hosts: strings(token_hosts),
+                    token_paths: strings(token_paths),
+                    fields: strings(fields),
+                    api_hosts: strings(api_hosts),
+                }
+            };
+        let tokens = ["access_token", "refresh_token"];
+        let (rule, files) = match self {
+            // Claude Code's OAuth login, kept in ~/.claude/.credentials.json
+            // on Linux.
+            Agent::ClaudeCode => (
+                rule(
+                    &["console.anthropic.com", "platform.claude.com"],
+                    &["/v1/oauth/token"],
+                    &tokens,
+                    &["api.anthropic.com"],
+                ),
+                vec![file(
+                    ".claude/.credentials.json",
+                    &[
+                        ("claudeAiOauth.accessToken", "access_token"),
+                        ("claudeAiOauth.refreshToken", "refresh_token"),
+                    ],
+                )],
+            ),
+            // The ChatGPT login of Codex. Its ID token stays: Codex reads
+            // the account from it, and no API takes it.
+            Agent::Codex => (
+                rule(
+                    &["auth.openai.com"],
+                    &["/oauth/token"],
+                    &tokens,
+                    &["chatgpt.com", "api.openai.com"],
+                ),
+                vec![file(
+                    ".codex/auth.json",
+                    &[
+                        ("tokens.access_token", "access_token"),
+                        ("tokens.refresh_token", "refresh_token"),
+                        ("OPENAI_API_KEY", "api_key"),
+                    ],
+                )],
+            ),
+            // The Google login of Gemini CLI.
+            Agent::Gemini => (
+                rule(
+                    &["oauth2.googleapis.com"],
+                    &["/token"],
+                    &tokens,
+                    &[
+                        "cloudcode-pa.googleapis.com",
+                        "generativelanguage.googleapis.com",
+                    ],
+                ),
+                vec![file(
+                    ".gemini/oauth_creds.json",
+                    &[
+                        ("access_token", "access_token"),
+                        ("refresh_token", "refresh_token"),
+                    ],
+                )],
+            ),
+            // The Qwen OAuth login of Qwen Code.
+            Agent::Qwen => (
+                rule(
+                    &["chat.qwen.ai"],
+                    &["/api/v1/oauth2/token"],
+                    &tokens,
+                    &["portal.qwen.ai", "dashscope.aliyuncs.com"],
+                ),
+                vec![file(
+                    ".qwen/oauth_creds.json",
+                    &[
+                        ("access_token", "access_token"),
+                        ("refresh_token", "refresh_token"),
+                    ],
+                )],
+            ),
+            Agent::Custom(agent) => {
+                let login = agent.login?;
+                (
+                    cmdterm_env::LoginRule {
+                        id: self.program().to_owned(),
+                        token_hosts: login.token_hosts.clone(),
+                        token_paths: login.token_paths.clone(),
+                        fields: login.fields.clone(),
+                        api_hosts: login.api_hosts.clone(),
+                    },
+                    (login.files.iter())
+                        .map(|(path, fields)| cmdterm_remote::sandboxes::CredentialFile {
+                            path: path.clone(),
+                            login: self.program().to_owned(),
+                            fields: fields.clone(),
+                        })
+                        .collect(),
+                )
+            }
+            _ => return None,
+        };
+        Some(SandboxLogin { rule, files })
     }
 
     /// The variable that moves the agent's configuration directory, with
@@ -5186,6 +5316,7 @@ cat "$out/second" "$out/second.err"
                 by_name: true,
             }),
             sandbox: crate::ext::AgentSandbox {
+                login: None,
                 writable: vec![format!(".{name}")],
                 read_only: vec![format!(".{name}/settings.json")],
                 synced: vec![format!(".{name}/settings.json")],

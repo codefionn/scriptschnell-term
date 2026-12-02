@@ -43,6 +43,12 @@ ML-DSA-65 identities, X25519 + ML-KEM-768 key exchange).
 - **Fused projects**: toggle the switch next to a trusted remote machine on **Settings >
   Remote machines** (`remote.fused`) to display that machine's shared projects directly
   in your local sidebar.
+- **Sandboxes and secrets**: the server runs the filtering proxy of sandboxes there and
+  keeps real logins and secrets in its vault, so sandboxes only see fakes. The Project
+  page of a remote project sets its secrets (they can be replaced or deleted, never read
+  back) and turns server-ready extensions on for that machine. A server can keep its
+  vault on another server (`vault.remote` in `server.json`, a key authorized with
+  `--storage` there), which only reaches its own entries.
 
 For CLI key commands, `authorized_keys` options, `server.json` and protocol details, see
 [crates/cmdterm-remote/README.md](../crates/cmdterm-remote/README.md).

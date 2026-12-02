@@ -158,7 +158,8 @@ fn host_network_sandboxes_cannot_reach_the_hosts_abstract_sockets() {
     let (abstract_socket, _) = run_client(&sandbox, &name, port);
     assert_eq!(abstract_socket, "got u");
     let bridge = PathBuf::from(env!("CARGO_BIN_EXE_scriptschnell-term-proxy-bridge"));
-    cmdterm_env::install_host_bridge(&ssh, &bridge).unwrap();
+    let bridges = cmdterm_env::HostBridges::only(std::env::consts::ARCH, bridge);
+    cmdterm_env::install_host_bridge(&ssh, &bridges).unwrap();
     let (abstract_socket, tcp) = run_client(&sandbox, &name, port);
     assert!(
         abstract_socket.starts_with("failed:"),

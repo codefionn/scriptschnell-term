@@ -103,6 +103,12 @@ pub enum MachineText {
     /// The host or secret label of a new entry on the project's Allowed or
     /// Blocked page.
     ProjectAnswerHost,
+    /// A new project secret on a remote machine, on the Project page: its
+    /// name, value, variable and hosts.
+    SecretName,
+    SecretValue,
+    SecretVar,
+    SecretHosts,
     Vm(VmField),
 }
 
@@ -144,6 +150,14 @@ pub struct MachineForm {
     pub project_guard: Option<String>,
     /// The host or secret label typed for that entry.
     pub project_answer_host: String,
+    /// A new project secret on a remote machine. The value leaves the form
+    /// as soon as it is sent.
+    pub secret_name: String,
+    pub secret_value: String,
+    pub secret_var: String,
+    pub secret_hosts: String,
+    /// Why the last secret was refused.
+    pub secret_error: Option<String>,
     /// The Firecracker fields in [`VmField::ALL`] order. Empty until the
     /// first read of `server.json` fills them.
     pub vm: Vec<String>,
@@ -161,6 +175,10 @@ impl MachineForm {
             MachineText::ProjectEnvName => &mut self.project_env_name,
             MachineText::ProjectEnvValue => &mut self.project_env_value,
             MachineText::ProjectAnswerHost => &mut self.project_answer_host,
+            MachineText::SecretName => &mut self.secret_name,
+            MachineText::SecretValue => &mut self.secret_value,
+            MachineText::SecretVar => &mut self.secret_var,
+            MachineText::SecretHosts => &mut self.secret_hosts,
             MachineText::Vm(field) => {
                 if self.vm.len() < VmField::ALL.len() {
                     self.vm.resize(VmField::ALL.len(), String::new());
@@ -250,6 +268,23 @@ impl<T: Clone + Default> Shared<T> {
     }
 }
 
+/// The project secrets a remote machine keeps for one project: names,
+/// variables and hosts, never values.
+#[derive(Clone, Debug, Default)]
+pub enum RemoteSecrets {
+    #[default]
+    Unknown,
+    Loading,
+    Loaded {
+        project: u64,
+        entries: Vec<cmdterm_remote::vault::EntryInfo>,
+    },
+    Failed {
+        project: u64,
+        error: String,
+    },
+}
+
 /// What the last VPN scan found.
 #[derive(Clone, Default)]
 pub struct VpnScan {
@@ -272,6 +307,8 @@ pub struct MachinesUi {
     pub form: MachineForm,
     pub probe: Shared<Probe>,
     pub vpn: Shared<VpnScan>,
+    /// The active remote project's secrets, as its server lists them.
+    pub secrets: Shared<RemoteSecrets>,
     /// Ready-made image builds, by image name.
     pub jobs: Shared<BTreeMap<&'static str, ImageJob>>,
     /// Finished builds already applied to the server and the page.
@@ -789,6 +826,7 @@ impl Workspace {
             return;
         }
         let options = keys::KeyOptions {
+            storage: false,
             host: vm_only.then_some(false),
             projects: None,
         };
@@ -1118,9 +1156,7 @@ impl Workspace {
             let mut inner = self.borrow_mut();
             let inner = &mut *inner;
             inner.settings.sandbox.restrict_network = on;
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.settings = true;
         }
         self.save_settings();
@@ -1134,9 +1170,7 @@ impl Workspace {
             let mut inner = self.borrow_mut();
             let inner = &mut *inner;
             inner.settings.sandbox.host_network = on;
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.settings = true;
         }
         self.save_settings();
@@ -1183,9 +1217,7 @@ impl Workspace {
             if !inner.settings.sandbox.set_guard_mode(id, kind, mode) {
                 return;
             }
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.settings = true;
         }
         self.save_settings();
@@ -1205,9 +1237,7 @@ impl Workspace {
                 return;
             }
             inner.settings.sandbox.change_requests.set(kind, mode);
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.settings = true;
         }
         self.save_settings();
@@ -1292,9 +1322,7 @@ impl Workspace {
                 hosts.push(host.clone());
             }
             let inner = &mut *inner;
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.settings_ui.machines.form.sandbox_host.clear();
             inner.dirty.settings = true;
             inner.toast(false, (inner.tr.toast_host_added)(&host));
@@ -1320,9 +1348,7 @@ impl Workspace {
             let mut inner = self.borrow_mut();
             let inner = &mut *inner;
             inner.settings.sandbox.allowed_hosts.retain(|h| h != host);
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.settings_ui.machines.form.removed_host = Some(host.to_owned());
             inner.dirty.settings = true;
         }
@@ -1340,9 +1366,7 @@ impl Workspace {
             if !inner.settings.sandbox.allowed_hosts.contains(&host) {
                 inner.settings.sandbox.allowed_hosts.push(host);
             }
-            inner
-                .runtimes
-                .update_proxy(&inner.settings.sandbox, inner.ext.sandbox_rules());
+            inner.update_proxies();
             inner.dirty.settings = true;
         }
         self.save_settings();
@@ -1577,6 +1601,150 @@ impl Workspace {
     }
 }
 
+/// The hosts typed for a secret, split at spaces and commas.
+fn typed_hosts(text: &str) -> Vec<String> {
+    (text.split(|c: char| c == ',' || c.is_whitespace()))
+        .filter(|host| !host.is_empty())
+        .map(|host| host.trim().to_ascii_lowercase())
+        .collect()
+}
+
+impl Workspace {
+    /// The remote project `id`, as (environment, root), when its machine
+    /// is a scriptschnell-term server that keeps secrets.
+    fn remote_project(&self, id: u64) -> Option<(cmdterm_env::Environment, String)> {
+        let inner = self.borrow();
+        let project = inner.state.project(id)?;
+        crate::remote_sandbox::server_of(&project.env)?;
+        Some((
+            project.env.clone(),
+            project.root.to_string_lossy().into_owned(),
+        ))
+    }
+
+    /// Asks the server of project `id` which secrets it keeps for it.
+    pub fn load_remote_secrets(&self, id: u64) {
+        let Some((env, root)) = self.remote_project(id) else {
+            return;
+        };
+        let slot = self.borrow().settings_ui.machines.secrets.clone();
+        let wake = self.redraw_handle();
+        slot.set(RemoteSecrets::Loading);
+        self.borrow_mut().dirty.settings = true;
+        std::thread::spawn(move || {
+            let state = match cmdterm_remote::vault::client::list_secrets(&env, &root) {
+                Ok(entries) => RemoteSecrets::Loaded {
+                    project: id,
+                    entries,
+                },
+                Err(error) => RemoteSecrets::Failed { project: id, error },
+            };
+            slot.set(state);
+            wake_up(&wake);
+        });
+    }
+
+    /// Sends the secret typed on the Project page to the server of project
+    /// `id`. The value leaves the form at once; the list loads again after.
+    pub fn add_remote_secret(&self, id: u64) {
+        let tr = self.tr();
+        let Some((env, root)) = self.remote_project(id) else {
+            return;
+        };
+        let (name, value, var, hosts) = {
+            let mut inner = self.borrow_mut();
+            let form = &mut inner.settings_ui.machines.form;
+            let name = form.secret_name.trim().to_owned();
+            let var = form.secret_var.trim().to_owned();
+            let hosts = typed_hosts(&form.secret_hosts);
+            let valid = cmdterm_remote::vault::valid_name(&name)
+                && !form.secret_value.is_empty()
+                && (var.is_empty() || cmdterm_remote::vault::valid_var(&var))
+                && !hosts.is_empty()
+                && hosts
+                    .iter()
+                    .all(|h| h != "*" && cmdterm_env::valid_host_pattern(h));
+            if !valid {
+                form.secret_error = Some(tr.remote_secret_invalid.to_owned());
+                inner.dirty.settings = true;
+                return;
+            }
+            let value = std::mem::take(&mut form.secret_value);
+            form.secret_name.clear();
+            form.secret_var.clear();
+            form.secret_hosts.clear();
+            form.secret_error = None;
+            inner.dirty.settings = true;
+            (name, value, var, hosts)
+        };
+        let slot = self.borrow().settings_ui.machines.secrets.clone();
+        let wake = self.redraw_handle();
+        slot.set(RemoteSecrets::Loading);
+        std::thread::spawn(move || {
+            let var = (!var.is_empty()).then_some(var.as_str());
+            let set =
+                cmdterm_remote::vault::client::set_secret(&env, &root, &name, &value, &hosts, var);
+            drop(value);
+            let state =
+                match set.and_then(|()| cmdterm_remote::vault::client::list_secrets(&env, &root)) {
+                    Ok(entries) => RemoteSecrets::Loaded {
+                        project: id,
+                        entries,
+                    },
+                    Err(error) => RemoteSecrets::Failed { project: id, error },
+                };
+            slot.set(state);
+            wake_up(&wake);
+        });
+    }
+
+    /// Deletes secret `name` of project `id` on its server.
+    pub fn remove_remote_secret(&self, id: u64, name: &str) {
+        let Some((env, root)) = self.remote_project(id) else {
+            return;
+        };
+        let name = name.to_owned();
+        let slot = self.borrow().settings_ui.machines.secrets.clone();
+        let wake = self.redraw_handle();
+        slot.set(RemoteSecrets::Loading);
+        self.borrow_mut().dirty.settings = true;
+        std::thread::spawn(move || {
+            let deleted = cmdterm_remote::vault::client::delete_secret(&env, &root, &name);
+            let state = match deleted
+                .and_then(|()| cmdterm_remote::vault::client::list_secrets(&env, &root))
+            {
+                Ok(entries) => RemoteSecrets::Loaded {
+                    project: id,
+                    entries,
+                },
+                Err(error) => RemoteSecrets::Failed { project: id, error },
+            };
+            slot.set(state);
+            wake_up(&wake);
+        });
+    }
+
+    /// Turns extension `name` on or off for sandboxes on the machine at
+    /// `address`.
+    pub fn set_remote_sandbox_extension(&self, address: &str, name: &str, on: bool) {
+        {
+            let mut inner = self.borrow_mut();
+            let map = &mut inner.settings.remote.sandbox_extensions;
+            let list = map.entry(address.to_owned()).or_default();
+            list.retain(|n| n != name);
+            if on {
+                list.push(name.to_owned());
+                list.sort();
+            }
+            if list.is_empty() {
+                map.remove(address);
+            }
+            inner.dirty.settings = true;
+        }
+        self.save_settings();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::state::{SettingsStore, StateStore};
@@ -1657,6 +1825,7 @@ mod tests {
         assert_eq!(
             options,
             keys::KeyOptions {
+                storage: false,
                 host: Some(true),
                 projects: Some(true)
             },

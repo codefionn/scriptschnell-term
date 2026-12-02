@@ -1,5 +1,6 @@
 title = "npm"
 description = "npm cache and logins for sandboxes. Fake tokens stand in for real ones."
+server = true
 permissions = ["env", "filesystem", "sandbox", "secrets", "guards"]
 
 [logins]

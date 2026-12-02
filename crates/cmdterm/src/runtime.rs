@@ -91,6 +91,12 @@ enum Done {
         result: Result<Sidecar, String>,
     },
     Job(Result<Option<String>, String>),
+    /// A remote project's server answered for its sandboxes.
+    Remote {
+        project: u64,
+        request: u64,
+        result: Result<Option<cmdterm_remote::sandboxes::SandboxGrant>, String>,
+    },
     /// A job an extension passed a `done` function for.
     Callback(Callback, JobResult),
 }
@@ -134,6 +140,11 @@ pub struct Runtimes {
     pub blocklists: crate::blocklists::Blocklists,
     /// The blocklists' revision the proxy was last given.
     synced_blocklists: Cell<u64>,
+    /// Sandboxes of remote projects whose server keeps their secrets, by
+    /// project id, see `remote_sandbox.rs`.
+    remote: HashMap<u64, crate::remote_sandbox::RemotePhase>,
+    /// The relays of those servers' questions.
+    relays: crate::remote_sandbox::Relays,
 }
 
 /// Whether a local bubblewrap sandbox with `settings` has a network
@@ -288,6 +299,8 @@ impl Runtimes {
             seen_approvals: Cell::new(0),
             agent_sync,
             links,
+            remote: HashMap::new(),
+            relays: crate::remote_sandbox::Relays::default(),
         }
     }
 
@@ -535,7 +548,8 @@ impl Runtimes {
     }
 
     /// Deletes what sandboxed shells of a removed project wrote.
-    pub fn forget_project(&self, id: u64) {
+    pub fn forget_project(&mut self, id: u64) {
+        self.remote.remove(&id);
         self.approvals.set_always(&id.to_string(), Vec::new());
         self.approvals.set_blocked(&id.to_string(), Vec::new());
         self.agent_sync.forget(id);
@@ -559,6 +573,7 @@ pub fn all_guards(rules: &SandboxRules) -> Vec<GuardRule> {
 /// and every guard with the user's mode, leaving out the ones that allow.
 pub fn proxy_rules(settings: &SandboxSettings, rules: &SandboxRules) -> ProxyRules {
     ProxyRules {
+        logins: Vec::new(),
         secrets: rules.secrets.clone(),
         guards: all_guards(rules)
             .into_iter()
@@ -598,15 +613,13 @@ impl Inner {
         let revision = self.ext.sandbox_revision();
         if self.runtimes.synced_rules.get() != revision {
             self.runtimes.synced_rules.set(revision);
-            self.runtimes
-                .update_proxy(&self.settings.sandbox, self.ext.sandbox_rules());
+            self.update_proxies();
             self.publish_environment();
         }
         let lists = self.runtimes.blocklists.revision();
         if self.runtimes.synced_blocklists.get() != lists {
             self.runtimes.synced_blocklists.set(lists);
-            self.runtimes
-                .update_proxy(&self.settings.sandbox, self.ext.sandbox_rules());
+            self.update_proxies();
             for (id, error) in self.runtimes.blocklists.take_failures() {
                 self.push_error("blocklists", (self.tr.blocklist_failed)(&id, &error));
             }
@@ -1163,6 +1176,7 @@ pub fn sandbox_env(
         // Seatbelt and the Windows launcher only run on this machine, so a
         // remote host gets bwrap.
         SandboxPolicy {
+            bridge: None,
             kind: SandboxKind::Bwrap,
             writable,
             read_only,
@@ -1698,7 +1712,16 @@ impl Inner {
                 }
                 TermEnv::Waiting(self.start_sidecar(id, shares, vec![path.to_path_buf()]))
             }
-            Runtime::Sandbox => TermEnv::Ready(self.sandbox(project, path, None)),
+            Runtime::Sandbox => match self.remote_sandbox(id, path, true) {
+                Some(env) => env,
+                None => {
+                    let project = self.state.project(id).cloned();
+                    match project {
+                        Some(project) => TermEnv::Ready(self.sandbox(&project, path, None)),
+                        None => TermEnv::Ready(Environment::Local),
+                    }
+                }
+            },
             Runtime::Devcontainer => match self.runtimes.phases.get(&(id, path.to_path_buf())) {
                 Some(Phase::Ready(env)) => TermEnv::Ready(env.clone()),
                 Some(Phase::Preparing { log }) => TermEnv::Waiting(log.clone()),
@@ -1723,7 +1746,13 @@ impl Inner {
                     _ => None,
                 }
             }
-            Runtime::Sandbox => Some(self.sandbox(project, path, None)),
+            Runtime::Sandbox => match &self.runtimes.remote.get(&id) {
+                Some(crate::remote_sandbox::RemotePhase::Ready { grant, .. }) => {
+                    Some(self.with_grant(project, path, grant))
+                }
+                Some(crate::remote_sandbox::RemotePhase::Preparing { .. }) => None,
+                _ => Some(self.sandbox(project, path, None)),
+            },
             Runtime::Devcontainer => match self.runtimes.phases.get(&(id, path.to_path_buf()))? {
                 Phase::Ready(env) => Some(env.clone()),
                 _ => None,
@@ -1745,10 +1774,11 @@ impl Inner {
         if cmdterm_env::host_bridge_wanted(&project.env) {
             let host = project.env.clone();
             self.spawn_job(move || {
-                let Some(local) = cmdterm_env::local_bridge_program() else {
+                let bridges = cmdterm_env::HostBridges::local();
+                if bridges.is_empty() {
                     return Ok(None);
-                };
-                if let Err(error) = cmdterm_env::install_host_bridge(&host, &local) {
+                }
+                if let Err(error) = cmdterm_env::install_host_bridge(&host, &bridges) {
                     crate::logs::error_and_print(
                         "sandbox",
                         format!("{}: no sandbox bridge: {error}", host.label()),
@@ -1797,6 +1827,144 @@ impl Inner {
             && let Some(hub) = self.runtimes.ports.get(id, path)
         {
             target.policy.ports_tcp = hub.start_tcp().ok();
+        }
+        env
+    }
+
+    /// The sandbox of a remote project whose server keeps its secrets, see
+    /// `remote_sandbox.rs`: ready once the server answered, else
+    /// [`TermEnv::Waiting`] while it is asked, which `start` starts.
+    /// `None` for every other project, and for servers without the
+    /// service, whose sandboxes start as [`Self::sandbox`] builds them.
+    fn remote_sandbox(&mut self, id: u64, path: &Path, start: bool) -> Option<TermEnv> {
+        use crate::remote_sandbox::{self as remote, RemotePhase};
+        let project = self.state.project(id)?.clone();
+        let address = remote::server_of(&project.env)?.to_owned();
+        let enabled = remote::enabled(&self.settings, &address);
+        let rules = self
+            .ext
+            .server_sandbox_rules(|name| enabled.iter().any(|e| e == name));
+        let request = remote::request(&self.settings.sandbox, &rules, &project)?;
+        let fingerprint = remote::fingerprint(&request);
+        match self.runtimes.remote.get_mut(&id) {
+            Some(RemotePhase::Ready { grant, request }) if *request == fingerprint => {
+                let grant = grant.clone();
+                return Some(TermEnv::Ready(self.with_grant(&project, path, &grant)));
+            }
+            Some(RemotePhase::Fallback { request }) if *request == fingerprint => return None,
+            Some(RemotePhase::Preparing {
+                log,
+                waiting,
+                request,
+            }) if *request == fingerprint => {
+                if !has_path(waiting, path) {
+                    waiting.push(path.to_path_buf());
+                }
+                return Some(TermEnv::Waiting(log.clone()));
+            }
+            _ if !start => return None,
+            _ => {}
+        }
+        let log = self
+            .runtimes
+            .log_dir
+            .join(format!("remote-sandbox-{id}.log"));
+        let _ = std::fs::create_dir_all(&self.runtimes.log_dir);
+        let _ = std::fs::write(
+            &log,
+            format!("cmdterm: asking {address} for this sandbox's proxy\n"),
+        );
+        self.runtimes.remote.insert(
+            id,
+            RemotePhase::Preparing {
+                log: log.clone(),
+                waiting: vec![path.to_path_buf()],
+                request: fingerprint,
+            },
+        );
+        let env = project.env.clone();
+        let sender = self.runtimes.done.0.clone();
+        let wake = self.wake_handle();
+        thread::spawn(move || {
+            let result = remote::prepare(&env, &request);
+            let _ = sender.send(Done::Remote {
+                project: id,
+                request: fingerprint,
+                result,
+            });
+            wake_up(&wake);
+        });
+        Some(TermEnv::Waiting(log))
+    }
+
+    /// Gives this machine's proxy and the proxies of remote projects'
+    /// servers the settings' and the extensions' rules after they changed.
+    pub(crate) fn update_proxies(&mut self) {
+        self.runtimes
+            .update_proxy(&self.settings.sandbox, self.ext.sandbox_rules());
+        self.refresh_remote_sandboxes();
+    }
+
+    /// Sends changed rules to the servers of remote projects whose
+    /// sandboxes run, so a renewed login or a new host of an extension
+    /// reaches their proxies without a restart. Terminals started meanwhile
+    /// wait for the answer as for the first one.
+    fn refresh_remote_sandboxes(&mut self) {
+        use crate::remote_sandbox::{self as remote, RemotePhase};
+        let ready: Vec<(u64, u64)> = (self.runtimes.remote.iter())
+            .filter_map(|(id, phase)| match phase {
+                RemotePhase::Ready { request, .. } => Some((*id, *request)),
+                _ => None,
+            })
+            .collect();
+        for (id, old) in ready {
+            let Some(project) = self.state.project(id).cloned() else {
+                continue;
+            };
+            let Some(address) = remote::server_of(&project.env).map(str::to_owned) else {
+                continue;
+            };
+            let enabled = remote::enabled(&self.settings, &address);
+            let rules = self
+                .ext
+                .server_sandbox_rules(|name| enabled.iter().any(|e| e == name));
+            let Some(request) = remote::request(&self.settings.sandbox, &rules, &project) else {
+                continue;
+            };
+            let fingerprint = remote::fingerprint(&request);
+            if fingerprint == old {
+                continue;
+            }
+            let env = project.env.clone();
+            let sender = self.runtimes.done.0.clone();
+            let wake = self.wake_handle();
+            thread::spawn(move || {
+                let result = remote::prepare(&env, &request);
+                let _ = sender.send(Done::Remote {
+                    project: id,
+                    request: fingerprint,
+                    result,
+                });
+                wake_up(&wake);
+            });
+        }
+    }
+
+    /// [`Self::sandbox`] of a remote project with its server's proxy.
+    fn with_grant(
+        &self,
+        project: &Project,
+        path: &Path,
+        grant: &cmdterm_remote::sandboxes::SandboxGrant,
+    ) -> Environment {
+        let mut env = self.sandbox(project, path, None);
+        if let Environment::Sandbox(target) = &mut env {
+            let address = crate::remote_sandbox::server_of(&project.env).unwrap_or_default();
+            let enabled = crate::remote_sandbox::enabled(&self.settings, address);
+            let rules = self
+                .ext
+                .server_sandbox_rules(|name| enabled.iter().any(|e| e == name));
+            crate::remote_sandbox::apply(&mut target.policy, grant, &rules);
         }
         env
     }
@@ -2091,6 +2259,11 @@ impl Workspace {
                     result,
                 } => self.devcontainer_done(project, &worktree, result),
                 Done::Sidecar { project, result } => self.sidecar_done(project, result),
+                Done::Remote {
+                    project,
+                    request,
+                    result,
+                } => self.remote_sandbox_done(project, request, result),
                 Done::Job(Ok(Some(message))) => self.notify(message),
                 Done::Job(Ok(None)) => {}
                 Done::Job(Err(message)) => self.notify(message),
@@ -2143,6 +2316,95 @@ impl Workspace {
                 }
                 self.notify((tr.devcontainer_failed)(&error));
             }
+        }
+    }
+
+    fn remote_sandbox_done(
+        &self,
+        id: u64,
+        fingerprint: u64,
+        result: Result<Option<cmdterm_remote::sandboxes::SandboxGrant>, String>,
+    ) {
+        use crate::remote_sandbox::RemotePhase;
+        let tr = self.tr();
+        let (waiting, failure) = {
+            let mut inner = self.borrow_mut();
+            let waiting = match inner.runtimes.remote.get_mut(&id) {
+                Some(RemotePhase::Preparing {
+                    waiting, request, ..
+                }) if *request == fingerprint => waiting.clone(),
+                // New rules for sandboxes that run: their proxy has them
+                // now, and later terminals get the new grant. Without an
+                // answer the old one stays.
+                Some(RemotePhase::Ready { grant, request }) => {
+                    let error = match result {
+                        Ok(Some(new)) => {
+                            **grant = new;
+                            *request = fingerprint;
+                            return;
+                        }
+                        Ok(None) => return,
+                        Err(error) => error,
+                    };
+                    let server = (inner.state.project(id))
+                        .map(|project| project.env.label().to_owned())
+                        .unwrap_or_default();
+                    let message = (tr.remote_sandbox_update_failed)(&server, &error);
+                    inner.push_error("remote-sandbox", message);
+                    return;
+                }
+                _ => return,
+            };
+            let env = inner.state.project(id).map(|project| project.env.clone());
+            let (phase, failure) = match result {
+                Ok(Some(grant)) => {
+                    if let Some(env) = env
+                        && let Some(address) = crate::remote_sandbox::server_of(&env)
+                    {
+                        let runtimes = &inner.runtimes;
+                        (runtimes.relays).ensure(
+                            address,
+                            env.clone(),
+                            Arc::clone(&runtimes.approvals),
+                            Arc::clone(&runtimes.links),
+                        );
+                    }
+                    (
+                        RemotePhase::Ready {
+                            grant: Box::new(grant),
+                            request: fingerprint,
+                        },
+                        None,
+                    )
+                }
+                Ok(None) => (
+                    RemotePhase::Fallback {
+                        request: fingerprint,
+                    },
+                    None,
+                ),
+                Err(error) => {
+                    let server = env
+                        .as_ref()
+                        .map(|env| env.label().to_owned())
+                        .unwrap_or_default();
+                    (
+                        RemotePhase::Fallback {
+                            request: fingerprint,
+                        },
+                        Some((tr.remote_sandbox_failed)(&server, &error)),
+                    )
+                }
+            };
+            inner.runtimes.remote.insert(id, phase);
+            inner.dirty.status = true;
+            (waiting, failure)
+        };
+        if let Some(message) = failure {
+            self.notify(message);
+        }
+        for path in waiting {
+            self.restart_terminals(id, &path, false);
         }
     }
 

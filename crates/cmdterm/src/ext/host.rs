@@ -297,6 +297,7 @@ impl ExtensionHost {
                 hosts: manifest.hosts,
                 settings: manifest.settings,
                 logins: manifest.logins,
+                server: manifest.server,
                 default_on: manifest.enabled,
             },
             lua: None,
@@ -330,6 +331,7 @@ impl ExtensionHost {
                 hosts: manifest.hosts,
                 settings: manifest.settings,
                 logins: manifest.logins,
+                server: manifest.server,
                 default_on: manifest.enabled,
             },
             lua: None,
@@ -358,6 +360,7 @@ impl ExtensionHost {
                 hosts: Vec::new(),
                 settings: Vec::new(),
                 logins: None,
+                server: false,
                 default_on: true,
             },
             lua: None,
@@ -375,6 +378,7 @@ impl ExtensionHost {
             ext.info.hosts.clone_from(&manifest.hosts);
             ext.info.settings.clone_from(&manifest.settings);
             ext.info.logins.clone_from(&manifest.logins);
+            ext.info.server = manifest.server;
             ext.info.default_on = manifest.enabled;
         }
     }
@@ -472,6 +476,30 @@ impl ExtensionHost {
     #[must_use]
     pub fn sandbox_rules(&self) -> &SandboxRules {
         &self.sandbox
+    }
+
+    /// What the extensions `keep` takes add to sandboxes on a
+    /// scriptschnell-term server, merged: only those whose manifest says
+    /// `server = true`, and the guards of every forge.
+    #[must_use]
+    pub fn server_sandbox_rules(&self, keep: impl Fn(&str) -> bool) -> SandboxRules {
+        let shared = self.shared.borrow();
+        let mut sandbox = SandboxRules::default();
+        for (slot, ext) in self.extensions.iter().enumerate() {
+            if !ext.info.server || !ext.info.enabled || !keep(&ext.info.name) {
+                continue;
+            }
+            if let Some(slot) = shared.slots.get(slot) {
+                sandbox.merge(&slot.sandbox);
+            }
+        }
+        for forge in &shared.forges {
+            sandbox.merge(&SandboxRules {
+                guards: forge.guard_rules(),
+                ..SandboxRules::default()
+            });
+        }
+        sandbox
     }
 
     /// Keeps the `term.secret` values of `before`, the host this one
@@ -1050,6 +1078,7 @@ impl ExtensionHost {
                         hosts: Vec::new(),
                         settings: Vec::new(),
                         logins: None,
+                        server: false,
                         default_on: true,
                     },
                     lua: None,

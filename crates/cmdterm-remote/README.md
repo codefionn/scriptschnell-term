@@ -65,9 +65,13 @@ says for the rest:
 - `projects` shares this machine's projects with the key even when
   `share_projects` is false. `no-projects` never shares them with it.
   Projects need host access.
+- `storage` makes the key a storage key for another server's vault (see
+  [Vault](#vault)). It may store and read that server's own entries and do nothing
+  else: no shell, no projects, no VMs.
 
 A key without an option follows `server.json`. `scriptschnell-term-remote authorize`
-takes the same as `--vm-only`, `--host`, `--projects` and `--no-projects`.
+takes the same as `--vm-only`, `--host`, `--projects`, `--no-projects` and
+`--storage`.
 An unknown option, or two that contradict each other like `host,vm-only`,
 rejects the key instead of being ignored. The server reads the file on every
 login.
@@ -276,6 +280,70 @@ Without the variable, as from older servers, or on an older kernel, the command
 starts as it is. `scriptschnell-term-remote --cmdterm-proxy-bridge ...` is that bridge mode; it
 is not meant to be run by hand.
 
+### The server's proxy
+
+A client asks for its sandbox on the channel `cmdterm-remote:sandbox` before it
+starts the first terminal of a project. It sends the project's root, the allowed and
+blocked hosts, guards and blocklists, the login rules of its agents and of the
+extensions turned on for this server, and the secrets of those extensions. The server
+then runs one filtering proxy per client key and project, in
+`$XDG_RUNTIME_DIR/sandboxes-PID/`, and answers with what the sandbox needs: the
+proxy's address, the bridge command, variables, paths and the paths it hides. The
+sandbox reaches the proxy through the bridge, as sandboxes on the app's own machine
+do, so it gets no other network.
+
+Sandboxes never see a real secret. They see fakes, and the proxy swaps a fake for the
+real value only on a request to the hosts the secret names:
+
+- Project secrets live in the vault. The Project page of the app's settings sets and
+  deletes them; nothing reads them back.
+- Agent logins: when an agent in a sandbox logs in or refreshes its token, the proxy
+  keeps the tokens from the token host's answer in the vault and hands the sandbox
+  fakes. A JWT's fake keeps its header and claims, so agents that read them still
+  work; only the signature is made up. The client key's logins are shared by all its
+  projects on this server.
+- Credential files such as `~/.claude/.credentials.json` or `~/.codex/auth.json`
+  get a copy in the server's data directory with fakes in place of the tokens, which
+  the sandbox sees in place of the file. The file itself stays as it is.
+- Variables an agent logs in with, such as `ANTHROPIC_API_KEY`, get fakes too.
+
+Pushes and other guarded requests wait for an answer from the app, which the server
+sends on `cmdterm-remote:sandbox-events` while the app keeps that channel open. With
+no app listening, they are refused. Sandboxes cannot see the server's keys directory,
+its configuration directory or its data directory, where the vault is.
+
+A server without this channel, such as an older one, leaves the sandbox as before:
+with the server's network and no proxy.
+
+### Vault
+
+The vault keeps project secrets, the logins the proxy caught and the secrets of
+extensions' rules, per client key. It is `vault.redb` in the data directory,
+each value sealed with XChaCha20-Poly1305 under `vault.key` in the keys directory;
+the row's key is the associated data, so a value moved to another row does not open.
+
+A server can keep its vault on another server instead, as a VM host without a disk of
+its own would:
+
+```json
+{ "vault": { "remote": "store.example:7722" } }
+```
+
+The store server must trust this server's key with the `storage` option:
+
+```sh
+scriptschnell-term-remote authorize --storage 'cmdterm-hybrid-v1 AAAA... vm-host'
+```
+
+The store keeps those entries apart, under the storage key's id, and a storage key
+reaches no entries but its own: not the store's, and not another server's. The
+storing server connects with its own host key and waits up to 20 seconds per call.
+
+Clients with host access run as the server's Unix user, so they could read
+`vault.key` from a terminal outside a sandbox. Give host access only to keys you
+would trust with the vault; a vault on another server keeps its values out of reach
+of the host's terminals.
+
 ## Shared projects
 
 A channel whose program is `cmdterm-remote:projects` runs nothing. The server
@@ -347,6 +415,12 @@ the container: `--security-opt systempaths=unconfined` for Docker,
 `--security-opt unmask=/proc/*` for Podman. Without it bwrap fails with
 `Can't mount proc on /proc`.
 
+Both variants of the image carry the static proxy bridges for x86_64 and
+aarch64 in `/usr/local/bin` (`scriptschnell-term-proxy-bridge-x86_64`,
+`-aarch64`), which run on any C library. The server copies the one for a
+host's architecture to SSH hosts, and containers and pods on nodes of either
+architecture can take theirs from there, also by mounting the image.
+
 Signatures: cosign signs every release's digest on a local machine
 (`packaging/oci/sign-release.sh`), and the release workflow tags only a digest
 whose signature checks out. To check an image yourself:
@@ -370,7 +444,8 @@ kubectl apply -f https://github.com/codefionn/scriptschnell-term/releases/latest
 operator keeps:
 
 - a Secret `NAME-host-key` with the host key it made, so the key outlives the
-  pod and the machine's status shows its fingerprint;
+  pod and the machine's status shows its fingerprint, and the key of the
+  server's vault (`vault.key`), added to older Secrets on the next pass;
 - a ConfigMap `NAME` with `authorized_keys` from `spec.authorizedKeys` and
   `server.json` from `spec.server`, mounted with the key at
   `/etc/scriptschnell-term-remote` (`serve --server-dir`). Keys apply to the
@@ -465,9 +540,12 @@ For your own images, write the `firecracker` section of `server.json` by hand:
     "network": [
       { "tap": "fc-tap0", "guest_ip": "172.16.0.2::172.16.0.1:255.255.255.0::eth0:off" }
     ]
-  }
+  },
+  "vault": { "remote": "store.example:7722" }
 }
 ```
+
+`vault.remote` keeps the vault on another server, see [Vault](#vault).
 
 `images` maps names to more root filesystems. A new VM whose name is an
 image name, or an image name and a dash, starts from that image, the longest

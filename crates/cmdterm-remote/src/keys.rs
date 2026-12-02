@@ -279,6 +279,10 @@ pub struct KeyOptions {
     /// Whether the key may ask for the shared projects: `projects` or
     /// `no-projects`. Needs host access.
     pub projects: Option<bool>,
+    /// `storage`: the key is another server's, which keeps its vault here
+    /// (see [`crate::vault`]). It may keep and read back entries of its
+    /// own and do nothing else: no commands, no projects.
+    pub storage: bool,
 }
 
 impl KeyOptions {
@@ -305,6 +309,10 @@ impl KeyOptions {
                 "host" => set(&mut parsed.host, true),
                 "projects" => set(&mut parsed.projects, true),
                 "no-projects" => set(&mut parsed.projects, false),
+                "storage" => {
+                    parsed.storage = true;
+                    true
+                }
                 _ => false,
             };
             if !ok {
@@ -326,6 +334,9 @@ impl KeyOptions {
             Some(true) => list.push("projects"),
             Some(false) => list.push("no-projects"),
             None => {}
+        }
+        if self.storage {
+            list.push("storage");
         }
         list.join(",")
     }
@@ -623,6 +634,7 @@ mod tests {
         assert_eq!(
             authorized(&path, b.public()).unwrap(),
             Some(KeyOptions {
+                storage: false,
                 host: Some(false),
                 projects: None
             })
@@ -637,6 +649,7 @@ mod tests {
         assert_eq!(
             authorized(&path, d.public()).unwrap(),
             Some(KeyOptions {
+                storage: false,
                 host: Some(true),
                 projects: Some(false)
             })
@@ -674,6 +687,7 @@ mod tests {
         assert_eq!(list[0].comment, "a@x laptop");
         assert!(list[1].options.vm_only());
         let grant = KeyOptions {
+            storage: false,
             host: Some(true),
             projects: Some(true),
         };

@@ -40,10 +40,12 @@ pub mod proto;
 mod queue;
 pub mod rate;
 pub mod relay;
+pub mod sandboxes;
 pub mod server;
 pub mod session;
 pub mod sys;
 pub mod transport;
+pub mod vault;
 pub mod vm;
 
 use std::path::PathBuf;
@@ -114,7 +116,7 @@ impl Paths {
 
     /// [`Self::dir`], or [`Self::server_dir`] when set: where the host
     /// key, `authorized_keys` and `server.json` are.
-    fn keys_dir(&self) -> &std::path::Path {
+    pub fn keys_dir(&self) -> &std::path::Path {
         self.server_dir.as_deref().unwrap_or(&self.dir)
     }
 
@@ -199,6 +201,12 @@ impl Paths {
     /// Server options such as Firecracker VMs.
     pub fn server_config(&self) -> PathBuf {
         self.keys_dir().join("server.json")
+    }
+
+    /// The key that seals the vault's entries (see [`vault`]), beside the
+    /// host key, so a copy of the data directory alone opens none.
+    pub fn vault_key(&self) -> PathBuf {
+        self.keys_dir().join("vault.key")
     }
 }
 

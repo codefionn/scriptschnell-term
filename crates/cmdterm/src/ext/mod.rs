@@ -478,6 +478,21 @@ pub struct AgentSandbox {
     /// Per synced file, the key paths whose changes need the user's answer.
     /// A file without an entry asks for every change.
     pub guarded: Vec<(String, Vec<Vec<String>>)>,
+    /// How it logs in, for sandboxes on scriptschnell-term servers that keep
+    /// logins themselves.
+    pub login: Option<AgentLogin>,
+}
+
+/// `sandbox.login` of `term.agent`: the agent's token endpoint, see
+/// `cmdterm_env::LoginRule`, and the files it keeps its tokens in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AgentLogin {
+    pub token_hosts: Vec<String>,
+    pub token_paths: Vec<String>,
+    pub fields: Vec<String>,
+    pub api_hosts: Vec<String>,
+    /// `(file in the home directory, [(dotted JSON key, field)])`.
+    pub files: Vec<(String, Vec<(String, String)>)>,
 }
 
 /// A forge an extension registered with `term.forge`: where the user signs
@@ -1136,6 +1151,8 @@ pub struct ExtensionInfo {
     pub settings: Vec<SettingSpec>,
     /// Its manifest's `[logins]` table.
     pub logins: Option<Logins>,
+    /// Its manifest's `server`: its sandbox rules work on servers too.
+    pub server: bool,
     /// False when its manifest says `enabled = false`: it loads only once
     /// the user turns it on.
     pub default_on: bool,

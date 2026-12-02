@@ -374,7 +374,10 @@ pub fn desired(
             {"name": "server", "projected": {
                 "defaultMode": 0o440,
                 "sources": [
-                    {"secret": {"name": machine.host_key_name(), "items": [{"key": "id_hybrid", "path": "id_hybrid"}]}},
+                    {"secret": {"name": machine.host_key_name(), "items": [
+                        {"key": "id_hybrid", "path": "id_hybrid"},
+                        {"key": "vault.key", "path": "vault.key"},
+                    ]}},
                     {"configMap": {"name": machine.name, "items": [
                         {"key": "authorized_keys", "path": "authorized_keys"},
                         {"key": "server.json", "path": "server.json"},
@@ -543,8 +546,20 @@ fn status(
     status
 }
 
+/// A new key for a server's vault, as `vault.key` holds it.
+fn new_vault_key() -> io::Result<zeroize::Zeroizing<String>> {
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut key[..]).map_err(io::Error::other)?;
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(65));
+    for byte in key.iter() {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text.push('\n');
+    Ok(text)
+}
+
 /// The machine's host key from its Secret, made and stored first when the
-/// Secret does not exist.
+/// Secret does not exist, with the key of its vault (`crate::vault`).
 fn host_key(kube: &Kube, machine: &Machine) -> io::Result<Identity> {
     let path = machine.core("secrets", &machine.host_key_name());
     let read = |reply: &Reply| -> io::Result<Identity> {
@@ -564,6 +579,15 @@ fn host_key(kube: &Kube, machine: &Machine) -> io::Result<Identity> {
     };
     let reply = kube.get(&path)?;
     if reply.ok() {
+        // Secrets made before the vault get its key, once.
+        if reply.body["data"]["vault.key"].as_str().is_none() {
+            let patch =
+                json!({"data": {"vault.key": STANDARD.encode(new_vault_key()?.as_bytes())}});
+            let patched = kube.merge_patch(&path, &patch)?;
+            if !patched.ok() {
+                return Err(patched.error("store the vault key"));
+            }
+        }
         return read(&reply);
     }
     if reply.status != 404 {
@@ -575,7 +599,10 @@ fn host_key(kube: &Kube, machine: &Machine) -> io::Result<Identity> {
         "kind": "Secret",
         "type": "Opaque",
         "metadata": machine.metadata(&machine.host_key_name(), true),
-        "data": {"id_hybrid": STANDARD.encode(identity.to_file_text().as_bytes())},
+        "data": {
+            "id_hybrid": STANDARD.encode(identity.to_file_text().as_bytes()),
+            "vault.key": STANDARD.encode(new_vault_key()?.as_bytes()),
+        },
     });
     let created = kube.create(
         &format!("/api/v1/namespaces/{}/secrets", machine.namespace),

@@ -54,6 +54,8 @@ pub struct CustomAgent {
     pub keyring: &'static [&'static [(&'static str, &'static str)]],
     pub guarded: &'static [Guarded],
     pub npm: &'static [&'static str],
+    /// How it logs in, see [`super::Agent::sandbox_login`].
+    pub login: Option<&'static crate::ext::AgentLogin>,
 }
 
 /// A synced file and the key paths in it whose changes ask.
@@ -235,5 +237,6 @@ fn leak_agent(info: &AgentInfo) -> CustomAgent {
         ),
         guarded: Box::leak(guarded),
         npm: leak_list(&info.npm),
+        login: (info.sandbox.login.clone()).map(|login| &*Box::leak(Box::new(login))),
     }
 }

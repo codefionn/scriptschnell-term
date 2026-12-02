@@ -73,8 +73,11 @@ Sandboxes have three network modes, configured on **Settings > Sandboxing**:
 3. **No network** (`network: false`): cuts network access completely.
 
 On Linux, `scriptschnell-term-proxy-bridge` (shipped alongside `scriptschnell-term`)
-carries traffic from the bubblewrap sandbox to the proxy. A remote project's sandbox
-cannot reach your local proxy and runs without network when restricted.
+carries traffic from the bubblewrap sandbox to the proxy. A sandbox on a scriptschnell-term
+remote machine uses a proxy the server runs, with the same rules. The server keeps the
+real logins and secrets, so agents can log in inside the sandbox without it ever holding
+a real token. Servers without that proxy, SSH hosts and VMs leave the sandbox with the
+host's network.
 
 ### Ports and TLS inspection
 
