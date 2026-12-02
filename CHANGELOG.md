@@ -14,6 +14,12 @@ All notable changes to scriptschnell-term are in this file. The format is
   always asks for these, even in a project that allowed its own launches, and the app
   shows that project and waits for its repository to load before it creates the
   worktree. An unknown project fails at once with the list of projects.
+- Programs in sandboxes can open windows when `sandbox.gui` is on (Windows on the
+  Sandboxing page), or for one project with Windows on its Project page. On Linux,
+  bubblewrap gets the Wayland socket, the local X11 display's socket with its
+  authority file, and the GPU (`/dev/dri`, `/dev/nvidia*`); on macOS, Seatbelt lets
+  the sandbox reach the window server; on Windows, the launcher runs commands on your
+  desktop. Off by default, and never for projects on other machines.
 
 ### Changed
 

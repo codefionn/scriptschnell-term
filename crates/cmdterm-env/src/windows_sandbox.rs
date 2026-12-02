@@ -20,7 +20,8 @@
 //! display changes and desktop switching (`ui.rs`). The clipboard stays
 //! open. The command runs on a desktop of its own (`desktop.rs`); when it
 //! cannot connect to that desktop, it runs again on the user's, with a
-//! warning.
+//! warning. With `--gui` it runs on the user's desktop from the start, so
+//! its windows show.
 //! Container engine pipes reach the sandbox through relays the launcher
 //! serves (`relay.rs`).
 
@@ -275,7 +276,10 @@ pub fn launch_sandboxed(launch: &SandboxLaunch) -> Result<u32, String> {
     // A desktop of its own for the restricted token (`desktop.rs`). An
     // AppContainer runs at low integrity, which already keeps its input
     // from the user's windows, and would need the desktop labeled for it.
+    // With `--gui` the user asked to see the command's windows, so it
+    // shares the user's desktop.
     let desktop = match &isolation {
+        Isolation::Token(..) if launch.gui => None,
         Isolation::Token(_, capability) => match desktop::Desktop::create(&user, capability) {
             Ok(desktop) => Some(desktop),
             Err(error) => {

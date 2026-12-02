@@ -313,7 +313,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   (`/run/dbus`) and sockets in the home directory, such as `~/.1password/agent.sock`,
   stay reachable unless you add them here. `XDG_RUNTIME_DIR`, with the session bus, the
   Wayland socket and the SSH and GPG agents, is always hidden, and `/tmp`, with the X11
-  sockets, is the sandbox's own.
+  sockets, is the sandbox's own. With `sandbox.gui` the Wayland and X11 sockets show
+  through, and nothing else there.
 - Sandboxes on this machine inherit the app's environment variables, minus a few.
   `SSH_AUTH_SOCK`, `GPG_AGENT_INFO` and `DBUS_SESSION_BUS_ADDRESS` always go, and so do
   the engines' variables (see `sandbox.engines`). Every variable whose name looks like a
@@ -370,7 +371,7 @@ every project, a project can choose for itself on its Project page (`runtime` in
   no arguments there, not even of the sandbox's own processes. The window server is out
   of reach too, so a sandbox cannot post keystrokes or clicks to your windows; GUI
   programs started in a sandbox, including a headed browser for tests, cannot open a
-  window. Run them headless.
+  window. Run them headless, or turn on `sandbox.gui`.
 - macOS versions differ in which sandbox rules they know, and `sandbox-exec` refuses a
   profile with one it does not know. When it starts, the app tries the full profile
   once with `/usr/bin/true`, in the background. If it is refused, the app tries each
@@ -384,7 +385,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   clicks to your windows or hook them. No window messages, DDE or global atoms reach
   programs outside the job, and it cannot log you off, switch desktops or change system
   and display settings. If a command cannot connect to its desktop, the launcher runs it
-  again on your desktop and warns once, in the terminal. An AppContainer
+  again on your desktop and warns once, in the terminal. With `sandbox.gui` it runs
+  commands on your desktop from the start. An AppContainer
   (`windows_appcontainer`) shares your desktop, but runs at low integrity, which keeps
   its input from your windows. The clipboard stays open, because pasting an image into
   an agent (Alt+V or Ctrl+V in Claude Code) reads it from inside the sandbox, so a
@@ -397,6 +399,30 @@ every project, a project can choose for itself on its Project page (`runtime` in
   opens a URL.
 - One project can add folders for its own sandboxes on the Project page of the settings
   (palette: Project settings). They land in `state.json`, see `sandbox` there.
+- `sandbox.gui`: programs in sandboxes on this machine may open windows, such as a
+  headed browser, a GUI test runner or an app's own windowed tests. Off by default. The
+  switch is Windows on the Sandboxing page, and a project can set it for its own
+  sandboxes on the Project page (`sandbox.gui` in `state.json`). Terminals pick it up
+  when they start. A project on another machine never gets it, since the display is
+  this machine's.
+  On Linux, bubblewrap binds the Wayland socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`)
+  and the socket of a local X11 display (`/tmp/.X11-unix/X0` for `DISPLAY=:0`) into
+  the sandbox, with the X authority file (`XAUTHORITY`, else `~/.Xauthority`), and the
+  GPU's device nodes (`/dev/dri` and NVIDIA's `/dev/nvidia*`) over its minimal `/dev`.
+  The rest of the runtime directory stays hidden: the session bus, audio (PipeWire,
+  PulseAudio) and the SSH and GPG agents. A display over TCP, such as `ssh -X`'s
+  `localhost:10`, is left out. X11 clients try the abstract socket first, which an
+  isolated sandbox and Landlock (see `host_network`) keep from them, and then connect
+  through the socket file.
+  On macOS, Seatbelt lets the sandbox reach the window server. On Windows, the launcher
+  runs commands on your desktop instead of one of their own; an AppContainer shares it
+  anyway.
+  This opens a way out of the sandbox. A Wayland client can read the clipboard while it
+  has focus. An X11 client, also through Xwayland, can read every window's content and
+  the clipboard, and send keystrokes and clicks to your other windows, including a
+  terminal outside the sandbox. On macOS and Windows, programs in the sandbox can send
+  input to your other windows. Turn it on for projects whose code you trust, and prefer
+  Wayland: unset `DISPLAY` in the app's environment to keep X11 out.
 - `sandbox.network`: off cuts the network entirely.
 - `sandbox.restrict_network`: with `network` on, sandboxes reach only `allowed_hosts`,
   through a filtering proxy in the app. On by default. The proxy listens on a port on
@@ -1077,7 +1103,9 @@ folder may lie in a path of `sandbox.hidden` and shows through it, and stays rea
 inside a writable one. A folder that contains a hidden path or one of the app's
 directories, or lies in one of the app's directories, is skipped. A project on another
 machine uses only its absolute paths, on that machine. Terminals pick changes up when
-they start.
+they start. `gui` there is `true` or `false` for a project that chose whether its
+sandboxes may open windows, in place of `sandbox.gui` in `settings.json`, and missing
+for one that follows it.
 `env_vars` on a project holds per-project environment variables edited on the Project
 page of the settings, passed to every newly started terminal of that project's worktrees
 (including sandboxed ones, even when a variable's name looks like a credential). Worktree

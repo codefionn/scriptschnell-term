@@ -327,6 +327,8 @@ pub enum Picker {
     Runtime,
     /// Where the active project's worktrees run.
     ProjectRuntime,
+    /// Whether the active project's sandboxes may open windows.
+    ProjectGui,
     SandboxEngines,
     SidecarEngine,
     AgentControl,
@@ -5962,6 +5964,15 @@ mod tests {
         let sandbox = saved();
         assert_eq!(sandbox.writable, ["~/shared"]);
         assert_eq!(sandbox.readable, ["/etc/creds"]);
+        assert_eq!(sandbox.gui, None);
+        assert!(
+            app.find_widget(Role::ComboBox, Some(EN.sandbox_gui))
+                .is_some()
+        );
+        ws.pick_project_gui(id, Some(true));
+        assert_eq!(saved().gui, Some(true));
+        ws.pick_project_gui(id, None);
+        assert_eq!(saved().gui, None);
 
         let mut app = crate::build_app(&ws, VIEWPORT);
         let remove = app

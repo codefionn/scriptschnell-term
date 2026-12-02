@@ -1143,6 +1143,17 @@ impl Workspace {
         self.warn_unscoped_host_network();
     }
 
+    /// Sets whether programs in sandboxes on this machine may open windows.
+    /// Running sandboxes keep what they started with.
+    pub fn set_sandbox_gui(&self, on: bool) {
+        {
+            let mut inner = self.borrow_mut();
+            inner.settings.sandbox.gui = on;
+            inner.dirty.settings = true;
+        }
+        self.save_settings();
+    }
+
     /// Tells the user once per run when local bubblewrap sandboxes keep the
     /// host's network on a kernel that cannot keep them from this machine's
     /// abstract Unix sockets, X11's among them (see
@@ -1463,6 +1474,25 @@ impl Workspace {
         self.save();
     }
 
+    /// Picks whether programs in the sandboxes of project `id` may open
+    /// windows from the Project page's dropdown, `None` for the setting,
+    /// and closes it.
+    pub fn pick_project_gui(&self, id: u64, gui: Option<bool>) {
+        self.close_picker();
+        {
+            let mut inner = self.borrow_mut();
+            let Some(project) = inner.state.project_mut(id) else {
+                return;
+            };
+            if project.sandbox.gui == gui {
+                return;
+            }
+            project.sandbox.gui = gui;
+            inner.dirty.settings = true;
+        }
+        self.save();
+    }
+
     /// Keeps the reference branch typed for project `id`.
     pub fn set_project_base_draft(&self, id: u64, typed: &str) {
         self.borrow_mut().settings_ui.machines.form.project_base = Some((id, typed.to_owned()));
@@ -1773,6 +1803,7 @@ mod tests {
         ws.set_sandbox_network(false);
         ws.set_sandbox_restrict_network(false);
         ws.set_sandbox_host_network(true);
+        ws.set_sandbox_gui(true);
         ws.set_sandbox_intercept_tls(false);
         ws.set_sandbox_engines(crate::state::EngineAccess::Off);
         ws.set_machine_text(MachineText::SandboxHost, "*.example.com");
@@ -1789,6 +1820,7 @@ mod tests {
         assert!(!saved.sandbox.network);
         assert!(!saved.sandbox.restrict_network);
         assert!(saved.sandbox.host_network);
+        assert!(saved.sandbox.gui);
         assert!(!saved.sandbox.intercept_tls);
         assert_eq!(saved.sandbox.engines, crate::state::EngineAccess::Off);
         let hosts = &saved.sandbox.allowed_hosts;

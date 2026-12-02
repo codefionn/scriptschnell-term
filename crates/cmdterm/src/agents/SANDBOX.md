@@ -161,8 +161,10 @@ It prints JSON:
   the terminal as OSC 52, and the app puts it on the user's clipboard. Copying an
   image does not.
 - On Linux, GUI programs find no display, even when `DISPLAY` or `WAYLAND_DISPLAY` is
-  set: the X11 and Wayland sockets are hidden. With `host_network`, and on remote
-  machines, VMs and SSH hosts, Landlock keeps you from abstract Unix sockets outside
+  set: the X11 and Wayland sockets are hidden, unless the user turned on
+  `settings.sandbox.gui` or the project's `sandbox.gui` (`control sandbox` shows
+  the setting). Then they open windows on the user's display and get the GPU. With
+  `host_network`, and on remote machines, VMs and SSH hosts, Landlock keeps you from abstract Unix sockets outside
   the sandbox, X11's among them, and from signalling processes outside it, where the
   kernel is Linux 6.12 or later. On an SSH host this needs the helper the app copies to
   `~/.cache/scriptschnell-term/bin/`, which may arrive after your terminal started.
@@ -176,11 +178,12 @@ It prints JSON:
   too. `ps` shows little about processes outside the sandbox, and no process's
   arguments or environment can be read, so `ps -o args` and `pgrep -f` see no
   arguments, not even of your own processes. GUI programs cannot open a window, since
-  the window server is out of reach: run browsers and test runners headless.
-- On Windows, the sandbox has a desktop of its own that the user never sees. Windows
-  you open stay invisible, and programs in the sandbox cannot send input or messages to
-  the user's windows. The clipboard stays readable there, because image paste into an
-  agent reads it from inside the sandbox.
+  the window server is out of reach, unless `sandbox.gui` is on: run browsers and test
+  runners headless.
+- On Windows, the sandbox has a desktop of its own that the user never sees, unless
+  `sandbox.gui` is on. Windows you open stay invisible, and programs in the sandbox
+  cannot send input or messages to the user's windows. The clipboard stays readable
+  there, because image paste into an agent reads it from inside the sandbox.
 - A tool that opens a browser through `$BROWSER` or `xdg-open`, such as Claude Code's
   `/login` or `gh auth login --web`, works from a sandbox with a proxy: the shim there
   asks the user, under the `cmdterm.open-url` guard, and opens the link in the user's

@@ -152,11 +152,21 @@ pub struct ProjectSandbox {
     /// [`SandboxSettings`], so a project can read one hidden file or folder.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub readable: Vec<String>,
+    /// Whether programs in this project's sandboxes may open windows, in
+    /// place of [`SandboxSettings::gui`]. `None` follows the setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gui: Option<bool>,
 }
 
 impl ProjectSandbox {
     pub fn is_empty(&self) -> bool {
-        self.writable.is_empty() && self.readable.is_empty()
+        self.writable.is_empty() && self.readable.is_empty() && self.gui.is_none()
+    }
+
+    /// Whether this project's sandboxes may open windows, with `settings`
+    /// as the default.
+    pub fn gui(&self, settings: &SandboxSettings) -> bool {
+        self.gui.unwrap_or(settings.gui)
     }
 
     /// The writable or the readable list.
@@ -1467,6 +1477,11 @@ pub struct SandboxSettings {
     /// where needed, and traffic leaves only through the filtering proxy.
     /// Linux with bubblewrap only; other sandboxes ignore it.
     pub host_network: bool,
+    /// Programs in sandboxes on this machine may open windows: bubblewrap
+    /// gets the Wayland and X11 sockets and the GPU, Seatbelt the window
+    /// server, and the Windows launcher runs them on the user's desktop.
+    /// Off by default. [`ProjectSandbox::gui`] overrides it per project.
+    pub gui: bool,
     /// Experimental, Windows only. Runs sandboxed commands in an AppContainer
     /// (a profile per project) instead of under a write-restricted token.
     /// The AppContainer has no network capability: it reaches the filtering
@@ -1611,6 +1626,7 @@ impl Default for SandboxSettings {
             network: true,
             restrict_network: true,
             host_network: false,
+            gui: false,
             windows_appcontainer: false,
             intercept_tls: true,
             hosts_chosen: false,
@@ -2040,6 +2056,19 @@ mod tests {
         assert!(!old.host_network);
         let on: SandboxSettings = serde_json::from_str(r#"{"host_network": true}"#).unwrap();
         assert!(on.host_network);
+        assert!(!sandbox.gui && !old.gui);
+        let gui: SandboxSettings = serde_json::from_str(r#"{"gui": true}"#).unwrap();
+        assert!(gui.gui);
+        let mut project = ProjectSandbox::default();
+        assert!(project.is_empty() && project.gui(&gui) && !project.gui(&sandbox));
+        project.gui = Some(false);
+        assert!(!project.is_empty() && !project.gui(&gui));
+        let json = serde_json::to_string(&project).unwrap();
+        assert_eq!(json, r#"{"gui":false}"#);
+        assert_eq!(
+            serde_json::from_str::<ProjectSandbox>(&json).unwrap(),
+            project
+        );
         assert!(!sandbox.windows_appcontainer && !old.windows_appcontainer);
         let container: SandboxSettings =
             serde_json::from_str(r#"{"windows_appcontainer": true}"#).unwrap();

@@ -33,6 +33,7 @@ mod copy;
 pub mod cpu;
 mod custom;
 mod dirs;
+mod display;
 mod engines;
 mod host_bridge;
 pub mod host_env;
@@ -64,6 +65,7 @@ pub use custom::{
     set_custom_environments, valid_scheme, valid_target, valid_template,
 };
 pub use dirs::AppDirs;
+pub use display::pass_display;
 pub use engines::{hide_engines, pass_engines};
 pub use host_bridge::{
     HostBridge, host_bridge_wanted, install_host_bridge, local_bridge_program, takes_host_bridge,

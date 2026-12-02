@@ -35,7 +35,9 @@
 //!
 //! bubblewrap can also bind single host files read-only over sandbox files
 //! (`files`), such as a config file whose credentials an extension
-//! replaced with fakes.
+//! replaced with fakes, and device nodes over its minimal `/dev`
+//! (`devices`), such as the GPU's for a sandbox that may open windows
+//! (`display.rs`).
 //!
 //! On Windows the `scriptschnell-term-sandbox` launcher runs the command with a
 //! write-restricted token: writes need a grant to the sandbox's own SID,
@@ -254,6 +256,18 @@ pub struct SandboxPolicy {
     /// bubblewrap applies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_credentials: Option<Vec<String>>,
+    /// Programs inside may open windows (`sandbox.gui`, see `display.rs`).
+    /// Seatbelt then lets them reach the window server, and the Windows
+    /// launcher runs them on the user's desktop instead of one of their
+    /// own. bubblewrap reads [`Self::sockets`], [`Self::readable`] and
+    /// [`Self::devices`] instead, which [`crate::pass_display`] fills.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gui: bool,
+    /// Device nodes bound at their own place over the sandbox's minimal
+    /// `/dev`, such as the GPU's `/dev/dri`. Missing ones are skipped.
+    /// Only bubblewrap applies them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -429,6 +443,8 @@ impl SandboxPolicy {
             ports_tcp: None,
             profile: None,
             strip_credentials: None,
+            gui: false,
+            devices: Vec::new(),
         };
         for path in hidden {
             // bwrap cannot mount over a symlink, so the mount goes on its
@@ -504,6 +520,9 @@ impl SandboxPolicy {
             .into_iter()
             .map(Into::into)
             .collect();
+        for device in &self.devices {
+            args.extend(["--dev-bind-try".into(), device.into(), device.into()]);
+        }
         args.extend(["--tmpfs".into(), "/tmp".into()]);
         let synced = |path: &PathBuf| self.synced.iter().any(|(_, inside)| inside == path);
         for dir in &self.scratch_dirs {
@@ -730,6 +749,12 @@ impl SandboxPolicy {
              (allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") \
              (subpath \"/private/var/folders\"))\n",
         );
+        // Windows need the window server.
+        let rules = if self.gui {
+            rules.without(Rules::WINDOW_SERVER)
+        } else {
+            rules
+        };
         rules.push_text(&mut profile);
         // The last matching rule wins, so deeper paths go after shallower
         // ones, as bubblewrap mounts them: a hidden directory inside a
@@ -872,6 +897,9 @@ impl SandboxPolicy {
                 args.push(format!("{port}:{token}").into());
             }
         }
+        if self.gui {
+            args.push("--gui".into());
+        }
         args
     }
 }
@@ -998,7 +1026,8 @@ fn launcher() -> &'static Path {
 /// A command for the `scriptschnell-term-sandbox` launcher, parsed from its arguments:
 /// `[--write PATH] [--read PATH] [--unset VAR] [--set KEY=VALUE]
 /// [--pipe VAR=PIPE] [--profile NAME] [--read-only PATH] [--appcontainer NAME]
-/// [--hide PATH] [--ports-tcp PORT:TOKEN] [--cwd DIR] -- PROGRAM [ARG]...`.
+/// [--hide PATH] [--ports-tcp PORT:TOKEN] [--gui] [--cwd DIR] -- PROGRAM
+/// [ARG]...`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxLaunch {
     pub writable: Vec<PathBuf>,
@@ -1024,6 +1053,9 @@ pub struct SandboxLaunch {
     /// The CPU cap of the sandbox's job (`--cpu RESERVE:PERCENT`), which
     /// cannot join the app's slice.
     pub cpu: Option<crate::CpuShare>,
+    /// Run on the user's desktop, so windows show (`--gui`), see
+    /// [`SandboxPolicy::gui`].
+    pub gui: bool,
     pub cwd: Option<PathBuf>,
     pub program: OsString,
     pub args: Vec<OsString>,
@@ -1038,6 +1070,10 @@ impl SandboxLaunch {
             let flag = flag.to_str().ok_or("unknown flag")?.to_owned();
             if flag == "--" {
                 break;
+            }
+            if flag == "--gui" {
+                launch.gui = true;
+                continue;
             }
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
             match flag.as_str() {
@@ -1950,6 +1986,8 @@ mod tests {
             ports_tcp: None,
             profile: None,
             strip_credentials: None,
+            gui: false,
+            devices: Vec::new(),
         };
         let target = SandboxTarget::new(Environment::Local, policy);
         let lowered = target.lower(&Environment::Local.command("ls").arg("-a").cwd("/w"), true);
@@ -2025,6 +2063,8 @@ mod tests {
             ports_tcp: None,
             profile: None,
             strip_credentials: None,
+            gui: false,
+            devices: Vec::new(),
         };
         let target = SandboxTarget::new(Environment::Local, policy);
         let command = Environment::Local
@@ -2074,6 +2114,7 @@ mod tests {
                     reserve: 1,
                     percent: 50
                 }),
+                gui: false,
                 cwd: Some(PathBuf::from("C:/work")),
                 program: crate::shells::local_program("git".as_ref(), None).into_owned(),
                 args: vec!["status".into(), "--".into()],
@@ -2193,11 +2234,59 @@ mod tests {
 
         // The token mode gets the read-only denies but cannot hide reads.
         policy.appcontainer = None;
-        let lowered = SandboxTarget::new(Environment::Local, policy).lower(&command, true);
+        let lowered = SandboxTarget::new(Environment::Local, policy.clone()).lower(&command, true);
         let launch = SandboxLaunch::parse(lowered.args.iter().cloned()).unwrap();
         assert_eq!(launch.read_only.len(), 1);
         assert!(launch.hidden.is_empty());
         assert_eq!(launch.profile, Some("cmdterm-sandbox-7".into()));
+        assert!(!launch.gui);
+
+        // `gui` runs the command on the user's desktop.
+        policy.gui = true;
+        let lowered = SandboxTarget::new(Environment::Local, policy).lower(&command, true);
+        let launch = SandboxLaunch::parse(lowered.args.iter().cloned()).unwrap();
+        assert!(launch.gui);
+        assert_eq!(launch.program, "cargo");
+    }
+
+    #[test]
+    fn seatbelt_reaches_the_window_server_only_with_gui() {
+        let mut policy = SandboxPolicy::local(vec![], &[], true);
+        policy.kind = SandboxKind::Seatbelt;
+        let window_server = "com.apple.windowserver.active";
+        let profile =
+            |policy: &SandboxPolicy| strings(&policy.seatbelt_args(Rules::ALL))[1].clone();
+        assert!(profile(&policy).contains(window_server));
+        policy.gui = true;
+        let open = profile(&policy);
+        assert!(!open.contains(window_server), "{open}");
+        // The other groups stay.
+        assert!(open.contains("(deny lsopen)"), "{open}");
+    }
+
+    #[test]
+    fn devices_are_bound_over_the_minimal_dev() {
+        let mut policy = SandboxPolicy::local(vec![], &[], true);
+        policy.devices = vec![PathBuf::from("/dev/dri"), PathBuf::from("/dev/nvidia0")];
+        let args = strings(&policy.args(true));
+        let dev = args.iter().position(|a| a == "--dev").unwrap();
+        assert_eq!(
+            args[dev + 2..dev + 10],
+            [
+                "--proc",
+                "/proc",
+                "--dev-bind-try",
+                "/dev/dri",
+                "/dev/dri",
+                "--dev-bind-try",
+                "/dev/nvidia0",
+                "/dev/nvidia0",
+            ]
+        );
+        assert!(
+            !strings(&SandboxPolicy::local(vec![], &[], true).args(true))
+                .contains(&"--dev-bind-try".to_owned())
+        );
     }
 
     #[test]
@@ -2999,6 +3088,32 @@ mod tests {
             "test -S {}; echo $?; test -e {}; echo $?",
             socket.display(),
             other.display()
+        );
+        let out = env.command("sh").args(["-c", &script]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n1\n");
+    }
+
+    /// The X11 sockets lie in `/tmp`, which the sandbox replaces with its
+    /// own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sockets_in_tmp_show_in_the_sandboxs_own_tmp() {
+        if !bwrap_available() {
+            eprintln!("bwrap cannot create namespaces here; skipped");
+            return;
+        }
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let dir = crate::canonicalize(dir.path()).unwrap();
+        let socket = dir.join("X7");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::write(dir.join("other"), b"").unwrap();
+        let mut policy = SandboxPolicy::local(vec![], &[], false);
+        policy.sockets.push(socket.clone());
+        let env = Environment::Sandbox(Box::new(SandboxTarget::new(Environment::Local, policy)));
+        let script = format!(
+            "test -S {}; echo $?; test -e {}; echo $?",
+            socket.display(),
+            dir.join("other").display()
         );
         let out = env.command("sh").args(["-c", &script]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n1\n");

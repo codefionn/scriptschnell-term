@@ -747,6 +747,10 @@ fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf,
 /// the app's directories, or lies in one of those, is dropped. A remote
 /// project gets only its absolute ones.
 ///
+/// With `gui` on in the settings or the project, a local project's sandbox
+/// may open windows on this machine's display, see
+/// [`cmdterm_env::pass_display`]. A remote project's never does.
+///
 /// With `engines` set to passthrough, a local project's sandbox reaches
 /// this machine's container engines and WSL interop, see
 /// [`cmdterm_env::pass_engines`]; otherwise they are hidden from it. A
@@ -1085,6 +1089,9 @@ pub fn sandbox_env(
             policy.sockets.push(sidecar.socket.clone());
             policy.vars.extend(sidecar.vars.iter().cloned());
         }
+        if project.sandbox.gui(settings) {
+            cmdterm_env::pass_display(&mut policy);
+        }
         policy.vars.extend(rules.vars.iter().cloned());
         // The proxy comes only when the sandbox needs it, see `Runtimes::proxy`.
         policy.proxy = proxy.cloned();
@@ -1188,6 +1195,9 @@ pub fn sandbox_env(
                     .map(str::to_owned)
                     .collect(),
             ),
+            // The display is this machine's, which that one cannot reach.
+            gui: false,
+            devices: Vec::new(),
         }
     };
     Environment::Sandbox(Box::new(SandboxTarget::new(project.env.clone(), policy)))
@@ -3088,6 +3098,55 @@ mod tests {
         }
         assert!(policy.vars.contains(&("NPM_TOKEN".into(), "fake".into())));
         assert_eq!(policy.proxy, None);
+    }
+
+    #[test]
+    fn windows_follow_the_setting_unless_the_project_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(path("repo")).unwrap();
+        let mut project: Project = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "p", "root": path("repo"), "vcs": "git",
+        }))
+        .unwrap();
+        let gui = |settings: &SandboxSettings, project: &Project| {
+            let env = sandbox_env(
+                settings,
+                &SandboxRules::default(),
+                project,
+                &path("repo"),
+                &SandboxDirs {
+                    shell: &path("shell"),
+                    files: &path("files"),
+                    app: &cmdterm_env::AppDirs::under(&path("config")),
+                    agents: None,
+                },
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let Environment::Sandbox(target) = env else {
+                panic!("not a sandbox");
+            };
+            target.policy.gui
+        };
+        let off = SandboxSettings::default();
+        let on = SandboxSettings {
+            gui: true,
+            ..SandboxSettings::default()
+        };
+        assert!(!gui(&off, &project));
+        assert!(gui(&on, &project));
+        project.sandbox.gui = Some(true);
+        assert!(gui(&off, &project));
+        project.sandbox.gui = Some(false);
+        assert!(!gui(&on, &project));
+        // Another machine cannot reach this one's display.
+        project.sandbox.gui = Some(true);
+        project.env = Environment::Ssh(cmdterm_env::SshTarget::new("box"));
+        assert!(!gui(&on, &project));
     }
 
     #[test]

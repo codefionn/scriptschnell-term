@@ -1323,6 +1323,15 @@ pub fn sandbox_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         ));
     }
 
+    let gui = ws.clone();
+    column = column.child(switch(
+        scheme,
+        tr.sandbox_gui,
+        tr.sandbox_gui_note.to_owned(),
+        sandbox.gui,
+        move |on| gui.set_sandbox_gui(on),
+    ));
+
     // How sandboxes reach container engines.
     column = column.child(section_title(tr.sandbox_engines));
     let open = picker == Some(Picker::SandboxEngines);
@@ -2237,6 +2246,33 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
                     .on_click(move || add_readable.add_project_sandbox_path(false)),
             ),
     );
+    // Windows open on this machine's display, which a project on another
+    // machine cannot reach.
+    if project.env.is_local() {
+        column = column
+            .child(section_title(tr.sandbox_gui))
+            .child(note(scheme, tr.project_gui_note));
+        let open = picker == Some(Picker::ProjectGui);
+        let toggle = ws.clone();
+        let mut dropdown = Dropdown::new(tr.sandbox_gui)
+            .min_width(SELECT_WIDTH)
+            .text_size(INPUT_TEXT_SIZE)
+            .open(open)
+            .on_toggle(move || toggle.toggle_picker(Picker::ProjectGui));
+        for (choice, title) in [
+            (None, tr.runtime_follow_default),
+            (Some(true), tr.gui_allowed),
+            (Some(false), tr.gui_not_allowed),
+        ] {
+            let pick = ws.clone();
+            dropdown = dropdown.option(
+                DropdownOption::new(title)
+                    .selected(project.sandbox.gui == choice)
+                    .on_select(move || pick.pick_project_gui(id, choice)),
+            );
+        }
+        column = column.child(focused(scheme, dropdown, open, focus));
+    }
     column = column.child(super::settings::reset_settings(ws, scheme));
     page(tr.section_project, column)
 }

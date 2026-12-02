@@ -136,7 +136,7 @@ impl Rules {
         Self(self.0 | group.0)
     }
 
-    fn without(self, group: Self) -> Self {
+    pub(crate) fn without(self, group: Self) -> Self {
         Self(self.0 & !group.0)
     }
 
