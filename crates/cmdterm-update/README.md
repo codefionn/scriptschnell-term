@@ -19,7 +19,13 @@ https://github.com/codefionn/scriptschnell-term/releases/
   download/v0.2.0/windows-x86_64-scriptschnell-term-sandbox.exe
   download/v0.2.0/linux-x86_64-scriptschnell-term.AppImage
   download/v0.2.0/scriptschnell-term-0.2.0-windows-x86_64-setup.exe   for first installs
+  download/v0.2.0/kubernetes.yaml      the operator's CRD and Deployment, image by digest
 ```
+
+The `scriptschnell-term-remote` server also goes out as an OCI image for linux/amd64 and
+linux/arm64, signed with cosign, on the repositories the `GHCR_IMAGE`, `QUAY_IMAGE` and
+`DOCKERHUB_IMAGE` repository variables name, tagged `<version>`, `<major>.<minor>` and
+`latest`. The app does not update from it.
 
 `https://releases.codefionn.eu/scriptschnell-term/` repeats these paths. The server pulls
 the latest GitHub release every few minutes and switches its `latest` only after every
@@ -91,9 +97,11 @@ the new public key by hand.
 
 A `v<version>` tag runs `.github/workflows/ci.yml`. It builds and tests everything and
 creates the GitHub release as an empty draft. The AppImage and the Windows programs stay
-unsigned in the run's `linux-x86_64-unsigned` and `windows-x86_64-unsigned` artifacts:
-the GPG key and the Certum certificate live on security keys, so CI never holds them.
-Then, on a Linux machine with both:
+unsigned in the run's `linux-x86_64-unsigned` and `windows-x86_64-unsigned` artifacts.
+The OCI image goes to all three registries under the tag `build-<version>` only, and the
+`oci-unsigned` artifact names its digest. The GPG key, the cosign key and the Certum
+certificate live on security keys, so CI never holds them. Then, on a Linux machine with
+them:
 
 ```sh
 packaging/linux/sign-release.sh v0.2.0
@@ -101,7 +109,8 @@ packaging/windows/sign-release.sh v0.2.0
 ```
 
 The first script downloads the unsigned AppImage, signs it with GPG and uploads it to the
-draft. The second downloads the unsigned programs, signs them, builds the installer from
+draft, then runs `packaging/oci/sign-release.sh`, which signs the image's digest in every
+registry with cosign (`SKIP_OCI=1` leaves it out). The second downloads the unsigned programs, signs them, builds the installer from
 the signed programs with Inno Setup under Wine, signs the installer and uploads the three
 files to the draft. It refuses to start while the draft has no AppImage. It then starts
 `.github/workflows/release.yml`, which:
@@ -115,7 +124,13 @@ files to the draft. It refuses to start while the draft has no AppImage. It then
    ci.yml built with only the signature added (for a program the PE checksum, the
    certificate table entry and the certificate table at the end; for the AppImage its
    `.sha256_sig` and `.sig_key` sections),
-4. signs the Linux and Windows manifests over the signed files and publishes the release.
+4. checks with `cosign verify` that the image's digest has a good signature from
+   `packaging/oci/cosign.pub` at the tag in every registry, and only then tags it
+   `<version>`, `<major>.<minor>` and `latest` (a prerelease gets only `<version>`)
+   with `skopeo copy --preserve-digests`,
+5. signs the Linux and Windows manifests over the signed files and publishes the release
+   with `kubernetes.yaml`, `packaging/kubernetes/crd.yaml` and `operator.yaml` with the
+   image pinned to the checked digest.
 
 Until then the release is a draft, which neither `releases/latest` nor the mirror sees,
 so Linux users get the release only together with Windows users. The uninstaller inside
@@ -155,6 +170,24 @@ packaging/linux/verify-appimage.sh linux-x86_64-scriptschnell-term.AppImage
 It verifies in a temporary keyring, so it neither reads nor changes `~/.gnupg`. Both
 scripts build `scriptschnell-term-release` with cargo unless
 `SCRIPTSCHNELL_RELEASE_TOOL` names it.
+
+### Signing the image
+
+`packaging/oci/sign-release.sh v0.2.0` needs `gh`, `cosign`, `jq` and a login with push
+access to each registry (`cosign login` or `docker login`), because cosign stores each
+signature in the registry next to the image and records it in the public Rekor log.
+
+The key sits in the PIV slot of a security key by default (`cosign sign --sk`). Set it up
+once and commit its public key:
+
+```sh
+cosign piv-tool generate-key --random-management-key=true
+cosign public-key --sk > packaging/oci/cosign.pub
+```
+
+`COSIGN_KEY` signs with another key instead: a file from `cosign generate-key-pair`
+(commit only `cosign.pub`), a `pkcs11:` URI or a KMS URI. A new key needs its
+`cosign.pub` committed before the tag, since release.yml reads it from the tag.
 
 ### Signing the Windows files
 

@@ -1,11 +1,14 @@
 # Finishes a release that ci.yml left as a draft. packaging/linux/sign-release.sh
-# uploads the AppImage signed with GPG, then packaging/windows/sign-release.sh
+# uploads the AppImage signed with GPG and signs the OCI image with cosign in
+# every registry, then packaging/windows/sign-release.sh
 # uploads the Windows programs and the installer, signed with Certum, and
 # starts this workflow. It checks every Authenticode signature, its
 # certificate and its timestamp, checks the AppImage's GPG signature against
 # packaging/linux/appimage-signing-key.asc, checks that each signed file is
-# the one ci.yml built with only a signature added, signs the Linux and
-# Windows update manifests and publishes the release.
+# the one ci.yml built with only a signature added, checks the image's cosign
+# signatures against packaging/oci/cosign.pub and tags its digest, signs the
+# Linux and Windows update manifests and publishes the release with
+# kubernetes.yaml, the operator's manifests pinned to the image's digest.
 #
 #     gh workflow run release.yml --ref v0.2.0 -f tag=v0.2.0
 #
@@ -15,9 +18,12 @@
 #                               spaces or commas. List a renewed certificate
 #                               next to the old one before switching.
 #   SCRIPTSCHNELL_RELEASE_KEY   see ci.yml
+#   GHCR_IMAGE, QUAY_IMAGE, DOCKERHUB_IMAGE, QUAY_USERNAME, DOCKERHUB_USERNAME
+#                               see ci.yml
 #
 # --- Secrets ----------------------------------------------------------------
 #   SCRIPTSCHNELL_RELEASE_SIGNING_KEY   see ci.yml
+#   QUAY_TOKEN, DOCKERHUB_TOKEN         see ci.yml
 
 name: release
 
@@ -114,8 +120,108 @@ jobs:
           path: release
           if-no-files-found: error
 
-  publish:
+  # The image becomes a release only with a good signature in every
+  # registry, from the key in packaging/oci/cosign.pub of the tag.
+  oci:
     needs: signatures
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@v4
+
+      - name: Download the image's digest
+        id: image
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push \
+            --branch "$TAG" --commit "$sha" --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          if [ -z "$run" ]; then
+            echo "::error::no successful ci.yml run for $TAG"
+            exit 1
+          fi
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name oci-unsigned --dir oci
+          version="$(jq -r .version oci/image.json)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::oci-unsigned is for $version, not $TAG"
+            exit 1
+          fi
+          echo "digest=$(jq -r .digest oci/image.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Check the signatures
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ ! -s packaging/oci/cosign.pub ]; then
+            echo "::error::$TAG has no packaging/oci/cosign.pub"
+            exit 1
+          fi
+          for image in $(jq -r '.images[]' oci/image.json); do
+            cosign verify --key packaging/oci/cosign.pub "$image@$DIGEST" > /dev/null ||
+              { echo "::error::$image@$DIGEST has no good signature: run packaging/oci/sign-release.sh $TAG"; exit 1; }
+            echo "$image@$DIGEST: good signature"
+          done
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ vars.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # skopeo copies the manifests as they are, so every tag names the
+      # signed digest. Prereleases get only their version's tag.
+      - name: Tag the signed digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          tags=("$version")
+          case "$version" in
+            *-*) ;;
+            *) tags+=("$(echo "$version" | cut -d. -f1,2)" latest) ;;
+          esac
+          for image in $(jq -r '.images[]' oci/image.json); do
+            for tag in "${tags[@]}"; do
+              skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+                "docker://$image@$DIGEST" "docker://$image:$tag"
+              seen="$(skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://$image:$tag" | sha256sum | cut -d' ' -f1)"
+              if [ "sha256:$seen" != "$DIGEST" ]; then
+                echo "::error::$image:$tag is sha256:$seen, not $DIGEST"
+                exit 1
+              fi
+              echo "$image:$tag -> $DIGEST"
+            done
+          done
+
+  publish:
+    needs: [signatures, oci]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -209,6 +315,21 @@ jobs:
           target/release/scriptschnell-term-release verify \
             --public-key "$RELEASE_KEY" --platform "$PLATFORM" dist/assets
           cp "release/signed/scriptschnell-term-$version-$PLATFORM-setup.exe" dist/assets/
+
+      # Installs the operator with the image that oci checked, by digest.
+      - name: Pin the Kubernetes manifests to the image
+        env:
+          DIGEST: ${{ needs.oci.outputs.digest }}
+          GHCR_IMAGE: ${{ vars.GHCR_IMAGE }}
+        run: |
+          set -euo pipefail
+          { cat packaging/kubernetes/crd.yaml; echo ---; cat packaging/kubernetes/operator.yaml; } |
+            sed "s#ghcr.io/codefionn/scriptschnell-term-remote:latest#$GHCR_IMAGE@$DIGEST#g" \
+            > dist/assets/kubernetes.yaml
+          if ! grep -q "$GHCR_IMAGE@$DIGEST" dist/assets/kubernetes.yaml; then
+            echo "::error::kubernetes.yaml names no pinned image"
+            exit 1
+          fi
 
       # The programs go up again too, so the release holds exactly the files
       # this job checked and hashed.

@@ -90,12 +90,28 @@ impl Identity {
     /// Reads a private key file.
     pub fn load(path: &Path) -> io::Result<Self> {
         let text = Zeroizing::new(std::fs::read_to_string(path)?);
+        Self::from_file_text(&text).map_err(|error| invalid(format!("{}: {error}", path.display())))
+    }
+
+    /// The identity of a private key file's text, as [`Self::to_file_text`]
+    /// writes it.
+    pub fn from_file_text(text: &str) -> io::Result<Self> {
         let mut lines = text.lines();
         if lines.next() != Some(PRIVATE_HEADER) {
-            return Err(invalid(format!("{} is not a cmdterm key", path.display())));
+            return Err(invalid("not a cmdterm key".into()));
         }
         Self::from_secret(lines.next().unwrap_or_default())
-            .map_err(|_| invalid(format!("{} is damaged", path.display())))
+            .map_err(|_| invalid("the key is damaged".into()))
+    }
+
+    /// The text of a private key file: a header line and the seed.
+    pub fn to_file_text(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "{PRIVATE_HEADER}
+{}
+",
+            self.to_secret().as_str()
+        ))
     }
 
     /// The seed as one line of base64: the second line of the key file, and
@@ -141,7 +157,7 @@ impl Identity {
             0o600,
         )
         .open(path)?;
-        writeln!(file, "{PRIVATE_HEADER}\n{}", self.to_secret().as_str())?;
+        file.write_all(self.to_file_text().as_bytes())?;
         let comment = default_comment();
         let mut public = path.as_os_str().to_owned();
         public.push(".pub");
@@ -350,6 +366,13 @@ pub fn authorized(path: &Path, key: &PublicKey) -> io::Result<Option<KeyOptions>
         }
     }
     Ok(None)
+}
+
+/// Whether `line` is an `authorized_keys` entry the server accepts: a
+/// public key line, optionally after options that parse.
+pub fn valid_authorized_line(line: &str) -> bool {
+    let (options, rest) = split_options(line.trim());
+    PublicKey::parse(rest).is_some() && KeyOptions::parse(options).is_some()
 }
 
 /// Appends a public key line to `authorized_keys`.

@@ -21,6 +21,29 @@ All notable changes to scriptschnell-term are in this file. The format is
   the sandbox reach the window server; on Windows, the launcher runs commands on your
   desktop. Off by default, and never for projects on other machines.
 
+- Releases publish `scriptschnell-term-remote` as an OCI image for linux/amd64 and
+  linux/arm64 on ghcr.io, quay.io and docker.io. It runs `serve` as an unprivileged
+  user with keys and `server.json` under `/home/cmdterm`, and carries git, curl for
+  the agents' control helper, and bubblewrap. Each release's digest is signed with
+  cosign, and `cosign verify --key packaging/oci/cosign.pub` checks it.
+- `scriptschnell-term-remote operator` runs remote machines in Kubernetes: for every
+  `RemoteMachine` resource it keeps a server pod, a volume for its home directory, a
+  Service and a host key, and shows the key's fingerprint and the address in the
+  resource's status. `nodeSelector`, `tolerations`, `affinity`, `architectures`,
+  `runtimeClassName` and `priorityClassName` pick the nodes. Releases attach
+  `kubernetes.yaml` with the CRD and the operator.
+- Remote machines connect through each other: `cmdterm://gate,box/path` and
+  `exec --target gate,box` reach `box` through `gate`, which passes on only the
+  encrypted connection. `"allow_jump": false` in `server.json` turns it off.
+- `scriptschnell-term-remote serve --server-dir DIR` reads the host key,
+  `authorized_keys` and `server.json` from DIR, such as a mounted Kubernetes Secret.
+- Programs in sandboxes can open windows when `sandbox.gui` is on (Windows on the
+  Sandboxing page), or for one project with Windows on its Project page. On Linux,
+  bubblewrap gets the Wayland socket, the local X11 display's socket with its
+  authority file, and the GPU (`/dev/dri`, `/dev/nvidia*`); on macOS, Seatbelt lets
+  the sandbox reach the window server; on Windows, the launcher runs commands on your
+  desktop. Off by default, and never for projects on other machines.
+
 ### Changed
 
 - The app now lays out text with parley 0.13. The build with Servo browser panels

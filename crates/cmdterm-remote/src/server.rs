@@ -60,6 +60,11 @@ pub struct ServerConfig {
     /// browser session of its account can open a shell here.
     #[serde(default)]
     pub web_links_vm_only: bool,
+    /// Connect clients onwards to other servers (`a,b` targets, see
+    /// [`crate::jump`]). Only keys that may run commands on this machine
+    /// can, as they could open the same connection themselves. Default true.
+    #[serde(default = "yes")]
+    pub allow_jump: bool,
 }
 
 fn yes() -> bool {
@@ -74,6 +79,7 @@ impl Default for ServerConfig {
             detached_secs: None,
             share_projects: true,
             web_links_vm_only: false,
+            allow_jump: true,
         }
     }
 }
@@ -459,6 +465,13 @@ impl Backend for ConnectionBackend<'_> {
     fn open(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
         if !spec.shell && spec.program == projects::PROGRAM && spec.vm.is_empty() {
             return self.projects(id, out);
+        }
+        if !spec.shell && spec.program == crate::jump::PROGRAM && spec.vm.is_empty() {
+            self.may_run("")?;
+            if !self.server.config.allow_jump {
+                return Err("this server connects nowhere onwards (allow_jump is false)".into());
+            }
+            return crate::jump::open(id, spec, out);
         }
         if !spec.shell && spec.program == LIST_PROGRAM && spec.vm.is_empty() {
             let owner = self.client.short_id();

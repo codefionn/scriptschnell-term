@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Signs the AppImage of a draft release with GPG on this machine and uploads
-# it to the draft. Run it before packaging/windows/sign-release.sh, which
-# starts release.yml; that workflow checks the AppImage too, signs the update
-# manifests and publishes the release.
+# it to the draft, then signs the scriptschnell-term-remote OCI image with
+# packaging/oci/sign-release.sh. Run it before packaging/windows/sign-release.sh,
+# which starts release.yml; that workflow checks the AppImage and the image's
+# signatures too, signs the update manifests and publishes the release.
 #
 #     packaging/linux/sign-release.sh v0.2.0
 #
@@ -12,7 +13,8 @@
 # linux-x86_64-scriptschnell-term.AppImage.
 #
 # Needs gh (logged in, with write access to the repository), gpg with the
-# secret key, and cargo. SCRIPTSCHNELL_RELEASE_REPO names owner/name, by
+# secret key, cargo, and what packaging/oci/sign-release.sh needs (cosign, jq,
+# registry logins). SKIP_OCI=1 signs only the AppImage. SCRIPTSCHNELL_RELEASE_REPO names owner/name, by
 # default this checkout's repository.
 #
 # crates/cmdterm-update/README.md ("Signing the AppImage") explains the key.
@@ -56,4 +58,8 @@ gh run download "$run" --repo "$repo" --name "$platform-unsigned" --dir "$work/f
 
 mv "$work/files/$name" "$work/$platform-$name"
 gh release upload "$tag" --repo "$repo" --clobber "$work/$platform-$name"
-echo "uploaded $platform-$name to $tag; now run packaging/windows/sign-release.sh $tag"
+echo "uploaded $platform-$name to $tag"
+if [ -z "${SKIP_OCI:-}" ]; then
+  "$here/../oci/sign-release.sh" "$tag"
+fi
+echo "now run packaging/windows/sign-release.sh $tag"

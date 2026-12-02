@@ -146,6 +146,26 @@ down, and its reader sees a plain end of the stream, as a Unix socket
 cannot end with an error; a protocol with lengths, such as HTTP, notices
 the missing bytes.
 
+## Connected machines
+
+A target `gate,box` reaches the server `box` through the server `gate`, like
+`ssh -J`: `scriptschnell-term cmdterm://gate,box.dev.svc/home/cmdterm`, or
+`scriptschnell-term-remote exec --target gate,box -- cmd`. Hops nest, `a,b,c`,
+and each gets the default port when it names none. The client runs
+`exec --target gate -- cmdterm-remote:connect box:7722` (sharing gate's
+master), `gate` opens a TCP connection to `box` and carries its bytes
+(`src/jump.rs`), and the client runs the handshake with `box` over that
+channel. `gate` sees only ciphertext; `box` checks the client's own key
+against its `authorized_keys`, and the client checks `box`'s key in
+`known_hosts` under `box:7722`: `scriptschnell-term-remote trust gate,box`
+fetches it through `gate`. Sessions, forwards and VMs work as on a direct
+connection.
+
+This way a Kubernetes cluster exposes one machine and reaches the others by
+their Service names inside it. A server connects onwards only for keys that may
+run commands on it, which could open the same connection themselves;
+`"allow_jump": false` in `server.json` turns it off.
+
 ## Sessions
 
 `exec --pty --session NAME` runs the command in a session. scriptschnell-term
@@ -300,6 +320,99 @@ link with host access. A dropped link is dialed again after 1 second, then
 twice as long each time up to a minute; one that stayed up for a minute
 starts over at 1 second. Errors are logged once, not on every retry.
 
+## Containers
+
+Each release publishes the server as an OCI image for linux/amd64 and
+linux/arm64, on `ghcr.io/codefionn/scriptschnell-term-remote`,
+`quay.io/codefionn/scriptschnell-term-remote` and
+`docker.io/codefionn/scriptschnell-term-remote`, tagged with the version,
+`<major>.<minor>` and `latest`. The image is Debian slim with bash, git,
+curl, ssh and bubblewrap, and runs `serve` as `cmdterm` (uid 10000) with
+keys, `server.json` and `state.json` in `/home/cmdterm/.scriptschnell-term`
+(`SCRIPTSCHNELL_TERM_CONFIG_DIR`). Keep `/home/cmdterm` on a volume:
+
+```sh
+docker run -d --name box -p 7722:7722 -v box-home:/home/cmdterm \
+  --security-opt systempaths=unconfined \
+  ghcr.io/codefionn/scriptschnell-term-remote
+docker exec box scriptschnell-term-remote authorize 'cmdterm-hybrid-v1 AAAA... me@laptop'
+docker logs box                             # the host key's fingerprint
+scriptschnell-term-remote trust server:7722 --fingerprint SHA3-256:...
+```
+
+The app's terminals reach the image as on any remote machine, with sessions,
+the control socket (`curl` is in the image for the agents' helper) and
+socket forwards. A client's bubblewrap sandbox needs an unmasked `/proc` in
+the container: `--security-opt systempaths=unconfined` for Docker,
+`--security-opt unmask=/proc/*` for Podman. Without it bwrap fails with
+`Can't mount proc on /proc`.
+
+Signatures: cosign signs every release's digest on a local machine
+(`packaging/oci/sign-release.sh`), and the release workflow tags only a digest
+whose signature checks out. To check an image yourself:
+
+```sh
+cosign verify --key packaging/oci/cosign.pub ghcr.io/codefionn/scriptschnell-term-remote:0.2.0
+```
+
+## Kubernetes
+
+`scriptschnell-term-remote operator` serves a remote machine for every
+`RemoteMachine` resource (`packaging/kubernetes/crd.yaml`, group
+`scriptschnell-term.codefionn.eu`). Install the CRD and the operator from a
+release, with the image pinned to its signed digest:
+
+```sh
+kubectl apply -f https://github.com/codefionn/scriptschnell-term/releases/latest/download/kubernetes.yaml
+```
+
+`packaging/kubernetes/machine.yaml` is an example machine. For each one the
+operator keeps:
+
+- a Secret `NAME-host-key` with the host key it made, so the key outlives the
+  pod and the machine's status shows its fingerprint;
+- a ConfigMap `NAME` with `authorized_keys` from `spec.authorizedKeys` and
+  `server.json` from `spec.server`, mounted with the key at
+  `/etc/scriptschnell-term-remote` (`serve --server-dir`). Keys apply to the
+  next login; a `server.json` change restarts the pod;
+- a volume `NAME-home` for `/home/cmdterm` (`spec.storage`, 10Gi by default),
+  made once and kept when the machine is deleted unless `storage.keep` is
+  false;
+- a Service `NAME` on port 7722 (`spec.service`: ClusterIP, NodePort or
+  LoadBalancer);
+- a StatefulSet `NAME` of one pod running `serve` as uid 10000.
+
+Which nodes run the pod: `nodeSelector`, `tolerations` (to run on tainted
+nodes), `affinity`, `runtimeClassName` (such as gVisor or Kata) and
+`priorityClassName` go into the pod as they are, and `architectures`, such as
+`[arm64]`, adds a `kubernetes.io/arch` requirement to every required node
+affinity term. The image is built for amd64 and arm64.
+
+Every object but the volume belongs to the machine and goes with it. The
+status has `phase` (Ready, Pending, Suspended or Failed with a `message`),
+`fingerprint`, `publicKey`, `address` and `url`:
+
+```sh
+kubectl get rmachine dev -o wide
+kubectl port-forward svc/dev 7722:7722      # for a ClusterIP Service
+scriptschnell-term-remote trust localhost:7722 \
+  --fingerprint "$(kubectl get rmachine dev -o jsonpath='{.status.fingerprint}')"
+scriptschnell-term cmdterm://localhost:7722/home/cmdterm
+```
+
+The pods get their own user namespace (`hostUsers: false`) with an unmasked
+`/proc`, which bubblewrap needs for clients' sandboxes. That takes Kubernetes
+1.33 or later with a runtime and kernel that support it; elsewhere set
+`spec.hostUsers: true`, and terminals there cannot be sandboxed. A pod
+restart, such as from a `server.json` change or a node drain, ends its
+sessions, since they live in the server process.
+
+The operator lists every machine every 30 seconds (`--resync-secs`) and
+watches for changes in between, writing objects with server-side apply.
+`--namespace` limits it to one namespace. Outside a cluster it runs against
+`kubectl proxy` with `--api-server http://127.0.0.1:8001`. It runs one
+replica, as it elects no leader.
+
 ## Firecracker VMs
 
 The quickest way to VMs is a ready-made image, built without root:
@@ -338,6 +451,7 @@ For your own images, write the `firecracker` section of `server.json` by hand:
   "offer_host": false,
   "share_projects": true,
   "web_links_vm_only": true,
+  "allow_jump": true,
   "detached_secs": 86400,
   "firecracker": {
     "binary": "/usr/local/bin/firecracker",

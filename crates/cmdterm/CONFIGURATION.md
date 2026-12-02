@@ -1207,7 +1207,8 @@ machine, else the first one on `PATH`. On Windows the prompt is printed for you 
 A project folder named `fix` needs a path such as `./fix`.
 
 Locations are a local path, `host:/path`, `ssh://[user@]host[:port]/path`,
-`cmdterm://host[:port]/path[?vm=name]` for a machine that runs `scriptschnell-term-remote serve`,
+`cmdterm://host[:port]/path[?vm=name]` for a machine that runs `scriptschnell-term-remote serve`
+(`cmdterm://gate,host/path` reaches `host` through the machine `gate`),
 `vm://name/path` for a local VM, `scheme://target/path` for an environment an extension
 registers with `term.environment` (such as `k8s://pod/path` from the shipped
 `kubernetes` extension or `coder://workspace/path` from `coder`), or a repository URL to clone.

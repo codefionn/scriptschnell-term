@@ -1,0 +1,108 @@
+# The scriptschnell-term-remote operator: one pod that keeps a server running
+# for every RemoteMachine (crd.yaml). Apply crd.yaml first. Each release
+# attaches kubernetes.yaml, both files with the image pinned to that
+# release's signed digest:
+#
+#     kubectl apply -f https://github.com/codefionn/scriptschnell-term/releases/latest/download/kubernetes.yaml
+#
+# The operator's image is also the default image of the machines' pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: scriptschnell-term-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scriptschnell-term-operator
+  namespace: scriptschnell-term-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: scriptschnell-term-operator
+rules:
+  - apiGroups: [scriptschnell-term.codefionn.eu]
+    resources: [remotemachines]
+    verbs: [get, list, watch]
+  - apiGroups: [scriptschnell-term.codefionn.eu]
+    resources: [remotemachines/status]
+    verbs: [get, patch, update]
+  # Owner references with blockOwnerDeletion need this.
+  - apiGroups: [scriptschnell-term.codefionn.eu]
+    resources: [remotemachines/finalizers]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [secrets, persistentvolumeclaims]
+    verbs: [get, create]
+  - apiGroups: [""]
+    resources: [configmaps, services]
+    verbs: [get, create, patch]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: scriptschnell-term-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: scriptschnell-term-operator
+subjects:
+  - kind: ServiceAccount
+    name: scriptschnell-term-operator
+    namespace: scriptschnell-term-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scriptschnell-term-operator
+  namespace: scriptschnell-term-system
+  labels:
+    app.kubernetes.io/name: scriptschnell-term-operator
+spec:
+  # One pass at a time: the operator does not elect a leader.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scriptschnell-term-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: scriptschnell-term-operator
+    spec:
+      serviceAccountName: scriptschnell-term-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: ghcr.io/codefionn/scriptschnell-term-remote:latest
+          args: [operator]
+          env:
+            - name: SCRIPTSCHNELL_TERM_REMOTE_IMAGE
+              value: ghcr.io/codefionn/scriptschnell-term-remote:latest
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: home
+              mountPath: /home/cmdterm
+      volumes:
+        - name: home
+          emptyDir: {}

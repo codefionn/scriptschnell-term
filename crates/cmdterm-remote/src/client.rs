@@ -96,15 +96,18 @@ impl Route {
 }
 
 /// Connects and logs in to `address`, trusting only keys in `known_hosts`.
+/// `a,b` logs in to `b` through `a` ([`crate::jump`]), and `known_hosts`
+/// must trust `b`'s key under `b`.
 pub fn connect(paths: &Paths, address: &str) -> io::Result<Session<TcpStream>> {
     let known_hosts = paths.known_hosts();
+    let (_, host) = crate::jump::split(address);
     connect_with(paths, address, |key| {
-        match keys::host_trust(&known_hosts, address, key)? {
+        match keys::host_trust(&known_hosts, host, key)? {
             HostTrust::Trusted => Ok(()),
             HostTrust::Unknown => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "the key of {address} is not trusted yet ({}). \
+                    "the key of {host} is not trusted yet ({}). \
                      Run `scriptschnell-term-remote trust {address}` and compare the fingerprint",
                     key.fingerprint()
                 ),
@@ -112,7 +115,7 @@ pub fn connect(paths: &Paths, address: &str) -> io::Result<Session<TcpStream>> {
             HostTrust::Changed => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "the key of {address} CHANGED to {}. Someone may be intercepting the \
+                    "the key of {host} CHANGED to {}. Someone may be intercepting the \
                      connection. If the server got a new key on purpose, remove its line \
                      from {} and trust it again",
                     key.fingerprint(),
@@ -129,7 +132,10 @@ fn connect_with(
     check_host: impl FnOnce(&PublicKey) -> io::Result<()>,
 ) -> io::Result<Session<TcpStream>> {
     let identity = paths.load_identity()?;
-    let stream = tcp_connect(address)?;
+    let stream = match crate::jump::split(address) {
+        (Some(via), last) => crate::jump::connect(paths, via, last)?,
+        (None, _) => tcp_connect(address)?,
+    };
     stream.set_nodelay(true)?;
     crate::transport::keep_alive(&stream);
     stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
@@ -178,7 +184,7 @@ pub fn trust(
     if state == HostTrust::Changed || !confirm(&key, state) {
         return Ok(TrustOutcome::Declined);
     }
-    keys::trust_host(&known_hosts, address, &key)?;
+    keys::trust_host(&known_hosts, crate::jump::split(address).1, &key)?;
     Ok(TrustOutcome::Added)
 }
 
@@ -196,7 +202,7 @@ pub fn fetch_host_key(paths: &Paths, address: &str) -> io::Result<(PublicKey, Ho
             .err()
             .unwrap_or_else(|| io::Error::other("no key received")));
     };
-    let state = keys::host_trust(&paths.known_hosts(), address, &key)?;
+    let state = keys::host_trust(&paths.known_hosts(), crate::jump::split(address).1, &key)?;
     Ok((key, state))
 }
 

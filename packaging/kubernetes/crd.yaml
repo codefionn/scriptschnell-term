@@ -1,0 +1,178 @@
+# RemoteMachine: a scriptschnell-term-remote server in the cluster, kept running
+# by the operator (operator.yaml). crates/cmdterm-remote/README.md
+# ("Kubernetes") covers setup.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: remotemachines.scriptschnell-term.codefionn.eu
+spec:
+  group: scriptschnell-term.codefionn.eu
+  scope: Namespaced
+  names:
+    kind: RemoteMachine
+    listKind: RemoteMachineList
+    plural: remotemachines
+    singular: remotemachine
+    shortNames: [rmachine]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Address
+          type: string
+          jsonPath: .status.address
+        - name: Fingerprint
+          type: string
+          jsonPath: .status.fingerprint
+          priority: 1
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                authorizedKeys:
+                  description: >-
+                    authorized_keys lines of the clients that may log in, from
+                    `scriptschnell-term-remote keygen` on each, optionally after
+                    options such as vm-only or no-projects. Changes apply to the
+                    next login without a restart.
+                  type: array
+                  items:
+                    type: string
+                image:
+                  description: The server image. Defaults to the operator's.
+                  type: string
+                imagePullPolicy:
+                  type: string
+                  enum: [Always, IfNotPresent, Never]
+                server:
+                  description: >-
+                    server.json of the server, such as offer_host,
+                    share_projects or detached_secs. A change restarts the pod,
+                    which ends its terminals.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                storage:
+                  description: The volume of /home/cmdterm, made once.
+                  type: object
+                  properties:
+                    size:
+                      type: string
+                      default: 10Gi
+                    storageClassName:
+                      type: string
+                    keep:
+                      description: Keep the volume when the machine is deleted.
+                      type: boolean
+                      default: true
+                service:
+                  description: How clients reach the server.
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                      enum: [ClusterIP, NodePort, LoadBalancer]
+                      default: ClusterIP
+                    port:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                      default: 7722
+                    nodePort:
+                      type: integer
+                      minimum: 1
+                      maximum: 65535
+                    annotations:
+                      type: object
+                      additionalProperties:
+                        type: string
+                    loadBalancerSourceRanges:
+                      type: array
+                      items:
+                        type: string
+                resources:
+                  description: Container resources, as in a pod.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                env:
+                  description: More environment variables, as in a pod.
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                nodeSelector:
+                  description: Node labels the pod's node must have, as in a pod.
+                  type: object
+                  additionalProperties:
+                    type: string
+                tolerations:
+                  description: Taints the pod tolerates, as in a pod.
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                affinity:
+                  description: Node and pod affinity, as in a pod.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                architectures:
+                  description: >-
+                    CPU architectures the pod may run on, as kubernetes.io/arch
+                    names them (amd64, arm64). Added to every required node
+                    affinity term.
+                  type: array
+                  items:
+                    type: string
+                runtimeClassName:
+                  description: The pod's RuntimeClass, such as gVisor or Kata.
+                  type: string
+                priorityClassName:
+                  type: string
+                suspend:
+                  description: Stop the pod and keep everything else.
+                  type: boolean
+                hostUsers:
+                  description: >-
+                    Run the pod in the node's user namespace. By default it gets
+                    its own, which bubblewrap needs to sandbox clients'
+                    terminals; clusters without user namespaces for pods need
+                    true, and then run no sandboxes.
+                  type: boolean
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                phase:
+                  description: Ready, Pending, Suspended or Failed.
+                  type: string
+                message:
+                  type: string
+                fingerprint:
+                  description: >-
+                    The host key's fingerprint, for
+                    `scriptschnell-term-remote trust ADDRESS --fingerprint`.
+                  type: string
+                publicKey:
+                  type: string
+                address:
+                  description: >-
+                    host:port of the server: the load balancer's address, else
+                    the Service's name inside the cluster.
+                  type: string
+                nodePort:
+                  type: integer
+                url:
+                  description: The cmdterm:// location of the home directory.
+                  type: string

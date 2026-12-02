@@ -133,16 +133,24 @@ pub struct RemoteTarget {
 
 impl RemoteTarget {
     /// `host` or `host:port`; a missing port means [`REMOTE_DEFAULT_PORT`].
+    /// `a,b` is the server `b` reached through the server `a`, each hop
+    /// with its port.
     pub fn new(address: &str) -> Self {
-        // IPv6 hosts need brackets: `[::1]` or `[::1]:7722`.
-        let has_port = address.rsplit_once(':').is_some_and(|(host, port)| {
-            port.parse::<u16>().is_ok() && (!host.contains(':') || host.ends_with(']'))
-        });
-        let address = if has_port {
-            address.to_owned()
-        } else {
-            format!("{address}:{REMOTE_DEFAULT_PORT}")
-        };
+        let address = address
+            .split(',')
+            .map(|hop| {
+                // IPv6 hosts need brackets: `[::1]` or `[::1]:7722`.
+                let has_port = hop.rsplit_once(':').is_some_and(|(host, port)| {
+                    port.parse::<u16>().is_ok() && (!host.contains(':') || host.ends_with(']'))
+                });
+                if has_port {
+                    hop.to_owned()
+                } else {
+                    format!("{hop}:{REMOTE_DEFAULT_PORT}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         Self { address, vm: None }
     }
 }
@@ -1478,6 +1486,10 @@ mod tests {
         assert_eq!(RemoteTarget::new("box:9000").address, "box:9000");
         assert_eq!(RemoteTarget::new("[::1]").address, "[::1]:7722");
         assert_eq!(RemoteTarget::new("[::1]:1").address, "[::1]:1");
+        assert_eq!(
+            RemoteTarget::new("gate,box:9000").address,
+            "gate:7722,box:9000"
+        );
         let mut target = RemoteTarget::new("box");
         target.vm = Some("ci".into());
         let env = Environment::Remote(target);

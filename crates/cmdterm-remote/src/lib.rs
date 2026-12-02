@@ -29,10 +29,12 @@ pub mod client;
 pub mod exec;
 pub mod handshake;
 pub mod image;
+pub mod jump;
 pub mod keys;
 pub mod link;
 pub mod local;
 pub mod mux;
+pub mod operator;
 pub mod projects;
 pub mod proto;
 mod queue;
@@ -86,6 +88,10 @@ pub struct Paths {
     /// True when one directory holds everything (`--config-dir`), which
     /// processes started for these paths must be told.
     pub single: bool,
+    /// Where `serve --server-dir` reads the host key, `authorized_keys`
+    /// and `server.json` instead of [`Self::dir`], such as a Kubernetes
+    /// Secret mounted read-only. `None` reads them from [`Self::dir`].
+    pub server_dir: Option<PathBuf>,
 }
 
 impl Paths {
@@ -102,12 +108,19 @@ impl Paths {
             data: dirs.data.join("remote"),
             state: dirs.state.clone(),
             single: dirs.is_single(),
+            server_dir: None,
         }
+    }
+
+    /// [`Self::dir`], or [`Self::server_dir`] when set: where the host
+    /// key, `authorized_keys` and `server.json` are.
+    fn keys_dir(&self) -> &std::path::Path {
+        self.server_dir.as_deref().unwrap_or(&self.dir)
     }
 
     /// This machine's identity, used as client key and as server host key.
     pub fn identity(&self) -> PathBuf {
-        self.dir.join("id_hybrid")
+        self.keys_dir().join("id_hybrid")
     }
 
     /// Loads [`Self::identity`], or makes a new one. Where the identity
@@ -154,7 +167,7 @@ impl Paths {
     /// Scratch directories (`--config-dir`) stay out of it, so test runs
     /// leave no keys behind.
     pub fn keeps_identity(&self) -> bool {
-        !self.single && os_secrets::available()
+        !self.single && self.server_dir.is_none() && os_secrets::available()
     }
 
     fn store_identity(&self, identity: &keys::Identity) -> std::io::Result<()> {
@@ -170,7 +183,7 @@ impl Paths {
 
     /// Client keys this machine's server accepts.
     pub fn authorized_keys(&self) -> PathBuf {
-        self.dir.join("authorized_keys")
+        self.keys_dir().join("authorized_keys")
     }
 
     /// Server keys this machine's client trusts, by address.
@@ -185,7 +198,7 @@ impl Paths {
 
     /// Server options such as Firecracker VMs.
     pub fn server_config(&self) -> PathBuf {
-        self.dir.join("server.json")
+        self.keys_dir().join("server.json")
     }
 }
 

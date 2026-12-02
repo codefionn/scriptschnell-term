@@ -1,0 +1,53 @@
+# The scriptschnell-term-remote server image, for `docker run` and for the
+# pods of the Kubernetes operator (packaging/kubernetes). ci.yml builds it for
+# linux/amd64 and linux/arm64 from release binaries in bin/<arch>/ of the
+# build context:
+#
+#     bin/amd64/scriptschnell-term-remote  bin/amd64/scriptschnell-term-proxy-bridge
+#     bin/arm64/scriptschnell-term-remote  bin/arm64/scriptschnell-term-proxy-bridge
+#
+# The server runs as cmdterm (uid 10000) with its keys, server.json and the
+# home directory's files under /home/cmdterm; mount a volume there to keep
+# them. crates/cmdterm-remote/README.md ("Containers") covers running it.
+
+# Debian 13 slim, pinned by the digest of its manifest list.
+ARG BASE=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM ${BASE}
+
+ARG TARGETARCH
+ARG VERSION=dev
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="scriptschnell-term-remote" \
+      org.opencontainers.image.description="Remote machine server for scriptschnell-term" \
+      org.opencontainers.image.source="https://github.com/codefionn/scriptschnell-term" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
+# What terminals and agents on the machine use: a shell, git, ssh for git
+# remotes, curl for the app's control helper (~/.local/share/cmdterm/control),
+# bubblewrap for clients' sandboxes, and tini to reap what terminals leave
+# behind.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash bubblewrap ca-certificates curl git less locales-all openssh-client \
+      procps tini xz-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10000 cmdterm \
+ && useradd --uid 10000 --gid 10000 --create-home --home-dir /home/cmdterm \
+      --shell /bin/bash cmdterm
+
+COPY --chmod=755 bin/${TARGETARCH}/scriptschnell-term-remote bin/${TARGETARCH}/scriptschnell-term-proxy-bridge /usr/local/bin/
+
+USER 10000:10000
+WORKDIR /home/cmdterm
+# Keys, authorized_keys, server.json and the shared projects' state.json in
+# one directory on the home volume, also for `docker exec` of authorize.
+ENV HOME=/home/cmdterm \
+    SHELL=/bin/bash \
+    LANG=C.UTF-8 \
+    SCRIPTSCHNELL_TERM_CONFIG_DIR=/home/cmdterm/.scriptschnell-term
+EXPOSE 7722
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/scriptschnell-term-remote"]
+CMD ["serve"]

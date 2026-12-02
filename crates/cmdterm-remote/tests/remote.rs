@@ -75,6 +75,78 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// `a,b` reaches the server b through the server a, which only carries
+/// the bytes: b checks the client's own key, and the client b's.
+#[test]
+fn a_server_reaches_another_through_it() {
+    let gate = setup(ServerConfig::default(), "");
+    let inner_dir = tempfile::tempdir().unwrap();
+    let inner_paths = Paths::new(Some(inner_dir.path().join("server")));
+    let client_id = Identity::load(&gate.client.identity()).unwrap();
+    keys::authorize(
+        &inner_paths.authorized_keys(),
+        &client_id.public().to_line("test"),
+    )
+    .unwrap();
+    let inner_identity = Identity::load_or_generate(&inner_paths.identity()).unwrap();
+    let inner = Server::with_config(inner_paths, inner_identity, ServerConfig::default());
+    let inner_address = inner.spawn("127.0.0.1:0").unwrap().to_string();
+    let chain = format!("{},{inner_address}", gate.address);
+    let exec = |extra: &[&str]| {
+        Command::new(BIN)
+            .arg("--config-dir")
+            .arg(&gate.client.config_dir)
+            .args(["exec", "--target", &chain])
+            .args(extra)
+            .args(["--", "sh", "-c", "printf inner; exit 3"])
+            .env("CMDTERM_REMOTE_PERSIST_SECS", "3")
+            .output()
+            .unwrap()
+    };
+
+    // The inner server's key is not trusted yet.
+    let out = exec(&["--direct"]);
+    assert_ne!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("not trusted"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let trust = Command::new(BIN)
+        .arg("--config-dir")
+        .arg(&gate.client.config_dir)
+        .args([
+            "trust",
+            &chain,
+            "--fingerprint",
+            &inner.public_key().fingerprint(),
+        ])
+        .output()
+        .unwrap();
+    assert!(trust.status.success(), "{}", text(&trust.stderr));
+    for extra in [&["--direct"][..], &[]] {
+        let out = exec(extra);
+        assert_eq!(text(&out.stdout), "inner", "{}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(3));
+    }
+    inner.shutdown();
+}
+
+/// `allow_jump: false` keeps a server from connecting onwards.
+#[test]
+fn a_server_can_refuse_to_connect_onwards() {
+    let config: ServerConfig = serde_json::from_str(r#"{"allow_jump": false}"#).unwrap();
+    let s = setup(config, "");
+    let out = s.exec(&["--direct"], &["cmdterm-remote:connect", "127.0.0.1:1"]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        text(&out.stderr).contains("allow_jump"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 #[test]
 fn direct_exec_carries_output_stderr_cwd_env_and_exit_code() {
     let s = setup(ServerConfig::default(), "");

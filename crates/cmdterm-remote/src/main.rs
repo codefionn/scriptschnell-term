@@ -35,6 +35,39 @@ enum Command {
         /// Address to listen on.
         #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_PORT}"))]
         listen: String,
+        /// Read the host key (`id_hybrid`), `authorized_keys` and
+        /// `server.json` from this directory instead of `remote/` of the
+        /// configuration directory, such as a mounted Kubernetes Secret. The
+        /// host key must exist there.
+        #[arg(long, value_name = "DIR")]
+        server_dir: Option<PathBuf>,
+    },
+    /// Run the Kubernetes operator: a server pod, its volume and its Service
+    /// for every RemoteMachine resource (packaging/kubernetes in the source).
+    Operator {
+        /// Watch only this namespace instead of every one.
+        #[arg(long)]
+        namespace: Option<String>,
+        /// The image of the machines' pods. Defaults to
+        /// $SCRIPTSCHNELL_TERM_REMOTE_IMAGE, else this version's image on
+        /// ghcr.io.
+        #[arg(long)]
+        image: Option<String>,
+        /// The API server, such as http://127.0.0.1:8001 of `kubectl proxy`.
+        /// Defaults to the cluster's own, from inside a pod.
+        #[arg(long, value_name = "URL")]
+        api_server: Option<String>,
+        /// A file with the bearer token for --api-server, read for every
+        /// request.
+        #[arg(long, value_name = "FILE", requires = "api_server")]
+        token_file: Option<PathBuf>,
+        /// The PEM certificates that sign --api-server's certificate.
+        #[arg(long, value_name = "FILE", requires = "api_server")]
+        ca_file: Option<PathBuf>,
+        /// Seconds between passes over every machine, which also pick up
+        /// pods that became ready and load balancer addresses.
+        #[arg(long, default_value_t = 30)]
+        resync_secs: u64,
     },
     /// Let a client key log in. Reads the key line from stdin when omitted.
     Authorize {
@@ -209,7 +242,17 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             eprintln!("fingerprint {}", identity.public().fingerprint());
             Ok(0)
         }
-        Command::Serve { listen } => {
+        Command::Serve { listen, server_dir } => {
+            let mut paths = paths.clone();
+            if let Some(dir) = server_dir {
+                if !dir.join("id_hybrid").is_file() {
+                    return Err(io::Error::other(format!(
+                        "--server-dir {}: no host key id_hybrid in it",
+                        dir.display()
+                    )));
+                }
+                paths.server_dir = Some(dir);
+            }
             let server = Server::new(paths.clone())?;
             let address = server.spawn(&listen)?;
             eprintln!(
@@ -459,6 +502,34 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
                 },
             );
             Ok(exit_status(code))
+        }
+        Command::Operator {
+            namespace,
+            image,
+            api_server,
+            token_file,
+            ca_file,
+            resync_secs,
+        } => {
+            use cmdterm_remote::operator::{self, Kube};
+            let kube = match api_server {
+                Some(url) => {
+                    let ca = ca_file.map(std::fs::read).transpose()?;
+                    Kube::new(&url, token_file, ca.as_deref())?
+                }
+                None => Kube::in_cluster()?,
+            };
+            let image = image
+                .or_else(|| std::env::var("SCRIPTSCHNELL_TERM_REMOTE_IMAGE").ok())
+                .filter(|image| !image.is_empty())
+                .unwrap_or_else(operator::default_image);
+            let options = operator::Options {
+                namespace,
+                image,
+                resync: std::time::Duration::from_secs(resync_secs.max(5)),
+            };
+            operator::run(&kube, &options)?;
+            Ok(0)
         }
         Command::Master { target } => {
             client::run_master(paths, &target)?;

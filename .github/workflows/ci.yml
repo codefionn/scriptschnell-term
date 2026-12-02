@@ -1,10 +1,14 @@
 # Checks every push and pull request. A `v*` tag also builds the release:
-# the AppImage for Linux as the `linux-x86_64-unsigned` artifact and the
+# the AppImage for Linux as the `linux-x86_64-unsigned` artifact, the
 # Windows programs as the `windows-x86_64-unsigned` artifact, both unsigned,
-# and creates an empty draft GitHub release. The GPG key and the Certum
-# certificate live on security keys, so the files are signed on a local
-# machine: packaging/linux/sign-release.sh signs the AppImage with GPG and
-# uploads it, then packaging/windows/sign-release.sh signs the
+# the scriptschnell-term-remote OCI image for linux/amd64 and linux/arm64,
+# pushed unsigned to ghcr.io, quay.io and docker.io under the tag
+# `build-<version>` only, its digest in the `oci-unsigned` artifact, and
+# creates an empty draft GitHub release. The GPG key, the cosign key and the
+# Certum certificate live on security keys, so the files are signed on a
+# local machine: packaging/linux/sign-release.sh signs the AppImage with GPG
+# and uploads it, and signs the image's digest in every registry with cosign
+# (packaging/oci/sign-release.sh), then packaging/windows/sign-release.sh signs the
 # Windows programs with Certum, builds the installer from them and starts
 # release.yml, which checks every signature, signs the update manifests and
 # publishes the release.
@@ -23,10 +27,22 @@
 #                               (`scriptschnell-term-release keygen` prints it)
 #   WINDOWS_SIGNING_THUMBPRINTS SHA-1 thumbprints of the code signing
 #                               certificates release.yml accepts
+#   GHCR_IMAGE                  the image's repository on each registry, such
+#   QUAY_IMAGE                  as ghcr.io/codefionn/scriptschnell-term-remote,
+#   DOCKERHUB_IMAGE             quay.io/codefionn/scriptschnell-term-remote and
+#                               docker.io/codefionn/scriptschnell-term-remote
+#   QUAY_USERNAME               the quay.io robot account that pushes
+#   DOCKERHUB_USERNAME          the Docker Hub user that pushes
 #
 # --- Secrets ----------------------------------------------------------------
 #   SCRIPTSCHNELL_RELEASE_SIGNING_KEY   secret release key (the keygen file),
 #                                       which release.yml signs manifests with
+#   QUAY_TOKEN                          the robot account's token
+#   DOCKERHUB_TOKEN                     a Docker Hub access token with write
+#                                       access to DOCKERHUB_IMAGE
+#
+# ghcr.io takes the workflow's own token, so the package must grant this
+# repository write access once it exists.
 
 name: ci
 
@@ -123,6 +139,8 @@ jobs:
           TAG: ${{ github.ref_name }}
           RELEASE_KEY: ${{ vars.SCRIPTSCHNELL_RELEASE_KEY }}
           THUMBPRINTS: ${{ vars.WINDOWS_SIGNING_THUMBPRINTS }}
+          IMAGES: ${{ vars.GHCR_IMAGE }} ${{ vars.QUAY_IMAGE }} ${{ vars.DOCKERHUB_IMAGE }}
+          REGISTRY_USERS: ${{ vars.QUAY_USERNAME }} ${{ vars.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
@@ -136,6 +154,18 @@ jobs:
           fi
           if [ -z "$THUMBPRINTS" ]; then
             echo "::error::set the WINDOWS_SIGNING_THUMBPRINTS repository variable"
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          set -- $IMAGES
+          if [ "$#" -ne 3 ]; then
+            echo "::error::set the GHCR_IMAGE, QUAY_IMAGE and DOCKERHUB_IMAGE repository variables"
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          set -- $REGISTRY_USERS
+          if [ "$#" -ne 2 ]; then
+            echo "::error::set the QUAY_USERNAME and DOCKERHUB_USERNAME repository variables"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -198,6 +228,141 @@ jobs:
         with:
           name: linux-x86_64-unsigned
           path: dist/linux-x86_64
+          if-no-files-found: error
+
+      # The same server binaries go into the amd64 image.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: remote-linux-amd64
+          path: |
+            target/release/scriptschnell-term-remote
+            target/release/scriptschnell-term-proxy-bridge
+          if-no-files-found: error
+
+  # The arm64 server binaries for the image, built natively, on the same
+  # glibc as the AppImage.
+  remote-arm64:
+    needs: [check, version]
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-remote
+
+      - name: Build
+        run: >-
+          cargo build --release --locked -p cmdterm-remote -p cmdterm-env
+          --bin scriptschnell-term-remote --bin scriptschnell-term-proxy-bridge
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: remote-linux-arm64
+          path: |
+            target/release/scriptschnell-term-remote
+            target/release/scriptschnell-term-proxy-bridge
+          if-no-files-found: error
+
+  # Pushes the image to every registry under `build-<version>` only, so
+  # nobody pulls it as a release before it is signed: packaging/oci/sign-release.sh
+  # signs the digest in oci-unsigned with cosign, and release.yml checks the
+  # signatures before it tags the digest <version>, <major>.<minor> and latest.
+  oci:
+    needs: [version, appimage, remote-arm64]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GHCR_IMAGE: ${{ vars.GHCR_IMAGE }}
+      QUAY_IMAGE: ${{ vars.QUAY_IMAGE }}
+      DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: remote-linux-amd64
+          path: oci/bin/amd64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: remote-linux-arm64
+          path: oci/bin/arm64
+
+      # Only the base image's own commands run for arm64, under QEMU.
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ vars.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # One build pushed to all three: the same manifest, so the same digest.
+      - name: Build and push the image
+        run: |
+          set -euo pipefail
+          chmod 755 oci/bin/*/*
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file packaging/oci/Containerfile \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --provenance=false --sbom=false \
+            --tag "$GHCR_IMAGE:build-$VERSION" \
+            --tag "$QUAY_IMAGE:build-$VERSION" \
+            --tag "$DOCKERHUB_IMAGE:build-$VERSION" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            --push oci
+          digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "::error::buildx reported no digest"; exit 1 ;;
+          esac
+          for image in "$GHCR_IMAGE" "$QUAY_IMAGE" "$DOCKERHUB_IMAGE"; do
+            seen="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$image:build-$VERSION" | jq -r .digest)"
+            if [ "$seen" != "$digest" ]; then
+              echo "::error::$image:build-$VERSION is $seen, not $digest"
+              exit 1
+            fi
+          done
+          mkdir -p dist/oci
+          jq -n --arg version "$VERSION" --arg digest "$digest" \
+            --arg ghcr "$GHCR_IMAGE" --arg quay "$QUAY_IMAGE" --arg dockerhub "$DOCKERHUB_IMAGE" \
+            '{version: $version, digest: $digest, images: [$ghcr, $quay, $dockerhub]}' > dist/oci/image.json
+          cat dist/oci/image.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oci-unsigned
+          path: dist/oci
           if-no-files-found: error
 
   windows:
@@ -276,7 +441,7 @@ jobs:
   # release.yml added the signed files and their manifests and published it,
   # so nobody gets a manifest without its files.
   draft:
-    needs: [version, appimage, windows]
+    needs: [version, appimage, windows, oci]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
