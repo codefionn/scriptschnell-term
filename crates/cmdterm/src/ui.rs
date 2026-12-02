@@ -30,6 +30,8 @@ pub use change::BAR as EXPLORE_BAR;
 pub use change::GRID_TOP as EXPLORE_GRID_TOP;
 pub use notifications::notifications;
 #[cfg(test)]
+pub use palette::first_clone_target;
+#[cfg(test)]
 pub use palette::{Action as PaletteAction, entries as palette_entries};
 pub use palette::{
     CloneTarget, InputMode, PALETTE_BRANCH_INPUT, PALETTE_INPUT, PALETTE_PANEL_INPUT,

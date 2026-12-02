@@ -50,6 +50,23 @@ pub struct AppState {
     /// task that runs per project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub task_runs: BTreeMap<String, u64>,
+    /// Where the last repository URL was cloned to. The clone dialog starts
+    /// with this target highlighted and this folder typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_clone: Option<LastClone>,
+}
+
+/// The target, folder and VM name of the last clone, see
+/// [`AppState::last_clone`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastClone {
+    /// The target as `crate::ui::CloneTarget::key` writes it, such as
+    /// `here` or `machine:box:7722`.
+    pub target: String,
+    pub folder: String,
+    /// The VM name typed for a VM on a remote machine.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vm: String,
 }
 
 /// A repository, local or remote, with any number of worktrees.

@@ -84,6 +84,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- The clone dialog for a repository URL starts on the target, folder and VM name of
+  the last clone, kept in `state.json` as `last_clone`. Before the first clone it
+  starts on the first trusted remote machine, else on this machine.
+- The Open project input names `cmdterm://` and `vm://` locations in its prompt.
 - Agents the bell updates no longer check for updates or update themselves in the
   app's terminals, also in sandboxes and on remote machines. Once a check found an
   agent installed on a machine through npm, mise, uv or Homebrew, terminals there get

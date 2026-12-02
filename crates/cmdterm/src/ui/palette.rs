@@ -9,8 +9,9 @@
 //! instead of the actions. Both lists offer to start the coding agents whose
 //! integration is installed on the active project's machine. A repository URL in the project input asks where
 //! to clone it: this machine, a VM, a remote machine or a VM on one, the
-//! first and remote machines also with their devcontainer. The overlay is
-//! its own region; typing rebuilds only the result list.
+//! first and remote machines also with their devcontainer. It starts on the
+//! target, folder and VM name of the last clone, else on the first remote
+//! machine. The overlay is its own region; typing rebuilds only the result list.
 
 use std::path::{Path, PathBuf};
 
@@ -281,6 +282,44 @@ impl CloneTarget {
             CloneTarget::MachineVm(address) => (tr.clone_vm_on)(address),
         }
     }
+
+    /// The target as `state.json` keeps it in [`crate::state::LastClone`].
+    pub fn key(&self) -> String {
+        match self {
+            CloneTarget::Here {
+                devcontainer: false,
+            } => "here".to_owned(),
+            CloneTarget::Here { devcontainer: true } => "here+devcontainer".to_owned(),
+            CloneTarget::Vm(name) => format!("vm:{name}"),
+            CloneTarget::Machine {
+                address,
+                devcontainer: false,
+            } => format!("machine:{address}"),
+            CloneTarget::Machine {
+                address,
+                devcontainer: true,
+            } => format!("machine+devcontainer:{address}"),
+            CloneTarget::MachineVm(address) => format!("machine-vm:{address}"),
+        }
+    }
+}
+
+/// The target the clone dialog highlights first: the one cloned to last
+/// time, else the first remote machine, else this machine.
+pub fn first_clone_target(targets: &[CloneTarget], last: Option<&str>) -> usize {
+    last.and_then(|key| targets.iter().position(|target| target.key() == key))
+        .or_else(|| {
+            targets.iter().position(|target| {
+                matches!(
+                    target,
+                    CloneTarget::Machine {
+                        devcontainer: false,
+                        ..
+                    }
+                )
+            })
+        })
+        .unwrap_or(0)
 }
 
 /// What a palette row does.
@@ -1188,12 +1227,25 @@ impl Workspace {
     fn ask_clone_target(&self, url: &str) {
         let targets = self.clone_targets();
         let mut inner = self.borrow_mut();
+        let last = inner.state.last_clone.clone().unwrap_or_default();
+        let highlight = first_clone_target(&targets, Some(last.target.as_str()));
+        // The folder and VM name typed last time go with their target only.
+        let same = targets
+            .get(highlight)
+            .is_some_and(|target| target.key() == last.target);
+        let (query, vm) = if same && !last.folder.is_empty() {
+            (last.folder, last.vm)
+        } else {
+            (CLONE_FOLDER.to_owned(), String::new())
+        };
         inner.palette = PaletteState {
             open: true,
             input: Some(InputMode::Clone),
-            query: CLONE_FOLDER.to_owned(),
+            query,
+            highlight,
             clone_url: url.to_owned(),
             clone_targets: targets,
+            vm,
             ..PaletteState::default()
         };
         inner.dirty.palette = true;
@@ -1215,6 +1267,12 @@ impl Workspace {
         if folder.is_empty() {
             return;
         }
+        let key = target.key();
+        let last_vm = if matches!(target, CloneTarget::MachineVm(_)) {
+            vm.clone()
+        } else {
+            String::new()
+        };
         let (env, devcontainer) = match target {
             CloneTarget::Here { devcontainer } => (Environment::Local, devcontainer),
             CloneTarget::Vm(name) => (Environment::Vm(VmTarget { name }), false),
@@ -1235,6 +1293,12 @@ impl Workspace {
                 (Environment::Remote(target), false)
             }
         };
+        self.borrow_mut().state.last_clone = Some(crate::state::LastClone {
+            target: key,
+            folder: folder.clone(),
+            vm: last_vm,
+        });
+        self.save();
         self.close_palette();
         self.clone_project(&url, env, PathBuf::from(folder), devcontainer);
     }

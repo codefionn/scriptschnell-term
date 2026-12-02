@@ -4004,12 +4004,61 @@ fn a_repository_url_asks_where_to_clone_and_adds_the_clone() {
         ws.borrow().pending_projects.is_empty()
     });
     let inner = ws.borrow();
+    // The next clone dialog starts on this target with this folder.
+    assert_eq!(
+        inner.state.last_clone,
+        Some(crate::state::LastClone {
+            target: "here".into(),
+            folder: parent.to_str().unwrap().into(),
+            vm: String::new(),
+        })
+    );
     let project = inner.state.active().expect("clone added");
     assert_eq!(
         project.root,
         cmdterm_env::canonicalize(&parent).unwrap().join("app")
     );
     assert!(project.root.join("README").is_file());
+    drop(inner);
+
+    // Another URL starts where the last clone went.
+    ws.open_palette(Some(InputMode::Project));
+    ws.set_palette_query("https://example.com/other.git");
+    ws.palette_enter();
+    let palette = &ws.borrow().palette;
+    assert_eq!(palette.input, Some(InputMode::Clone));
+    assert_eq!(palette.highlight, 0);
+    assert_eq!(palette.query, parent.to_str().unwrap());
+}
+
+#[test]
+fn the_clone_dialog_starts_on_the_last_target_else_a_remote_machine() {
+    use crate::ui::{CloneTarget, first_clone_target};
+
+    let machine = |devcontainer| CloneTarget::Machine {
+        address: "box:7722".into(),
+        devcontainer,
+    };
+    let targets = [
+        CloneTarget::Here {
+            devcontainer: false,
+        },
+        CloneTarget::Here { devcontainer: true },
+        CloneTarget::Vm("ubuntu".into()),
+        machine(false),
+        machine(true),
+        CloneTarget::MachineVm("box:7722".into()),
+    ];
+    assert_eq!(first_clone_target(&targets, None), 3);
+    assert_eq!(first_clone_target(&targets, Some("vm:ubuntu")), 2);
+    assert_eq!(first_clone_target(&targets, Some("here")), 0);
+    assert_eq!(first_clone_target(&targets, Some("machine-vm:box:7722")), 5);
+    // A machine no longer trusted falls back to the first one that is.
+    assert_eq!(first_clone_target(&targets, Some("machine:gone:7722")), 3);
+    assert_eq!(first_clone_target(&targets[..3], None), 0);
+    for (index, target) in targets.iter().enumerate() {
+        assert_eq!(first_clone_target(&targets, Some(&target.key())), index);
+    }
 }
 
 #[test]

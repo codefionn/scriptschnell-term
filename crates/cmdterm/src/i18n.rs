@@ -2214,7 +2214,7 @@ pub static EN: Strings = Strings {
     select_project: "Select a project in the sidebar.",
     status_bar: "Status bar",
 
-    prompt_project: "Path, host:/path, ssh://, tailscale:// or a repository URL",
+    prompt_project: "Path, ssh://, cmdterm://, vm://, tailscale:// or a repository URL",
     prompt_clone_folder: "Folder to clone into",
     prompt_review_base: "Base branch or revision (leave empty for project default)",
     clone_from: |url| format!("Clone {url} to"),
@@ -3585,7 +3585,7 @@ pub static DE: Strings = Strings {
     select_project: "Ein Projekt in der Seitenleiste auswählen.",
     status_bar: "Statusleiste",
 
-    prompt_project: "Pfad, host:/pfad, ssh://, tailscale:// oder eine Repository-URL",
+    prompt_project: "Pfad, ssh://, cmdterm://, vm://, tailscale:// oder eine Repository-URL",
     prompt_clone_folder: "Ordner, in den geklont wird",
     prompt_review_base: "Basis-Branch oder Revision (leer für Projektstandard)",
     clone_from: |url| format!("{url} klonen nach"),
