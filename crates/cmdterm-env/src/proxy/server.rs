@@ -28,6 +28,7 @@ use std::time::Duration;
 use super::approval::Approvals;
 use super::blocklist::Blocking;
 use super::rules::{ProxyRules, SecretRule};
+use super::sign::RemoteSigner;
 use super::{ProxyToken, SandboxProxy, host_allowed};
 
 mod http;
@@ -38,6 +39,7 @@ mod tls;
 
 use http::RequestFilter;
 pub use login::{LoginSink, LoginToken, login_fake_name};
+pub use sign::sign_here;
 
 struct Shared {
     allowed: RwLock<Vec<String>>,
@@ -72,6 +74,8 @@ struct Shared {
     /// The programs and files that signing uses (see `server/sign.rs`),
     /// read from git's configuration for each request until set.
     signers: RwLock<Option<sign::Signers>>,
+    /// Makes signatures on another machine (see `server/sign.rs`).
+    remote_signer: RwLock<Option<RemoteSigner>>,
     stop: AtomicBool,
 }
 
@@ -285,6 +289,7 @@ impl NetworkProxy {
             refused: RefusalLog::default(),
             ssh: RwLock::new("ssh".into()),
             signers: RwLock::new(None),
+            remote_signer: RwLock::new(None),
             stop: AtomicBool::new(false),
         });
         let (port, token) = listen(&shared, socket, None)?;
@@ -441,6 +446,15 @@ impl NetworkProxy {
     pub(crate) fn set_signers(&self, signers: sign::Signers) {
         if let Ok(mut current) = self.shared.signers.write() {
             *current = Some(signers);
+        }
+    }
+
+    /// What makes the signatures of this proxy's sandboxes on another
+    /// machine, see [`RemoteSigner`]. Without it, or when it answers
+    /// `None`, they are made on this machine after asking.
+    pub fn set_remote_signer(&self, signer: Option<RemoteSigner>) {
+        if let Ok(mut current) = self.shared.remote_signer.write() {
+            *current = signer;
         }
     }
 

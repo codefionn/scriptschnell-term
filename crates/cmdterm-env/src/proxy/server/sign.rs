@@ -18,6 +18,12 @@
 //! verifying does not ask. `gpg --verify` runs with
 //! `--no-auto-key-retrieve`, so a signature from a sandbox never makes it
 //! fetch a key from the network.
+//!
+//! A proxy with a [`RemoteSigner`] hands signatures to another machine
+//! instead, as a [`SignJob`]: a scriptschnell-term server sends them to the
+//! client whose sandbox asked, which runs [`sign_here`] with its own keys,
+//! guard and questions. The proxy then neither asks nor runs anything
+//! itself. Verifying stays on this machine.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -29,10 +35,11 @@ use std::time::Duration;
 
 use super::{Duplex, Shared, respond};
 use crate::Environment;
-use crate::proxy::rules::GuardMode;
+use crate::proxy::Approvals;
+use crate::proxy::rules::{GuardMode, GuardRule};
 use crate::proxy::sign::{
     ALLOWED, Action, END, Format, GIT_SIGN_GUARD, KEY, LITERAL_KEY_FILE, MAX_INPUT, PAYLOAD,
-    REVOKED, Request, SIGNATURE, describe,
+    REVOKED, RemoteSigner, Request, SIGNATURE, SignJob, SignOutput, describe, failed_code,
 };
 use crate::proxy::ssh::{EXIT, STDERR, STDOUT, read_frame, write_frame};
 
@@ -126,6 +133,30 @@ fn read_input(input: &mut impl Read) -> Result<Input, String> {
         };
         slot.get_or_insert_with(Vec::new).extend_from_slice(&data);
     }
+}
+
+/// `input` as the frames [`read_input`] reads, ended by an [`END`] frame.
+fn encode_input(input: &Input) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |kind: u8, data: &[u8]| {
+        for chunk in data.chunks(CHUNK) {
+            let _ = write_frame(&mut out, kind, chunk);
+        }
+    };
+    put(PAYLOAD, &input.payload);
+    let files = [
+        (SIGNATURE, &input.signature),
+        (KEY, &input.key),
+        (ALLOWED, &input.allowed),
+        (REVOKED, &input.revoked),
+    ];
+    for (kind, data) in files {
+        if let Some(data) = data {
+            put(kind, data);
+        }
+    }
+    let _ = write_frame(&mut out, END, &[]);
+    out
 }
 
 /// A command to run, with the temporary files it reads.
@@ -329,19 +360,17 @@ fn key_label(request: &Request, input: &Input) -> String {
     key.to_owned()
 }
 
-/// Lets the signature be made, or says why not.
+/// Lets the signature be made, or says why not. `guard` is the
+/// [`GIT_SIGN_GUARD`] with the user's mode, `None` when it allows, as the
+/// rules leave out the guards that allow. `approvals` asks in `Ask` mode;
+/// without it the guard refuses.
 fn decide(
-    shared: &Shared,
+    guard: Option<&GuardRule>,
+    approvals: Option<&Approvals>,
     scope: Option<&str>,
     request: &Request,
     input: &Input,
 ) -> Result<(), String> {
-    let guard = (shared.rules.read().ok()).and_then(|rules| {
-        (rules.guards.iter())
-            .find(|g| g.id == GIT_SIGN_GUARD)
-            .cloned()
-    });
-    // The rules leave out the guards that allow.
     let Some(guard) = guard else {
         return Ok(());
     };
@@ -350,12 +379,9 @@ fn decide(
     let allowed = match guard.mode {
         GuardMode::Allow => true,
         GuardMode::Block => false,
-        GuardMode::Ask => {
-            let approvals = shared.approvals.read().ok().and_then(|a| a.clone());
-            approvals.is_some_and(|approvals| {
-                approvals.ask_noting(&guard, scope, &key, request.format.name(), kind, about)
-            })
-        }
+        GuardMode::Ask => approvals.is_some_and(|approvals| {
+            approvals.ask_noting(guard, scope, &key, request.format.name(), kind, about)
+        }),
     };
     if allowed {
         return Ok(());
@@ -393,6 +419,14 @@ pub(super) fn serve<S: Duplex>(
             return respond(&mut client, "400 Bad Request", &body);
         }
     };
+    if request.action == Action::Sign {
+        let remote = (shared.remote_signer.read().ok()).and_then(|signer| signer.clone());
+        if let Some(output) =
+            remote.and_then(|signer| sign_elsewhere(&signer, &request, &input, scope.as_deref()))
+        {
+            return send_output(&mut client, &output);
+        }
+    }
     let signers = (shared.signers.read().ok())
         .and_then(|signers| signers.clone())
         .unwrap_or_else(Signers::from_git_config);
@@ -403,10 +437,23 @@ pub(super) fn serve<S: Duplex>(
             return respond(&mut client, "403 Forbidden", &body);
         }
     };
-    if request.action == Action::Sign
-        && let Err(body) = decide(shared, scope.as_deref(), &request, &input)
-    {
-        return respond(&mut client, "403 Forbidden", &body);
+    if request.action == Action::Sign {
+        let guard = (shared.rules.read().ok()).and_then(|rules| {
+            (rules.guards.iter())
+                .find(|g| g.id == GIT_SIGN_GUARD)
+                .cloned()
+        });
+        let approvals = shared.approvals.read().ok().and_then(|a| a.clone());
+        let decided = decide(
+            guard.as_ref(),
+            approvals.as_deref(),
+            scope.as_deref(),
+            &request,
+            &input,
+        );
+        if let Err(body) = decided {
+            return respond(&mut client, "403 Forbidden", &body);
+        }
     }
     let output = match run(prepared) {
         Ok(output) => output,
@@ -418,23 +465,131 @@ pub(super) fn serve<S: Duplex>(
             return respond(&mut client, "502 Bad Gateway", &body);
         }
     };
-    let failed = if request.format == Format::Ssh {
-        255
-    } else {
-        2
+    send_output(&mut client, &signed(&request, output));
+}
+
+/// Hands the signature to `signer`, see the module docs. `None` when it
+/// leaves the signature to this machine.
+fn sign_elsewhere(
+    signer: &RemoteSigner,
+    request: &Request,
+    input: &Input,
+    scope: Option<&str>,
+) -> Option<SignOutput> {
+    let job = SignJob {
+        head: request.head(None),
+        input: encode_input(input),
+        home: home_dir().map(|home| home.to_string_lossy().into_owned()),
     };
-    let code = output.status.code().unwrap_or(failed);
+    signer(&job, scope)
+}
+
+/// The program's `output` with its exit code.
+fn signed(request: &Request, output: Output) -> SignOutput {
+    SignOutput {
+        code: (output.status.code()).unwrap_or(failed_code(Some(request.format))),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }
+}
+
+/// Sends a `200` with `output` as frames, see `proxy/sign.rs`.
+fn send_output<S: Duplex>(client: &mut S, output: &SignOutput) {
     let mut send = || -> io::Result<()> {
         client.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
         for (kind, data) in [(STDOUT, &output.stdout), (STDERR, &output.stderr)] {
             for chunk in data.chunks(CHUNK) {
-                write_frame(&mut client, kind, chunk)?;
+                write_frame(client, kind, chunk)?;
             }
         }
-        write_frame(&mut client, EXIT, &code.to_be_bytes())
+        write_frame(client, EXIT, &output.code.to_be_bytes())
     };
     let _ = send();
     client.close_write();
+}
+
+/// Makes the signature of `job`, which another machine's proxy handed on
+/// ([`RemoteSigner`]), with this machine's `gpg` or `ssh-keygen`, keys
+/// and agents. Asks under `guard`, the [`GIT_SIGN_GUARD`] with the user's
+/// mode (`None` when it allows), through `approvals` in `scope`. Only
+/// signs: a job that verifies is refused, as the machine that asked
+/// verifies itself.
+///
+/// An ssh key file in the home directory of the machine that asked
+/// (`job.home`) is looked for at the same place in this machine's home.
+pub fn sign_here(
+    job: &SignJob,
+    guard: Option<&GuardRule>,
+    approvals: Option<&Approvals>,
+    scope: Option<&str>,
+) -> SignOutput {
+    sign_with(job, &Signers::from_git_config(), guard, approvals, scope)
+}
+
+/// [`sign_here`] with `signers`.
+fn sign_with(
+    job: &SignJob,
+    signers: &Signers,
+    guard: Option<&GuardRule>,
+    approvals: Option<&Approvals>,
+    scope: Option<&str>,
+) -> SignOutput {
+    let refuse = |error: &str| job.refusal(&format!("cmdterm sandbox: signing: {error}\n"));
+    let mut request = match Request::parse(&job.head) {
+        Ok(request) => request,
+        Err(error) => return refuse(&error),
+    };
+    if request.action != Action::Sign {
+        return refuse(&format!(
+            "{} is not done on this machine",
+            request.action.name()
+        ));
+    }
+    let input = match read_input(&mut io::Cursor::new(&job.input)) {
+        Ok(input) => input,
+        Err(error) => return refuse(&error),
+    };
+    if request.format == Format::Ssh
+        && let Some(key) = request.key.as_deref()
+        && let Some(here) = in_own_home(key, job.home.as_deref(), home_dir().as_deref())
+    {
+        request.key = Some(here);
+    }
+    let prepared = match prepare(&request, &input, signers) {
+        Ok(prepared) => prepared,
+        Err(error) => return refuse(&error),
+    };
+    if let Err(body) = decide(guard, approvals, scope, &request, &input) {
+        return job.refusal(&body);
+    }
+    match run(prepared) {
+        Ok(output) => signed(&request, output),
+        Err((program, error)) => refuse(&format!("{}: {error}", program.to_string_lossy())),
+    }
+}
+
+/// This user's home directory.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The path of `key` in `home`, this machine's home directory, when it is
+/// a file in `theirs`, the home directory of the machine that asked. A
+/// literal key git wrote to a temporary file stays as it is.
+fn in_own_home(key: &str, theirs: Option<&str>, home: Option<&Path>) -> Option<String> {
+    if is_literal_key(key) {
+        return None;
+    }
+    let theirs = theirs.filter(|t| t.starts_with('/'))?.trim_end_matches('/');
+    let rest = key.strip_prefix(theirs)?.strip_prefix('/')?;
+    if rest.is_empty() || rest.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let path = home?.join(rest);
+    path.to_str().map(str::to_owned)
 }
 
 /// Runs `prepared` with its input and waits for it.
@@ -469,7 +624,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::proxy::rules::{ProxyRules, builtin_guards};
+    use crate::proxy::rules::{GuardMode, ProxyRules, builtin_guards};
     use crate::proxy::sign::client::{exchange, input_frames, parse_args};
     use crate::proxy::{Approvals, NetworkProxy};
 
@@ -577,6 +732,120 @@ mod tests {
         assert_eq!(asked.join().unwrap().unwrap().host, "FFFF0000");
         assert_eq!(code, 2);
         assert!(err.contains("is blocked"), "{err}");
+    }
+
+    #[test]
+    fn a_remote_signer_signs_and_the_client_asks_with_its_own_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = proxy(dir.path(), None);
+        let jobs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&jobs);
+        proxy.set_remote_signer(Some(Arc::new(move |job: &SignJob, scope: Option<&str>| {
+            seen.lock()
+                .unwrap()
+                .push((job.clone(), scope.map(str::to_owned)));
+            Some(SignOutput {
+                stdout: b"REMOTE".to_vec(),
+                stderr: b"[GNUPG:] SIG_CREATED\n".to_vec(),
+                code: 0,
+            })
+        })));
+        // Signing goes to the signer and asks nothing here, though nobody
+        // could answer.
+        let sign = ["--status-fd=2", "-bsau", "ABCD1234"];
+        let (code, out, err) = run(&proxy, &sign, COMMIT);
+        assert_eq!((code, out.as_str()), (0, "REMOTE"), "{err}");
+        assert_eq!(err, "[GNUPG:] SIG_CREATED\n");
+        let (job, _) = jobs.lock().unwrap().pop().unwrap();
+        assert!(
+            job.head.starts_with("SIGN openpgp HTTP/1.1\r\n"),
+            "{}",
+            job.head
+        );
+        assert!(!job.head.contains("Proxy-Authorization"), "{}", job.head);
+
+        // Verifying stays here.
+        let signature = dir.path().join("sig");
+        std::fs::write(&signature, "SIGNATURE").unwrap();
+        let verify = [
+            "--status-fd=1",
+            "--verify",
+            signature.to_str().unwrap(),
+            "-",
+        ];
+        let (code, out, _) = run(&proxy, &verify, "payload");
+        assert_eq!((code, out.as_str()), (0, "SIG(payload)"));
+        assert!(jobs.lock().unwrap().is_empty());
+
+        // The client signs the job with its own programs, after asking.
+        let signers = Signers {
+            gpg: fake(dir.path(), "gpg"),
+            ssh_keygen: fake(dir.path(), "ssh-keygen"),
+            allowed: None,
+            revoked: None,
+        };
+        let guard = builtin_guards()
+            .into_iter()
+            .find(|g| g.id == GIT_SIGN_GUARD)
+            .unwrap();
+        assert_eq!(guard.mode, GuardMode::Ask);
+        let refused = sign_with(&job, &signers, Some(&guard), None, Some("remote:s:/p"));
+        assert_eq!(refused.code, 2);
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("is blocked"));
+        let approvals = Arc::new(Approvals::new(|| {}));
+        let asked = answer(&approvals, true);
+        let output = sign_with(
+            &job,
+            &signers,
+            Some(&guard),
+            Some(&approvals),
+            Some("remote:s:/p"),
+        );
+        let question = asked.join().unwrap().expect("no question came");
+        assert_eq!(
+            output.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout,
+            format!("SIG({})", COMMIT.trim_end()).into_bytes()
+        );
+        assert_eq!(question.scope.as_deref(), Some("remote:s:/p"));
+        assert_eq!(question.detail.as_deref(), Some("Fix the parser"));
+        // A guard that allows needs no question.
+        assert_eq!(sign_with(&job, &signers, None, None, None).code, 0);
+
+        // It goes through JSON and back.
+        let text = serde_json::to_string(&job).unwrap();
+        assert_eq!(serde_json::from_str::<SignJob>(&text).unwrap(), job);
+
+        // A job that verifies is not done there.
+        let mut verify = Request::new(Format::Ssh, Action::CheckNovalidate);
+        verify.namespace = Some("git".into());
+        let other = SignJob {
+            head: verify.head(None),
+            input: encode_input(&Input::default()),
+            home: None,
+        };
+        let output = sign_with(&other, &signers, None, None, None);
+        assert_eq!(output.code, 255);
+    }
+
+    #[test]
+    fn an_ssh_key_in_the_askers_home_is_looked_for_in_this_home() {
+        let home = Path::new("/home/me");
+        let found = |key: &str, theirs: Option<&str>| in_own_home(key, theirs, Some(home));
+        assert_eq!(
+            found("/srv/u/.ssh/id_ed25519.pub", Some("/srv/u/")).as_deref(),
+            Some("/home/me/.ssh/id_ed25519.pub")
+        );
+        assert_eq!(found("/srv/other/.ssh/k", Some("/srv/u")), None);
+        assert_eq!(found("/srv/u2/.ssh/k", Some("/srv/u")), None);
+        assert_eq!(found("/srv/u/../etc/k", Some("/srv/u")), None);
+        assert_eq!(found("/srv/u/.ssh/k", None), None);
+        assert_eq!(found("/tmp/.git_signing_key_tmpA", Some("/tmp")), None);
     }
 
     #[test]

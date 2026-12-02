@@ -1121,6 +1121,13 @@ pub struct RemoteSettings {
     /// `server = true` count.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sandbox_extensions: std::collections::BTreeMap<String, Vec<String>>,
+    /// Commits and tags signed in terminals on scriptschnell-term servers,
+    /// outside sandboxes, are signed on this machine with its keys.
+    pub forward_signing: bool,
+    /// Terminals on scriptschnell-term servers, outside sandboxes, reach
+    /// this machine's SSH agent through a filtering agent there, which asks
+    /// before every signature.
+    pub forward_ssh_agent: bool,
 }
 
 impl Default for RemoteSettings {
@@ -1130,6 +1137,8 @@ impl Default for RemoteSettings {
             listen: "0.0.0.0:7722".to_owned(),
             fused: Vec::new(),
             sandbox_extensions: std::collections::BTreeMap::new(),
+            forward_signing: true,
+            forward_ssh_agent: false,
         }
     }
 }

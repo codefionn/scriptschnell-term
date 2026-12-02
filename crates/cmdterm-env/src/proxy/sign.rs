@@ -44,8 +44,19 @@
 #[cfg(unix)]
 pub(super) mod client;
 
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
 /// The request method.
 pub(crate) const METHOD: &str = "SIGN";
+
+/// Where the bridge reaches the proxy for signing, as a proxy URL with
+/// credentials. Terminals on a scriptschnell-term server that sign on the
+/// client get it in place of proxy variables, which would send all their
+/// traffic through the proxy. Without it the bridge takes the proxy of the
+/// proxy variables.
+pub const SIGN_PROXY_VAR: &str = "CMDTERM_SIGN_PROXY";
 
 /// The guard that signing passes, see the module docs. It has no hosts and
 /// no requests: the proxy asks with the key in place of a host.
@@ -69,6 +80,80 @@ pub(crate) const MAX_FILE: u64 = 1 << 20;
 /// (`key::ssh-ed25519 ...` in `user.signingKey`), which it writes to its
 /// temporary directory.
 pub(crate) const LITERAL_KEY_FILE: &str = ".git_signing_key_tmp";
+
+/// A signature that another machine makes for this proxy's sandboxes: the
+/// request as the bridge sent it, without its credentials. A
+/// scriptschnell-term server hands it to the client whose sandbox asked,
+/// and the client signs with its own keys ([`sign_here`]).
+///
+/// [`sign_here`]: crate::sign_here
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignJob {
+    /// The request's head: `SIGN openpgp HTTP/1.1` and its `Sign-` headers.
+    pub head: String,
+    /// The request's frames, ended by an [`END`] frame.
+    #[serde(with = "base64_bytes")]
+    pub input: Vec<u8>,
+    /// The home directory of the machine that asked. An ssh key file in it
+    /// is looked for in the home directory of the machine that signs.
+    #[serde(default)]
+    pub home: Option<String>,
+}
+
+impl SignJob {
+    /// The output of a refusal: `message` on stderr and the exit code
+    /// gpg or ssh-keygen fail with.
+    pub fn refusal(&self, message: &str) -> SignOutput {
+        let format = Request::parse(&self.head).ok().map(|r| r.format);
+        SignOutput {
+            stdout: Vec::new(),
+            stderr: message.as_bytes().to_vec(),
+            code: failed_code(format),
+        }
+    }
+}
+
+/// What gpg or ssh-keygen printed, and its exit code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignOutput {
+    #[serde(with = "base64_bytes")]
+    pub stdout: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    pub stderr: Vec<u8>,
+    pub code: i32,
+}
+
+/// Makes the signatures of a proxy's sandboxes on another machine
+/// ([`NetworkProxy::set_remote_signer`]). It gets the job and the scope of
+/// the sandbox that asked, and blocks until the signature is made or
+/// refused. `None` signs on this machine instead.
+///
+/// [`NetworkProxy::set_remote_signer`]: crate::NetworkProxy::set_remote_signer
+pub type RemoteSigner = Arc<dyn Fn(&SignJob, Option<&str>) -> Option<SignOutput> + Send + Sync>;
+
+/// The exit code of a signature that was not made: gpg's 2, ssh-keygen's 255.
+pub(crate) fn failed_code(format: Option<Format>) -> i32 {
+    match format {
+        Some(Format::Ssh) => 255,
+        _ => 2,
+    }
+}
+
+/// Bytes as standard base64 in JSON.
+mod base64_bytes {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -168,7 +253,6 @@ impl Request {
     }
 
     /// The request head, with the `Proxy-Authorization` value `auth`.
-    #[cfg(any(unix, test))]
     pub(crate) fn head(&self, auth: Option<&str>) -> String {
         let mut head = format!("{METHOD} {} HTTP/1.1\r\n", self.format.name());
         let mut header = |name: &str, value: &str| {

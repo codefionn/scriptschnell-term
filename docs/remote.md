@@ -49,6 +49,14 @@ ML-DSA-65 identities, X25519 + ML-KEM-768 key exchange).
   back) and turns server-ready extensions on for that machine. A server can keep its
   vault on another server (`vault.remote` in `server.json`, a key authorized with
   `--storage` there), which only reaches its own entries.
+- **Commit signing**: commits and tags signed on a server, in sandboxes or in plain
+  terminals there (`remote.forward_signing`, on by default), are signed on your
+  machine, with your keys and agents, after the app asks. A signature made while your
+  machine is offline waits up to ten minutes (`sign_wait_secs` in `server.json`) and
+  is signed once the app connects again.
+- **SSH agent**: with `remote.forward_ssh_agent` on, terminals on a server reach your
+  SSH agent through a filtering agent there, which asks before every signature and
+  never hands out a key.
 
 For CLI key commands, `authorized_keys` options, `server.json` and protocol details, see
 [crates/cmdterm-remote/README.md](../crates/cmdterm-remote/README.md).

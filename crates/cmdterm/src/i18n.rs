@@ -299,6 +299,15 @@ pub struct Strings {
     pub git_sign_note: &'static str,
     /// Where the signing guard applies, in its settings row.
     pub git_sign_scope: &'static str,
+    /// What a terminal on another machine wants this machine's SSH agent
+    /// for: the purpose (`login`, `signature` or `data`) and the key.
+    pub ssh_agent_request: fn(&str, &str) -> String,
+    /// The purpose and its detail: the user of a login, the namespace of a
+    /// signature.
+    pub ssh_agent_about: fn(&str, &str) -> String,
+    pub ssh_agent_note: &'static str,
+    /// Where the SSH agent guard applies, in its settings row.
+    pub ssh_agent_scope: &'static str,
     pub approval_allow: &'static str,
     pub approval_block: &'static str,
     pub control_dialog: &'static str,
@@ -1819,7 +1828,18 @@ pub static EN: Strings = Strings {
     },
     git_sign_about: |about| format!("\"{about}\""),
     git_sign_note: "gpg or ssh-keygen signs on this machine, with your agent and keys. A security key may ask for its PIN or a touch. Your choice applies to this key for one minute.",
-    git_sign_scope: "commits and tags signed in sandboxes",
+    git_sign_scope: "commits and tags signed in sandboxes and on remote machines",
+    ssh_agent_request: |purpose, key| match purpose {
+        "login" => format!("log in with {key}"),
+        "signature" => format!("sign with {key}"),
+        _ => format!("sign data with {key}"),
+    },
+    ssh_agent_about: |purpose, detail| match purpose {
+        "login" => format!("as {detail}"),
+        _ => format!("for {detail}"),
+    },
+    ssh_agent_note: "A terminal on a remote machine asks your SSH agent on this machine. Only the signature leaves it, never the key. A security key may ask for its PIN or a touch. Your choice applies to this key for one minute.",
+    ssh_agent_scope: "your SSH agent, from terminals on remote machines",
     approval_allow: "Allow",
     approval_block: "Block",
     control_dialog: "Extension change",
@@ -3167,7 +3187,18 @@ pub static DE: Strings = Strings {
     },
     git_sign_about: |about| format!("\"{about}\""),
     git_sign_note: "gpg oder ssh-keygen signiert auf diesem Rechner, mit deinem Agenten und deinen Schlüsseln. Ein Sicherheitsschlüssel fragt eventuell nach seiner PIN oder einer Berührung. Deine Wahl gilt eine Minute lang für diesen Schlüssel.",
-    git_sign_scope: "Commits und Tags, die in Sandboxes signiert werden",
+    git_sign_scope: "Commits und Tags, die in Sandboxes und auf entfernten Rechnern signiert werden",
+    ssh_agent_request: |purpose, key| match purpose {
+        "login" => format!("mit {key} anmelden"),
+        "signature" => format!("mit {key} signieren"),
+        _ => format!("Daten mit {key} signieren"),
+    },
+    ssh_agent_about: |purpose, detail| match purpose {
+        "login" => format!("als {detail}"),
+        _ => format!("für {detail}"),
+    },
+    ssh_agent_note: "Ein Terminal auf einem entfernten Rechner fragt deinen SSH-Agenten auf diesem Rechner. Nur die Signatur verlässt ihn, nie der Schlüssel. Ein Sicherheitsschlüssel fragt eventuell nach seiner PIN oder einer Berührung. Deine Wahl gilt eine Minute lang für diesen Schlüssel.",
+    ssh_agent_scope: "dein SSH-Agent, aus Terminals auf entfernten Rechnern",
     approval_allow: "Erlauben",
     approval_block: "Blockieren",
     control_dialog: "Erweiterung ändern",

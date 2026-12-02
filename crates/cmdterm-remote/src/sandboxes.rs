@@ -29,18 +29,30 @@
 //! JSON lines ([`Event`]) and takes the answers back ([`Answer`]). Links
 //! that programs in a sandbox open go to the client the same way. Without a
 //! client the questions wait, then refuse, as on the client's own machine.
+//!
+//! Commits and tags are signed on the client, with the user's keys: the
+//! proxy hands each signature to the key's [`Hub`] as a
+//! [`cmdterm_env::SignJob`], which goes to every client that said it signs
+//! ([`Hello`]) in an [`Event::Signing`] line, and the first [`Signed`]
+//! answer goes back to git. The client asks its user under its own guard.
+//! A job waits for a client for `sign_wait_secs` (`server.json`, ten
+//! minutes by default), also while none is connected, so a commit made
+//! while the user's machine is offline is signed once it connects again.
+//! A key whose only connected clients do not sign, as older ones, signs
+//! on this server as before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use cmdterm_env::{
     Approvals, Blocking, Blocklist, GuardRule, LoginRule, LoginToken, NetworkProxy, ProxyRules,
-    SandboxProxy, SecretRule, login_fake, login_fake_name, named_fake_secret, remember_named_fake,
+    SandboxProxy, SecretRule, SignJob, SignOutput, login_fake, login_fake_name, named_fake_secret,
+    remember_named_fake,
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -49,12 +61,23 @@ use crate::exec::{Channel, Outbox};
 use crate::proto::Msg;
 use crate::vault::{Entry, Kind, Vault};
 
+mod forward;
+
+pub use forward::{FORWARD_VAR, Forwards};
+
 /// The program of the channel that prepares a sandbox.
 pub const PROGRAM: &str = "cmdterm-remote:sandbox";
 /// The program of the channel that streams a key's questions and links.
 pub const EVENTS: &str = "cmdterm-remote:sandbox-events";
 
+/// How long a signature waits for a client unless `server.json` says
+/// otherwise.
+pub const DEFAULT_SIGN_WAIT: Duration = Duration::from_secs(10 * 60);
+
 const MAX_REQUEST: usize = 4 * 1024 * 1024;
+/// The longest line a client sends on [`EVENTS`]: an answer, or a
+/// signature with what gpg printed.
+const MAX_CLIENT_LINE: usize = 1024 * 1024;
 const MAX_CREDENTIAL_FILE: u64 = 1024 * 1024;
 const MAX_BLOCKLIST: u64 = 64 * 1024 * 1024;
 
@@ -216,6 +239,82 @@ pub enum Event {
         project: Option<String>,
         link: String,
     },
+    /// Every signature waiting now, after each change. Only clients that
+    /// said they sign ([`Hello`]) get it.
+    Signing { jobs: Vec<WireSign> },
+    /// Every SSH agent request of terminals on this server's host waiting
+    /// now, after each change (see `forward.rs`). Only clients that said
+    /// they answer them ([`Hello`]) get it.
+    Agent { requests: Vec<WireAgent> },
+}
+
+/// An SSH agent request, as [`EVENTS`] sends it: the message without its
+/// length, in base64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireAgent {
+    pub id: u64,
+    #[serde(with = "base64_bytes")]
+    pub message: Vec<u8>,
+}
+
+/// The line a client sends on [`EVENTS`] with the answer of its SSH agent
+/// to a [`WireAgent`] request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAnswer {
+    pub agent: u64,
+    #[serde(with = "base64_bytes")]
+    pub message: Vec<u8>,
+}
+
+/// Bytes as standard base64 in JSON.
+mod base64_bytes {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A signature a sandbox waits for, as [`EVENTS`] sends it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSign {
+    pub id: u64,
+    /// The project's root.
+    pub project: Option<String>,
+    pub job: SignJob,
+}
+
+/// The line a client sends first on [`EVENTS`] to say what it takes
+/// besides questions and links. Servers from before it skip the line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub hello: Capabilities,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// The client signs [`Event::Signing`] jobs.
+    #[serde(default)]
+    pub sign: bool,
+    /// The client answers [`Event::Agent`] requests.
+    #[serde(default)]
+    pub agent: bool,
+}
+
+/// The line a client sends on [`EVENTS`] for a signature it made or
+/// refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signed {
+    pub signed: u64,
+    #[serde(flatten)]
+    pub output: SignOutput,
 }
 
 /// One line a client sends on [`EVENTS`].
@@ -228,13 +327,27 @@ pub struct Answer {
     pub session: bool,
 }
 
-/// The questions and links of one key's sandboxes, and who hears them.
+/// The questions, links and signatures of one key's sandboxes, and who
+/// hears them.
 struct Hub {
     approvals: Arc<Approvals>,
     listeners: Mutex<Vec<(u64, SyncSender<String>)>>,
     next: AtomicU64,
     /// Project roots by scope, for the questions.
     projects: Mutex<HashMap<String, String>>,
+    /// The listeners that sign.
+    signers: Mutex<HashSet<u64>>,
+    /// Signatures waiting for a client.
+    signing: Queue<SignJob, SignOutput>,
+    /// The listeners that answer the SSH agent requests of terminals on
+    /// this server's host (`forward.rs`).
+    agents: Mutex<HashSet<u64>>,
+    /// Those requests while they wait for a client.
+    agent: Queue<Vec<u8>, Vec<u8>>,
+    /// The client's last list of keys, which the agent answers while no
+    /// client is connected. Windows servers have no agent socket.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    identities: Mutex<Option<Vec<u8>>>,
 }
 
 impl Hub {
@@ -250,6 +363,11 @@ impl Hub {
                 listeners: Mutex::default(),
                 next: AtomicU64::new(1),
                 projects: Mutex::default(),
+                signers: Mutex::default(),
+                signing: Queue::default(),
+                agents: Mutex::default(),
+                agent: Queue::default(),
+                identities: Mutex::default(),
             }
         })
     }
@@ -285,17 +403,28 @@ impl Hub {
 
     /// Sends `line` to every listener; true when one took it.
     fn send(&self, line: &str) -> bool {
+        self.send_to(line, None)
+    }
+
+    /// Sends `line` to the listeners in `only`, or to every one; true when
+    /// one took it.
+    fn send_to(&self, line: &str, only: Option<&HashSet<u64>>) -> bool {
         let Ok(mut listeners) = self.listeners.lock() else {
             return false;
         };
         let mut sent = false;
-        listeners.retain(|(_, tx)| match tx.try_send(line.to_owned()) {
-            Ok(()) => {
-                sent = true;
-                true
+        listeners.retain(|(key, tx)| {
+            if only.is_some_and(|only| !only.contains(key)) {
+                return true;
             }
-            Err(mpsc::TrySendError::Full(_)) => true,
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
+            match tx.try_send(line.to_owned()) {
+                Ok(()) => {
+                    sent = true;
+                    true
+                }
+                Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            }
         });
         sent
     }
@@ -310,6 +439,177 @@ impl Hub {
         } else {
             Err("no client is connected to open the link".into())
         }
+    }
+
+    /// Sends the signatures that wait to the listeners that sign.
+    fn send_signing(&self) {
+        let jobs = (self.signing.list().into_iter())
+            .map(|(id, project, job)| WireSign { id, project, job })
+            .collect();
+        let signers = self.signers.lock().map(|s| s.clone()).unwrap_or_default();
+        if !signers.is_empty() {
+            self.send_to(&line(&Event::Signing { jobs }), Some(&signers));
+        }
+    }
+
+    /// Sends the agent requests that wait to the listeners that answer them.
+    fn send_agent(&self) {
+        let requests = (self.agent.list().into_iter())
+            .map(|(id, _, message)| WireAgent { id, message })
+            .collect();
+        let agents = self.agents.lock().map(|s| s.clone()).unwrap_or_default();
+        if !agents.is_empty() {
+            self.send_to(&line(&Event::Agent { requests }), Some(&agents));
+        }
+    }
+
+    /// The keys of the listeners connected now.
+    fn listener_keys(&self) -> Vec<u64> {
+        (self.listeners.lock().ok())
+            .map(|listeners| listeners.iter().map(|(key, _)| *key).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether listeners are connected and none of them signs, as with
+    /// clients from before signing.
+    fn only_old_clients(&self) -> bool {
+        let keys = self.listener_keys();
+        let signers = self.signers.lock().map(|s| s.clone()).unwrap_or_default();
+        !keys.is_empty() && !keys.iter().any(|key| signers.contains(key))
+    }
+
+    /// Whether a listener that answers agent requests is connected.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn agent_connected(&self) -> bool {
+        let agents = self.agents.lock().map(|s| s.clone()).unwrap_or_default();
+        self.listener_keys().iter().any(|key| agents.contains(key))
+    }
+
+    /// Hands `job` to the clients that sign and waits up to `wait` for the
+    /// first one's answer, also while none is connected. `None` when only
+    /// clients that do not sign are connected: this server signs then, as
+    /// it did before.
+    fn sign(&self, job: &SignJob, scope: Option<&str>, wait: Duration) -> Option<SignOutput> {
+        if self.only_old_clients() {
+            return None;
+        }
+        let id = self.signing.add(job.clone(), self.project(scope))?;
+        self.send_signing();
+        let output = self.signing.wait(id, Instant::now() + wait);
+        self.send_signing();
+        Some(output.unwrap_or_else(|| {
+            job.refusal(&format!(
+                "cmdterm sandbox: signing: no scriptschnell-term app of yours signed within \
+                 {}. The app on your machine signs once it is connected to this server; run \
+                 the command again then.\n",
+                waited(wait)
+            ))
+        }))
+    }
+
+    /// Takes a client's answer for the signature `id`. The first answer
+    /// counts.
+    fn finish(&self, id: u64, output: SignOutput) {
+        self.signing.finish(id, output);
+    }
+
+    /// Hands the agent request `message` to the clients that answer them
+    /// and waits up to `wait` for the first answer.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn agent(&self, message: &[u8], wait: Duration) -> Option<Vec<u8>> {
+        let id = self.agent.add(message.to_vec(), None)?;
+        self.send_agent();
+        let answer = self.agent.wait(id, Instant::now() + wait);
+        self.send_agent();
+        answer
+    }
+}
+
+/// `wait` for a message: seconds below a minute, else minutes.
+fn waited(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs >= 60 {
+        format!("{} min", secs.div_ceil(60))
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// Jobs that wait for a client's answer, by a random id.
+struct Queue<J, R> {
+    items: Mutex<HashMap<u64, Waiting<J, R>>>,
+    done: Condvar,
+}
+
+struct Waiting<J, R> {
+    job: J,
+    project: Option<String>,
+    answer: Option<R>,
+}
+
+impl<J, R> Default for Queue<J, R> {
+    fn default() -> Self {
+        Self {
+            items: Mutex::default(),
+            done: Condvar::new(),
+        }
+    }
+}
+
+impl<J: Clone, R> Queue<J, R> {
+    /// Adds `job` and returns its id.
+    fn add(&self, job: J, project: Option<String>) -> Option<u64> {
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).ok()?;
+        let id = u64::from_be_bytes(id);
+        let waiting = Waiting {
+            job,
+            project,
+            answer: None,
+        };
+        (self.items.lock().unwrap_or_else(|e| e.into_inner())).insert(id, waiting);
+        Some(id)
+    }
+
+    /// Waits until `deadline` for the answer to `id`, then forgets the job.
+    fn wait(&self, id: u64, deadline: Instant) -> Option<R> {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = loop {
+            if let Some(answer) = items.get_mut(&id).and_then(|w| w.answer.take()) {
+                break Some(answer);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            items = (self.done.wait_timeout(items, left))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        items.remove(&id);
+        answer
+    }
+
+    /// Takes the answer to `id`. The first one counts.
+    fn finish(&self, id: u64, answer: R) {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiting) = items.get_mut(&id)
+            && waiting.answer.is_none()
+        {
+            waiting.answer = Some(answer);
+            self.done.notify_all();
+        }
+    }
+
+    /// The jobs that wait for an answer, by id.
+    fn list(&self) -> Vec<(u64, Option<String>, J)> {
+        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs: Vec<_> = (items.iter())
+            .filter(|(_, w)| w.answer.is_none())
+            .map(|(id, w)| (*id, w.project.clone(), w.job.clone()))
+            .collect();
+        jobs.sort_by_key(|(id, _, _)| *id);
+        jobs
     }
 }
 
@@ -346,6 +646,10 @@ pub struct Sandboxes {
     projects: Arc<Mutex<HashMap<String, Arc<ProjectProxy>>>>,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
     lists: Mutex<HashMap<String, Arc<Blocklist>>>,
+    /// How long a signature waits for a client, in seconds.
+    sign_wait: AtomicU64,
+    /// Signing and SSH agents of terminals on this server's host, by key.
+    forwards: Mutex<HashMap<String, forward::HostForward>>,
 }
 
 impl Sandboxes {
@@ -374,7 +678,15 @@ impl Sandboxes {
             projects: Arc::default(),
             hubs: Mutex::default(),
             lists: Mutex::default(),
+            sign_wait: AtomicU64::new(DEFAULT_SIGN_WAIT.as_secs()),
+            forwards: Mutex::default(),
         })
+    }
+
+    /// Sets how long a signature waits for a client, for proxies started
+    /// from now on.
+    pub fn set_sign_wait(&self, wait: Duration) {
+        self.sign_wait.store(wait.as_secs(), Ordering::Relaxed);
     }
 
     pub fn vault(&self) -> Result<Arc<Vault>, String> {
@@ -645,6 +957,11 @@ impl Sandboxes {
                 .ok_or_else(|| "no client".to_owned())?
                 .open_link(scope, link)
         })));
+        let signer_hub = Arc::downgrade(hub);
+        let wait = Duration::from_secs(self.sign_wait.load(Ordering::Relaxed));
+        proxy.set_remote_signer(Some(Arc::new(move |job: &SignJob, scope: Option<&str>| {
+            signer_hub.upgrade()?.sign(job, scope, wait)
+        })));
         proxy.set_login_scope(Some(owner));
         for (scope, name, entry) in vault.list(owner, Kind::Login, Some(owner))? {
             if let Some(token) = token_of(&scope, &name, &entry) {
@@ -754,6 +1071,9 @@ impl Sandboxes {
     pub fn stop(&self) {
         if let Ok(mut projects) = self.projects.lock() {
             projects.clear();
+        }
+        if let Ok(mut forwards) = self.forwards.lock() {
+            forwards.clear();
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -1043,6 +1363,25 @@ impl Channel for EventsChannel {
         self.input.extend_from_slice(&data);
         while let Some(at) = self.input.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.input.drain(..=at).collect();
+            if let Ok(hello) = serde_json::from_slice::<Hello>(&line) {
+                if hello.hello.sign {
+                    (self.hub.signers.lock().unwrap_or_else(|e| e.into_inner())).insert(self.key);
+                    self.hub.send_signing();
+                }
+                if hello.hello.agent {
+                    (self.hub.agents.lock().unwrap_or_else(|e| e.into_inner())).insert(self.key);
+                    self.hub.send_agent();
+                }
+                continue;
+            }
+            if let Ok(signed) = serde_json::from_slice::<Signed>(&line) {
+                self.hub.finish(signed.signed, signed.output);
+                continue;
+            }
+            if let Ok(answer) = serde_json::from_slice::<AgentAnswer>(&line) {
+                self.hub.agent.finish(answer.agent, answer.message);
+                continue;
+            }
             let Ok(answer) = serde_json::from_slice::<Answer>(&line) else {
                 continue;
             };
@@ -1052,7 +1391,7 @@ impl Channel for EventsChannel {
                 self.hub.approvals.answer(answer.id, answer.allow);
             }
         }
-        if self.input.len() > 64 * 1024 {
+        if self.input.len() > MAX_CLIENT_LINE {
             self.input.clear();
         }
     }
@@ -1064,6 +1403,12 @@ impl Channel for EventsChannel {
     fn kill(&mut self) {
         if let Ok(mut listeners) = self.hub.listeners.lock() {
             listeners.retain(|(key, _)| *key != self.key);
+        }
+        if let Ok(mut signers) = self.hub.signers.lock() {
+            signers.remove(&self.key);
+        }
+        if let Ok(mut agents) = self.hub.agents.lock() {
+            agents.remove(&self.key);
         }
     }
 }
@@ -1108,7 +1453,7 @@ mod tests {
     use super::*;
     use crate::vault::LocalVault;
 
-    fn sandboxes(dir: &Path) -> Arc<Sandboxes> {
+    pub(crate) fn sandboxes(dir: &Path) -> Arc<Sandboxes> {
         let vault = LocalVault::open(&dir.join("vault.redb"), &dir.join("vault.key")).unwrap();
         Arc::new(Sandboxes {
             vault: Some(Arc::new(Vault::Local(vault))),
@@ -1121,6 +1466,8 @@ mod tests {
             projects: Arc::default(),
             hubs: Mutex::default(),
             lists: Mutex::default(),
+            sign_wait: AtomicU64::new(1),
+            forwards: Mutex::default(),
         })
     }
 
@@ -1357,5 +1704,82 @@ mod tests {
             hub.open_link(None, "https://example.com").is_err(),
             "the listener left"
         );
+    }
+
+    /// The next `Event::Signing` line on `rx` with a job, skipping others.
+    fn next_jobs(rx: &mpsc::Receiver<Msg>) -> Vec<WireSign> {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Msg::Data(_, line) => {
+                    if let Ok(Event::Signing { jobs }) = serde_json::from_slice(&line)
+                        && !jobs.is_empty()
+                    {
+                        return jobs;
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn job() -> SignJob {
+        SignJob {
+            head: "SIGN openpgp HTTP/1.1\r\nSign-Action: sign\r\nSign-Key: K\r\n\r\n".into(),
+            input: b".\0\0\0\0".to_vec(),
+            home: Some("/home/s".into()),
+        }
+    }
+
+    #[test]
+    fn signatures_wait_for_a_client_that_signs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes = sandboxes(dir.path());
+        let hub = sandboxes.hub("o");
+        let wait = Duration::from_secs(10);
+
+        // Nobody is connected: the job waits, and a client that connects
+        // later and signs gets it.
+        let waiting = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || hub.sign(&job(), None, wait))
+        };
+        while hub.signing.list().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (tx, rx) = mpsc::sync_channel(16);
+        let mut channel = sandboxes.events(7, "o", tx);
+        channel.input(b"{\"hello\":{\"sign\":true}}\n".to_vec());
+        let jobs = next_jobs(&rx);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job, job());
+        let output = SignOutput {
+            stdout: b"SIG".to_vec(),
+            stderr: Vec::new(),
+            code: 0,
+        };
+        let answer = Signed {
+            signed: jobs[0].id,
+            output: output.clone(),
+        };
+        let mut line = serde_json::to_vec(&answer).unwrap();
+        line.push(b'\n');
+        channel.input(line.clone());
+        assert_eq!(waiting.join().unwrap(), Some(output));
+        // A second answer for the same job changes nothing.
+        channel.input(line);
+        assert!(hub.signing.list().is_empty());
+
+        // Without an answer the job is refused after the wait.
+        let refused = hub.sign(&job(), None, Duration::from_millis(50)).unwrap();
+        assert_eq!(refused.code, 2);
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("signs once it is connected"));
+        drop(channel);
+
+        // A client from before signing hears questions only, so this
+        // server signs as before.
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let old = sandboxes.events(8, "o", tx);
+        assert_eq!(hub.sign(&job(), None, wait), None);
+        drop(old);
     }
 }

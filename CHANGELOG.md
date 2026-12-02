@@ -11,6 +11,20 @@ All notable changes to scriptschnell-term are in this file. The format is
 - The command palette's list scrolls with the mouse wheel and has a scroll bar. The
   wheel moves the view without moving the highlight, the footer's `1–14 of 54` follows
   the view, and the arrow keys bring the highlight back into view.
+- Commits and tags signed in sandboxes on a scriptschnell-term server are signed on
+  your machine, with your GPG or SSH keys, agents and security key, after the app asks
+  under `cmdterm.git-sign`. The server sends each signature to the app instead of
+  signing with its own keys. While your machine is offline, git waits up to
+  `sign_wait_secs` in `server.json` (ten minutes by default), and the app signs once
+  it connects again: its connection to the server's questions now reconnects by
+  itself. Servers with only older apps connected sign as before.
+- Terminals on a scriptschnell-term server's own host, outside sandboxes, sign commits
+  and tags on your machine too (`remote.forward_signing`, on by default).
+- Terminals on a scriptschnell-term server can use your SSH agent with
+  `remote.forward_ssh_agent`: a filtering agent on the server lists your keys and asks
+  under the new `cmdterm.ssh-agent` guard before each login or signature, naming the
+  key and the user or namespace. It never adds, removes or hands out keys. While your
+  machine is offline it lists the keys it last saw and refuses logins at once.
 - Session on a trusted machine's row under Remote machines opens a temporary global
   session in that machine's home directory, without typing its `cmdterm://` location.
 - Agents can start worktrees and agents in another of the app's projects:

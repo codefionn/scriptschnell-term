@@ -705,6 +705,7 @@ mod tests {
             refused: crate::proxy::RefusalLog::default(),
             ssh: RwLock::new("ssh".into()),
             signers: RwLock::new(None),
+            remote_signer: RwLock::new(None),
             stop: AtomicBool::new(false),
         })
     }

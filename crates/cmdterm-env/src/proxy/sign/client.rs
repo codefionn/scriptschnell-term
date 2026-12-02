@@ -204,10 +204,7 @@ fn read_limited(input: io::Result<impl Read>, limit: u64) -> io::Result<Vec<u8>>
 /// The exit code for a failure of the bridge itself: gpg's for an error,
 /// and ssh-keygen's.
 fn failed(format: Option<Format>) -> i32 {
-    match format {
-        Some(Format::Ssh) => 255,
-        _ => 2,
-    }
+    super::failed_code(format)
 }
 
 /// The bridge's signing mode, which git runs as `gpg` and `ssh-keygen` in
@@ -226,7 +223,12 @@ pub fn git_sign_main(args: impl IntoIterator<Item = OsString>) -> i32 {
         }
     };
     let code = failed(Some(call.request.format));
-    let Some((host, port, auth)) = proxy_from_env(|key| std::env::var(key).ok()) else {
+    let own = std::env::var(super::SIGN_PROXY_VAR).ok();
+    let endpoint = match own {
+        Some(url) => proxy_from_env(|key| (key == "HTTP_PROXY").then(|| url.clone())),
+        None => proxy_from_env(|key| std::env::var(key).ok()),
+    };
+    let Some((host, port, auth)) = endpoint else {
         eprintln!("cmdterm sandbox: signing: no proxy in HTTP_PROXY, so git cannot sign or verify");
         return code;
     };

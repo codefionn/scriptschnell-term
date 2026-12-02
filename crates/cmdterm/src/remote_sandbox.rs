@@ -17,17 +17,31 @@
 //! Guards there ask here: one relay per server streams the questions of
 //! its sandboxes into [`Approvals`], so the approval overlay shows them as
 //! it shows this machine's, and sends the answers back.
+//!
+//! Commits and tags signed in those sandboxes are signed here, with this
+//! machine's gpg or ssh-keygen and the user's keys: the relay tells the
+//! server that it signs, takes the server's [`cmdterm_env::SignJob`]s,
+//! asks under this machine's `cmdterm.git-sign` guard and sends the
+//! signature back. The relay connects again after the connection drops,
+//! so signatures that waited while this machine was offline are made once
+//! it is back. Terminals on the server's own host ask for the same, and
+//! for the server's filtering SSH agent, with [`forwards`]; the relay
+//! answers that agent's requests from this machine's SSH agent after
+//! asking under `cmdterm.ssh-agent`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::process::{ChildStdin, Stdio};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
-use cmdterm_env::{Approvals, Environment, GuardKind, GuardMode, GuardRule, SandboxPolicy};
+use cmdterm_env::{
+    Approvals, Environment, GuardKind, GuardMode, GuardRule, SandboxPolicy, SignOutput,
+};
 use cmdterm_remote::sandboxes::{
-    Answer, BlocklistSpec, CredentialFile, EVENTS, Event, LoginVar, RuleSecret, SandboxGrant,
-    SandboxRequest,
+    AgentAnswer, Answer, BlocklistSpec, Capabilities, CredentialFile, EVENTS, Event, Forwards,
+    Hello, LoginVar, RuleSecret, SandboxGrant, SandboxRequest, Signed, WireAgent, WireSign,
 };
 
 use crate::agents::Agent;
@@ -221,14 +235,58 @@ pub(crate) fn prepare(
     cmdterm_remote::sandboxes::client::prepare(env, request)
 }
 
-/// The relays of servers' questions, one per server while it runs.
-#[derive(Default)]
+/// The shortest and longest pause before a relay connects again.
+const RETRY_MIN: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Answers to one kind of a server's jobs, by server and job id: `None`
+/// while one is made, then what was sent back, which goes again when the
+/// server still lists the job, as when the answer was lost with the
+/// connection.
+type Answers<R> = Arc<Mutex<HashMap<(String, u64), Option<R>>>>;
+
+/// The guards servers' jobs ask under, with the user's modes; `None` when
+/// one allows.
+#[derive(Clone)]
+struct Guards {
+    sign: Option<GuardRule>,
+    agent: Option<GuardRule>,
+}
+
+impl Guards {
+    fn from(guards: &[GuardRule]) -> Self {
+        let find = |id: &str| guards.iter().find(|guard| guard.id == id).cloned();
+        Self {
+            sign: find(cmdterm_env::GIT_SIGN_GUARD),
+            agent: find(cmdterm_env::SSH_AGENT_GUARD),
+        }
+    }
+}
+
+/// The relays of servers' questions, signatures and SSH agent requests,
+/// one per server once its sandboxes or terminals that sign here run,
+/// until the app quits.
 pub(crate) struct Relays {
     running: Arc<Mutex<HashSet<String>>>,
+    guards: Arc<RwLock<Guards>>,
+    signatures: Answers<SignOutput>,
+    agent: Answers<Vec<u8>>,
+}
+
+impl Default for Relays {
+    fn default() -> Self {
+        Self {
+            running: Arc::default(),
+            guards: Arc::new(RwLock::new(Guards::from(&cmdterm_env::builtin_guards()))),
+            signatures: Arc::default(),
+            agent: Arc::default(),
+        }
+    }
 }
 
 impl Relays {
-    /// Starts the relay of the server at `address` unless it runs.
+    /// Starts the relay of the server at `address` unless it runs. A server
+    /// without the relay's channel ends it, and the next call tries again.
     pub(crate) fn ensure(
         &self,
         address: &str,
@@ -242,101 +300,354 @@ impl Relays {
                 return;
             }
         }
+        let relay = Relay {
+            address: address.to_owned(),
+            env,
+            approvals,
+            links,
+            guards: Arc::clone(&self.guards),
+            signatures: Arc::clone(&self.signatures),
+            agent: Arc::clone(&self.agent),
+        };
         let running = Arc::clone(&self.running);
-        let address = address.to_owned();
         std::thread::spawn(move || {
-            relay(&address, &env, &approvals, &links);
-            (running.lock().unwrap_or_else(PoisonError::into_inner)).remove(&address);
+            let mut pause = RETRY_MIN;
+            loop {
+                let started = Instant::now();
+                if !relay.run() {
+                    (running.lock().unwrap_or_else(PoisonError::into_inner)).remove(&relay.address);
+                    return;
+                }
+                if started.elapsed() > RETRY_MAX {
+                    pause = RETRY_MIN;
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(RETRY_MAX);
+            }
         });
+    }
+
+    /// Sets the guards servers' jobs ask under from `guards`, which leave
+    /// out the ones that allow.
+    pub(crate) fn set_guards(&self, guards: &[GuardRule]) {
+        *self.guards.write().unwrap_or_else(PoisonError::into_inner) = Guards::from(guards);
     }
 }
 
-/// Streams the questions of the server's sandboxes until the connection
-/// ends. Each question waits in [`Approvals`] on a thread of its own.
-fn relay(
+/// One server's relay.
+struct Relay {
+    address: String,
+    env: Environment,
+    approvals: Arc<Approvals>,
+    links: Arc<crate::open_url::LinkOpener>,
+    guards: Arc<RwLock<Guards>>,
+    signatures: Answers<SignOutput>,
+    agent: Answers<Vec<u8>>,
+}
+
+/// Writes `value` as one JSON line.
+fn send_line(stdin: &Mutex<ChildStdin>, value: &impl serde::Serialize) {
+    let mut line = serde_json::to_vec(value).unwrap_or_default();
+    line.push(b'\n');
+    let mut stdin = stdin.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
+}
+
+/// Answers the jobs a server waits for now, `jobs` by id: each one not
+/// seen before with `work` on a thread of its own, and each one answered
+/// before whose answer the server did not get with that answer again.
+/// `send` sends an answer.
+fn answer_jobs<J, R>(
     address: &str,
-    env: &Environment,
-    approvals: &Arc<Approvals>,
-    links: &Arc<crate::open_url::LinkOpener>,
-) {
-    let Ok(mut child) = (env.command(EVENTS).to_std())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    let stdin = Arc::new(Mutex::new(stdin));
-    let mut asked = HashSet::new();
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        let Ok(event) = serde_json::from_str::<Event>(&line) else {
-            continue;
-        };
-        match event {
-            Event::Pending { approvals: pending } => {
-                for question in pending {
-                    if !asked.insert(question.id) {
-                        continue;
-                    }
-                    let (approvals, stdin) = (Arc::clone(approvals), Arc::clone(&stdin));
-                    let scope = format!(
-                        "remote:{address}:{}",
-                        question.project.as_deref().unwrap_or_default()
-                    );
-                    std::thread::spawn(move || {
-                        let guard = GuardRule {
-                            id: question.guard.clone(),
-                            title: question.title.clone(),
-                            hosts: Vec::new(),
-                            requests: Vec::new(),
-                            mode: GuardMode::Ask,
-                            kind: None::<GuardKind>,
-                        };
-                        let allow = approvals.ask_about(
-                            &guard,
-                            Some(&scope),
-                            &question.host,
-                            &question.method,
-                            &question.target,
-                            question.detail.clone(),
-                            None,
-                        );
-                        let answer = Answer {
-                            id: question.id,
-                            allow,
-                            session: false,
-                        };
-                        let mut line = serde_json::to_vec(&answer).unwrap_or_default();
-                        line.push(b'\n');
-                        let mut stdin = stdin.lock().unwrap_or_else(PoisonError::into_inner);
-                        let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
-                    });
-                }
-            }
-            Event::Open { project: _, link } => {
-                let links = Arc::clone(links);
+    answers: &Answers<R>,
+    jobs: Vec<(u64, J)>,
+    work: impl Fn(J) -> R + Clone + Send + 'static,
+    send: impl Fn(u64, &R) + Clone + Send + 'static,
+) where
+    J: Send + 'static,
+    R: Clone + Send + 'static,
+{
+    let mut known = answers.lock().unwrap_or_else(PoisonError::into_inner);
+    // Answers the server no longer waits for are done with.
+    known.retain(|(server, id), answer| {
+        server != address || answer.is_none() || jobs.iter().any(|(job, _)| job == id)
+    });
+    for (id, job) in jobs {
+        let key = (address.to_owned(), id);
+        match known.get(&key) {
+            Some(Some(answer)) => send(id, answer),
+            Some(None) => {}
+            None => {
+                known.insert(key.clone(), None);
+                let (answers, work, send) = (Arc::clone(answers), work.clone(), send.clone());
                 std::thread::spawn(move || {
-                    let _ = links.open(None, &link);
+                    let answer = work(job);
+                    send(id, &answer);
+                    (answers.lock().unwrap_or_else(PoisonError::into_inner))
+                        .insert(key, Some(answer));
                 });
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+impl Relay {
+    /// Streams the questions, signatures and agent requests of the server
+    /// until the connection ends. Each one waits on a thread of its own.
+    /// False when the server has no such channel, as an older one.
+    fn run(&self) -> bool {
+        let Ok(mut child) = (self.env.command(EVENTS).to_std())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return true;
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return true;
+        };
+        let stdin = Arc::new(Mutex::new(stdin));
+        send_line(
+            &stdin,
+            &Hello {
+                hello: Capabilities {
+                    sign: true,
+                    agent: true,
+                },
+            },
+        );
+        let mut asked = HashSet::new();
+        let mut heard = false;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            heard = true;
+            let Ok(event) = serde_json::from_str::<Event>(&line) else {
+                continue;
+            };
+            match event {
+                Event::Pending { approvals: pending } => {
+                    for question in pending {
+                        if asked.insert(question.id) {
+                            self.ask(question, &stdin);
+                        }
+                    }
+                }
+                Event::Open { project: _, link } => {
+                    let links = Arc::clone(&self.links);
+                    std::thread::spawn(move || {
+                        let _ = links.open(None, &link);
+                    });
+                }
+                Event::Signing { jobs } => self.sign(jobs, &stdin),
+                Event::Agent { requests } => self.answer_agent(requests, &stdin),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if heard {
+            return true;
+        }
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            use std::io::Read;
+            let _ = pipe.by_ref().take(64 * 1024).read_to_string(&mut stderr);
+        }
+        !unknown_program(&stderr)
+    }
+
+    /// The approvals' scope of questions about `project` on this server.
+    fn scope(&self, project: Option<&str>) -> String {
+        format!("remote:{}:{}", self.address, project.unwrap_or_default())
+    }
+
+    fn ask(
+        &self,
+        question: cmdterm_remote::sandboxes::WireApproval,
+        stdin: &Arc<Mutex<ChildStdin>>,
+    ) {
+        let (approvals, stdin) = (Arc::clone(&self.approvals), Arc::clone(stdin));
+        let scope = self.scope(question.project.as_deref());
+        std::thread::spawn(move || {
+            let guard = GuardRule {
+                id: question.guard.clone(),
+                title: question.title.clone(),
+                hosts: Vec::new(),
+                requests: Vec::new(),
+                mode: GuardMode::Ask,
+                kind: None::<GuardKind>,
+            };
+            let allow = approvals.ask_about(
+                &guard,
+                Some(&scope),
+                &question.host,
+                &question.method,
+                &question.target,
+                question.detail.clone(),
+                None,
+            );
+            let answer = Answer {
+                id: question.id,
+                allow,
+                session: false,
+            };
+            send_line(&stdin, &answer);
+        });
+    }
+
+    /// Makes the signatures the server waits for with this machine's keys.
+    fn sign(&self, jobs: Vec<WireSign>, stdin: &Arc<Mutex<ChildStdin>>) {
+        let guard = (self.guards.read().unwrap_or_else(PoisonError::into_inner))
+            .sign
+            .clone();
+        let approvals = Arc::clone(&self.approvals);
+        let jobs = (jobs.into_iter())
+            .map(|wire| (wire.id, (self.scope(wire.project.as_deref()), wire.job)))
+            .collect();
+        let stdin = Arc::clone(stdin);
+        answer_jobs(
+            &self.address,
+            &self.signatures,
+            jobs,
+            move |(scope, job): (String, cmdterm_env::SignJob)| {
+                cmdterm_env::sign_here(&job, guard.as_ref(), Some(&approvals), Some(&scope))
+            },
+            move |id, output: &SignOutput| {
+                let signed = Signed {
+                    signed: id,
+                    output: output.clone(),
+                };
+                send_line(&stdin, &signed);
+            },
+        );
+    }
+
+    /// Answers the SSH agent requests of the server's terminals with this
+    /// machine's agent.
+    fn answer_agent(&self, requests: Vec<WireAgent>, stdin: &Arc<Mutex<ChildStdin>>) {
+        let guard = (self.guards.read().unwrap_or_else(PoisonError::into_inner))
+            .agent
+            .clone();
+        let approvals = Arc::clone(&self.approvals);
+        let scope = self.scope(None);
+        let jobs = (requests.into_iter())
+            .map(|request| (request.id, request.message))
+            .collect();
+        let stdin = Arc::clone(stdin);
+        answer_jobs(
+            &self.address,
+            &self.agent,
+            jobs,
+            move |message: Vec<u8>| {
+                cmdterm_env::ssh_agent::answer_here(
+                    &message,
+                    guard.as_ref(),
+                    Some(&approvals),
+                    Some(&scope),
+                )
+            },
+            move |id, message: &Vec<u8>| {
+                let answer = AgentAnswer {
+                    agent: id,
+                    message: message.clone(),
+                };
+                send_line(&stdin, &answer);
+            },
+        );
+    }
+}
+
+/// Whether `stderr` of a failed open says the server does not know the
+/// program, as an older server without the channel says.
+fn unknown_program(stderr: &str) -> bool {
+    stderr.contains("unknown program")
+        || stderr.contains("No such file")
+        || stderr.contains("not found")
+}
+
+/// What terminals in `env` ask the server for with
+/// [`cmdterm_remote::sandboxes::FORWARD_VAR`]: signing and the SSH agent on
+/// this machine, as `settings` turn them on. Only terminals on a
+/// scriptschnell-term server's own host, outside sandboxes, containers and
+/// VMs, ask.
+pub(crate) fn forwards(
+    env: &Environment,
+    settings: &crate::state::RemoteSettings,
+) -> Option<String> {
+    let Environment::Remote(target) = env else {
+        return None;
+    };
+    if target.vm.is_some() {
+        return None;
+    }
+    Forwards {
+        sign: settings.forward_signing,
+        agent: settings.forward_ssh_agent,
+    }
+    .value()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_ask_until_the_settings_say_otherwise() {
+        let relays = Relays::default();
+        let guards = |relays: &Relays| relays.guards.read().unwrap().clone();
+        let modes = |guards: Guards| (guards.sign.map(|g| g.mode), guards.agent.map(|g| g.mode));
+        let ask = Some(GuardMode::Ask);
+        assert_eq!(modes(guards(&relays)), (ask, ask));
+        let mut block = guards(&relays).sign.unwrap();
+        block.mode = GuardMode::Block;
+        relays.set_guards(&[block]);
+        // The rules leave out a guard that allows.
+        assert_eq!(modes(guards(&relays)), (Some(GuardMode::Block), None));
+    }
+
+    #[test]
+    fn answers_go_again_until_the_server_has_them() {
+        let answers: Answers<u32> = Arc::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send = move |id: u64, answer: &u32| tx.send((id, *answer)).unwrap();
+        let work = |job: u32| job * 2;
+        answer_jobs("s", &answers, vec![(1, 5)], work, send.clone());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (1, 10));
+        while answers.lock().unwrap().get(&("s".into(), 1)) != Some(&Some(10)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Listed again, as after a lost connection: the same answer goes
+        // again without the work.
+        answer_jobs("s", &answers, vec![(1, 99)], work, send.clone());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (1, 10));
+        // No longer listed: forgotten.
+        answer_jobs("s", &answers, Vec::new(), work, send);
+        assert!(answers.lock().unwrap().is_empty());
+        assert!(unknown_program(
+            "exec: cmdterm-remote:sandbox-events: No such file or directory"
+        ));
+        assert!(!unknown_program("connection refused"));
+    }
+
+    #[test]
+    fn only_terminals_on_a_servers_host_ask_for_forwards() {
+        let settings = crate::state::RemoteSettings::default();
+        let host = Environment::Remote(cmdterm_env::RemoteTarget::new("server"));
+        assert_eq!(forwards(&host, &settings).as_deref(), Some("sign"));
+        let mut vm = cmdterm_env::RemoteTarget::new("server");
+        vm.vm = Some("ci".into());
+        assert_eq!(forwards(&Environment::Remote(vm), &settings), None);
+        assert_eq!(forwards(&Environment::Local, &settings), None);
+        let both = crate::state::RemoteSettings {
+            forward_ssh_agent: true,
+            ..settings
+        };
+        assert_eq!(forwards(&host, &both).as_deref(), Some("sign,agent"));
+    }
 
     #[test]
     fn the_request_carries_the_agents_logins_and_the_extensions_secrets() {

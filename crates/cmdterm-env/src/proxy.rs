@@ -80,8 +80,8 @@ pub use approval::{Approval, Approvals};
 pub use blocklist::{Blocking, Blocklist};
 pub use rules::{
     AGENT_SETTINGS_GUARD, GuardKind, GuardMode, GuardRule, KEYRING_GUARD, LoginRule,
-    OPEN_URL_GUARD, ProxyRules, SecretRule, builtin_guards, fake_secret, login_fake,
-    named_fake_secret, remember_named_fake, valid_request_pattern,
+    OPEN_URL_GUARD, ProxyRules, SSH_AGENT_GUARD, SecretRule, builtin_guards, fake_secret,
+    login_fake, named_fake_secret, remember_named_fake, valid_request_pattern,
 };
 #[cfg(unix)]
 pub use server::proxy_bridge_main;
@@ -90,8 +90,9 @@ pub(crate) use server::{
 };
 pub use server::{
     LinkOpener, LoginSink, LoginToken, NetworkProxy, Refusal, RefusalLog, login_fake_name,
+    sign_here,
 };
-pub use sign::GIT_SIGN_GUARD;
+pub use sign::{GIT_SIGN_GUARD, RemoteSigner, SIGN_PROXY_VAR, SignJob, SignOutput};
 
 /// The host name programs in a sandbox ask the proxy to open a link at, as
 /// `GET http://open.scriptschnell-term.invalid/open?url=LINK` over plain

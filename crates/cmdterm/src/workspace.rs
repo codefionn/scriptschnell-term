@@ -5689,6 +5689,17 @@ impl Inner {
                         let saved = saved_control.as_ref().filter(|_| remote_session.is_some());
                         let (control, mut control_vars, sockets, seat) =
                             self.terminal_control(env, worktree, saved);
+                        // Signing and the SSH agent on this machine, for a
+                        // terminal on a scriptschnell-term server's host.
+                        if let Some(value) =
+                            crate::remote_sandbox::forwards(env, &self.settings.remote)
+                        {
+                            self.runtimes.ensure_relay(env);
+                            control_vars.push((
+                                cmdterm_remote::sandboxes::FORWARD_VAR.into(),
+                                value.into(),
+                            ));
+                        }
                         registration = control;
                         session_control = seat.filter(|_| remote_session.is_some());
                         // The worktree's variables go where the control

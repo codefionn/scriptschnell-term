@@ -513,7 +513,22 @@ impl Runtimes {
         if let Some(Some(proxy)) = self.proxy.get() {
             let _ = self.configure(proxy, settings, rules);
         }
+        self.relays.set_guards(&proxy_rules(settings, rules).guards);
         (self.agent_sync).set_mode(settings.guard_mode(cmdterm_env::AGENT_SETTINGS_GUARD, None));
+    }
+
+    /// Starts the relay of the scriptschnell-term server whose host runs
+    /// `env`, which signs and answers SSH agent requests of terminals
+    /// there with this machine's keys (see `remote_sandbox.rs`).
+    pub fn ensure_relay(&self, env: &Environment) {
+        if let Some(address) = crate::remote_sandbox::server_of(env) {
+            self.relays.ensure(
+                address,
+                env.clone(),
+                Arc::clone(&self.approvals),
+                Arc::clone(&self.links),
+            );
+        }
     }
 
     /// Hands the questions `project` allowed or blocked for good to the

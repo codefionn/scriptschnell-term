@@ -69,6 +69,11 @@ pub struct ServerConfig {
     /// (see [`crate::vault`]).
     #[serde(default)]
     pub vault: VaultConfig,
+    /// Seconds a commit or tag signature in a client's sandbox waits for
+    /// the client to sign it (see [`crate::sandboxes`]). Default: ten
+    /// minutes.
+    #[serde(default)]
+    pub sign_wait_secs: Option<u64>,
 }
 
 /// `vault` in `server.json`.
@@ -97,6 +102,7 @@ impl Default for ServerConfig {
             web_links_vm_only: false,
             allow_jump: true,
             vault: VaultConfig::default(),
+            sign_wait_secs: None,
         }
     }
 }
@@ -133,6 +139,11 @@ impl ServerConfig {
             Some(0) => None,
             Some(secs) => Some(Duration::from_secs(secs)),
         }
+    }
+
+    /// How long a signature in a sandbox waits for the client.
+    pub fn sign_wait(&self) -> Duration {
+        (self.sign_wait_secs).map_or(crate::sandboxes::DEFAULT_SIGN_WAIT, Duration::from_secs)
     }
 
     pub fn load(paths: &Paths) -> io::Result<Self> {
@@ -238,6 +249,7 @@ impl Server {
             paths.data.join("sandboxes"),
             hidden,
         );
+        sandboxes.set_sign_wait(config.sign_wait());
         Arc::new(Self {
             identity,
             paths,
@@ -503,6 +515,22 @@ struct ConnectionBackend<'a> {
 
 impl Backend for ConnectionBackend<'_> {
     fn open(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
+        // Signing and the SSH agent for a terminal on this host, which the
+        // client asks for among its variables (see `sandboxes/forward.rs`).
+        let forwarded;
+        let spec = if spec.vm.is_empty()
+            && !self.options.storage
+            && spec
+                .vars
+                .iter()
+                .any(|(key, _)| key == crate::sandboxes::FORWARD_VAR)
+            && self.may_run("").is_ok()
+        {
+            forwarded = self.server.sandboxes.forward(&self.client.short_id(), spec);
+            &forwarded
+        } else {
+            spec
+        };
         let special = !spec.shell && spec.vm.is_empty();
         if self.options.storage {
             // Another server's key: its own vault entries, nothing else.

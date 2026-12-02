@@ -315,6 +315,62 @@ its configuration directory or its data directory, where the vault is.
 A server without this channel, such as an older one, leaves the sandbox as before:
 with the server's network and no proxy.
 
+### Signing
+
+Commits and tags that git signs in a sandbox here are signed on the client, with
+the user's own keys, GPG and SSH agents and security key. git runs the bridge as
+`gpg` and `ssh-keygen`, as in sandboxes on the client's machine, and the server's
+proxy hands the request to the client key's clients on
+`cmdterm-remote:sandbox-events` instead of running anything itself. A client that
+signs says so in its first line, `{"hello":{"sign":true}}`. The server then sends
+every signature that waits as one line,
+`{"event":"signing","jobs":[{"id":7,"project":"/srv/app","job":{...}}]}`, and the
+client answers `{"signed":7,"stdout":"...","stderr":"...","code":0}` with the
+output of its `gpg` or `ssh-keygen` in base64. The first answer counts. The app asks
+under its own `cmdterm.git-sign` guard, so the server cannot sign without the user.
+An ssh key file in the server's home directory (`user.signingKey`) is looked for at
+the same place in the client's home.
+
+A signature waits for a client for `sign_wait_secs` in `server.json`, ten minutes
+by default, also while none is connected: the app connects again after its
+connection drops, so a commit made while the client was offline is signed once it is
+back, as long as git still waits. After that, git fails with a message that says so.
+Verifying runs on the server, with its own public keys and allowed signers file.
+
+When only clients that do not sign are connected, such as older apps, the server
+signs with its own `gpg` and `ssh-keygen` after asking, as before.
+
+Terminals on the server's own host, outside sandboxes, ask for the same with
+`CMDTERM_REMOTE_FORWARD=sign` among the variables of their open. The server takes the
+variable out and gives the command `gpg.program` and `gpg.ssh.program` set to the
+bridge through `GIT_CONFIG_COUNT` (a script that runs it when the bridge is this
+executable with a flag), and `CMDTERM_SIGN_PROXY` with the URL of a proxy of the
+client key's own on loopback. That proxy allows no host and hands signatures to the
+key's clients as a sandbox's proxy does. Servers from before pass the variable on and
+change nothing.
+
+### SSH agent
+
+`CMDTERM_REMOTE_FORWARD=agent` (or `sign,agent`) gives a terminal on the host
+`SSH_AUTH_SOCK` naming the client key's filtering agent,
+`$XDG_RUNTIME_DIR/sandboxes-PID/KEY/agent.sock` with mode 0600
+(`src/sandboxes/forward.rs`). It takes two requests of the agent protocol and fails
+every other one, such as adding, removing or locking keys: the list of keys
+(`SSH_AGENTC_REQUEST_IDENTITIES`) and a signature (`SSH_AGENTC_SIGN_REQUEST`). Both go
+to clients that said `{"hello":{"agent":true}}` as
+`{"event":"agent","requests":[{"id":7,"message":"..."}]}` lines, the message in base64
+without its length, and come back as `{"agent":7,"message":"..."}`. The app answers
+from its own SSH agent and asks before each signature
+(`cmdterm_env::ssh_agent::answer_here`).
+
+Without a client the agent answers the list of keys the last client gave, or an empty
+one, and refuses logins at once, so `ssh` falls back to other keys. A signature in a
+namespace (`ssh-keygen -Y sign`) waits `sign_wait_secs` like a commit's. With a
+client, the list waits up to 15 seconds and a login up to two minutes.
+
+VMs on the server get neither: their programs cannot reach the server's loopback or
+sockets.
+
 ### Vault
 
 The vault keeps project secrets, the logins the proxy caught and the secrets of
@@ -528,6 +584,7 @@ For your own images, write the `firecracker` section of `server.json` by hand:
   "web_links_vm_only": true,
   "allow_jump": true,
   "detached_secs": 86400,
+  "sign_wait_secs": 600,
   "firecracker": {
     "binary": "/usr/local/bin/firecracker",
     "kernel": "/var/lib/cmdterm/vmlinux",
@@ -546,6 +603,8 @@ For your own images, write the `firecracker` section of `server.json` by hand:
 ```
 
 `vault.remote` keeps the vault on another server, see [Vault](#vault).
+`sign_wait_secs` is how long a signature in a client's sandbox waits for the client,
+see [Signing](#signing).
 
 `images` maps names to more root filesystems. A new VM whose name is an
 image name, or an image name and a dash, starts from that image, the longest

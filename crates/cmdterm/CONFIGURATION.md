@@ -585,6 +585,13 @@ every project, a project can choose for itself on its Project page (`runtime` in
   run by hand stay inside the sandbox, and so does signing in a command that sets its own
   `GIT_CONFIG_COUNT`. Windows sandboxes and builds without a separate
   `scriptschnell-term-proxy-bridge` program sign inside the sandbox.
+  Sandboxes on a scriptschnell-term server with its own proxy sign on this machine too:
+  the server sends each signature to the app, which asks under `cmdterm.git-sign` and
+  signs with your keys here. An ssh key file in the server's home directory is looked
+  for at the same place in your home. While the app is not connected, git waits for it
+  up to `sign_wait_secs` in the server's `server.json` (ten minutes by default), and
+  the app signs once it connects again. Terminals on such a server outside sandboxes
+  sign here as well while `remote.forward_signing` is on (see Remote machines).
 - `sandbox.intercept_tls`: the proxy also decrypts HTTPS, with a CA that sandboxes trust.
   On by default. Sandboxes trust the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
   `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`,
@@ -714,6 +721,11 @@ every project, a project can choose for itself on its Project page (`runtime` in
   kind of object for one minute, so a rebase that signs many commits asks once, and
   "Always allow in this project" holds for the key. A literal SSH key shows as its type,
   the end of the key and its comment.
+  `cmdterm.ssh-agent` covers the signatures terminals on a scriptschnell-term server
+  ask your SSH agent here for, with `remote.forward_ssh_agent` on: a login with one of
+  your keys, as which user, or an `ssh-keygen -Y sign` signature and its namespace.
+  `ask` names the key by its comment in your agent. The answer holds for that key for
+  one minute.
 
 - `sandbox.change_requests`: `{ "create": "ask", "comment": "ask", "merge": "ask" }`, the
   mode of every forge's guards on pull and merge requests: opening one, commenting on or
@@ -771,6 +783,24 @@ directories.
 
 - `remote.sandbox_extensions`: per machine address, the extensions turned on there, as
   `{"box:7722": ["npm", "cargo"]}`. A machine without an entry gets none.
+- `remote.forward_signing`: default `true`. Terminals on a scriptschnell-term server's
+  own host, outside sandboxes, containers and VMs, sign commits and tags on this
+  machine, with your GPG or SSH keys, after asking under `cmdterm.git-sign`, as
+  sandboxes there do. git there gets `gpg.program` and `gpg.ssh.program` set to the
+  server's proxy bridge through `GIT_CONFIG_COUNT`, and `CMDTERM_SIGN_PROXY` names a
+  proxy of your key's own on the server, which reaches the app. While the app is not
+  connected, git waits up to the server's `sign_wait_secs`. Turn it off to sign with
+  the server's own keys. Servers from before ignore it. It applies to terminals started
+  after the change.
+- `remote.forward_ssh_agent`: default `false`. Those terminals get `SSH_AUTH_SOCK`
+  naming a filtering agent on the server, which reaches your SSH agent here: `ssh`,
+  `git` over SSH and `ssh-keygen -Y sign -U` there use your keys, which never leave
+  this machine. The agent lists your keys and makes signatures after asking under
+  `cmdterm.ssh-agent`; it refuses to add, remove or lock keys. While the app is not
+  connected it lists the keys it last saw, refuses logins at once, and holds
+  `ssh-keygen -Y sign` signatures as long as a commit's. It replaces the server's own
+  `SSH_AUTH_SOCK` in those terminals. On Windows the app reaches the OpenSSH agent's
+  pipe.
 
 A machine shares the repositories in its own `state.json`, the ones its scriptschnell-term
 sidebar lists, and only those on the machine itself. A project the machine stops

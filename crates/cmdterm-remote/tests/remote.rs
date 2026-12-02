@@ -163,6 +163,30 @@ fn direct_exec_carries_output_stderr_cwd_env_and_exit_code() {
     assert_eq!(out.status.code(), Some(7));
 }
 
+/// A terminal on the host that asks for signing and the SSH agent on the
+/// client gets git's signing programs, the signing proxy and an agent
+/// socket in place of the request.
+#[test]
+fn host_commands_get_signing_and_the_agent_they_ask_for() {
+    cmdterm_env::set_proxy_bridge(PathBuf::from("/usr/bin/true"));
+    let s = setup(ServerConfig::default(), "");
+    let out = s.exec(
+        &["--direct", "--env", "CMDTERM_REMOTE_FORWARD=sign,agent"],
+        &[
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s|' \"$CMDTERM_REMOTE_FORWARD\" \"$GIT_CONFIG_KEY_0\" \
+             \"$GIT_CONFIG_COUNT\" \"${CMDTERM_SIGN_PROXY%%:*}\"; test -S \"$SSH_AUTH_SOCK\" && echo socket",
+        ],
+    );
+    assert_eq!(
+        text(&out.stdout),
+        "|gpg.program|2|http|socket\n",
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 /// `--forward` carries connections to a socket on the server back to one
 /// on the client, while the command runs.
 #[test]

@@ -99,7 +99,9 @@ host's network.
   commits and tags with your GPG or SSH key, a security key included. git runs
   `scriptschnell-term-proxy-bridge` as `gpg` and `ssh-keygen`, and the proxy runs your
   own on the host after asking under the `cmdterm.git-sign` guard. PIN and touch prompts
-  show on the host, so gpg-agent needs a graphical pinentry.
+  show on the host, so gpg-agent needs a graphical pinentry. Sandboxes on a
+  scriptschnell-term server send their signatures to the app the same way, and wait for
+  it while your machine is offline.
 - **DNS blocklists**: the shipped `blocklist` extension blocks ad, tracker and malware
   hosts from HaGeZi's DNS blocklist in the sandbox proxy.
 
@@ -134,6 +136,8 @@ the project:
   makes to its config copy back to your host file key by key after asking
 - **Opening URLs** (`cmdterm.open-url`): asks before opening `$BROWSER` / `xdg-open`
   links from a sandbox and forwards localhost OAuth callback ports for 10 minutes
+- **Commit signing** (`cmdterm.git-sign`) and **SSH agent** (`cmdterm.ssh-agent`): ask
+  before your keys sign for a sandbox or a terminal on a remote machine
 
 Manage per-project allow and block rules on **Settings > Project > Allowed / Blocked**,
 and global guard defaults on **Settings > Extensions**.

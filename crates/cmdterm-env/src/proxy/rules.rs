@@ -410,10 +410,18 @@ pub const AGENT_SETTINGS_GUARD: &str = "cmdterm.agent-settings";
 /// and no requests either: the app asks with the link's host in its place.
 pub const OPEN_URL_GUARD: &str = "cmdterm.open-url";
 
+/// The guard for signatures that terminals on a scriptschnell-term server
+/// ask this machine's SSH agent for, through the server's filtering agent
+/// (see `ssh_agent.rs`): a login with one of your keys, or an `ssh-keygen
+/// -Y sign` signature. No hosts and no requests: the app asks with the
+/// key in place of a host.
+pub const SSH_AGENT_GUARD: &str = "cmdterm.ssh-agent";
+
 /// The guards the proxy always has, for the public registries and for
 /// pushes over HTTPS to any host: `git push`, `hg push`, npm, Cargo,
 /// NuGet, PyPI, RubyGems and container registries, the [`OPEN_URL_GUARD`],
-/// the [`GIT_SIGN_GUARD`](crate::GIT_SIGN_GUARD), and on Linux the [`KEYRING_GUARD`] and the [`AGENT_SETTINGS_GUARD`].
+/// the [`GIT_SIGN_GUARD`](crate::GIT_SIGN_GUARD), the [`SSH_AGENT_GUARD`], and on Linux the
+/// [`KEYRING_GUARD`] and the [`AGENT_SETTINGS_GUARD`].
 /// Their ids start with `cmdterm.`, and their mode is
 /// [`GuardMode::Ask`] until the user picks another. Extensions add guards
 /// for other hosts, such as a company registry.
@@ -486,6 +494,12 @@ pub fn builtin_guards() -> Vec<GuardRule> {
         ),
         guard("open-url", "open a link in your browser", &[], &[]),
         guard("git-sign", "sign a commit or tag with your key", &[], &[]),
+        guard(
+            "ssh-agent",
+            "use your SSH key from another machine",
+            &[],
+            &[],
+        ),
         guard(
             "keyring",
             "use a secret from this machine's keyring",

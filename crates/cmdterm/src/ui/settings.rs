@@ -2573,6 +2573,8 @@ impl GuardRow {
             tr.open_url_scope.to_owned()
         } else if guard.id == cmdterm_env::GIT_SIGN_GUARD {
             tr.git_sign_scope.to_owned()
+        } else if guard.id == cmdterm_env::SSH_AGENT_GUARD {
+            tr.ssh_agent_scope.to_owned()
         } else if guard.hosts.iter().any(|h| h == "*") {
             tr.every_host.to_owned()
         } else {

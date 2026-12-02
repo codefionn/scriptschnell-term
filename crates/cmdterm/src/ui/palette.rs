@@ -1937,7 +1937,11 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
     }
     // The scroll bar takes its strip right of the rows while they scroll.
     let width = PALETTE_WIDTH - PAD * 2.0;
-    let row_width = if scrolls { width - SCROLLBAR_ROOM } else { width };
+    let row_width = if scrolls {
+        width - SCROLLBAR_ROOM
+    } else {
+        width
+    };
     let dotted = rows.iter().any(|entry| entry.lane.is_some());
     let mut list = Column::new().width(row_width);
     let mut last = None;

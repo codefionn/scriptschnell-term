@@ -48,6 +48,7 @@ pub mod pty;
 mod sandbox;
 mod seatbelt;
 mod shells;
+pub mod ssh_agent;
 mod trust;
 #[cfg(windows)]
 pub mod win32;
@@ -80,12 +81,13 @@ pub use proxy::proxy_bridge_main;
 pub use proxy::{
     AGENT_SETTINGS_GUARD, Approval, Approvals, Blocking, Blocklist, GIT_SIGN_GUARD, GuardKind,
     GuardMode, GuardRule, KEYRING_GUARD, LinkOpener, OPEN_HOST, OPEN_URL_GUARD, ProxyRules,
-    SandboxProxy, SecretRule, builtin_guards, fake_secret, host_allowed, named_fake_secret,
-    set_built_in_proxy_bridge, set_proxy_bridge, valid_host_pattern, valid_request_pattern,
+    SIGN_PROXY_VAR, SSH_AGENT_GUARD, SandboxProxy, SecretRule, builtin_guards, fake_secret,
+    host_allowed, named_fake_secret, set_built_in_proxy_bridge, set_proxy_bridge,
+    valid_host_pattern, valid_request_pattern,
 };
 pub use proxy::{
     LoginRule, LoginSink, LoginToken, NetworkProxy, PROXY_USER, ProxyToken, Refusal, RefusalLog,
-    login_fake, login_fake_name, remember_named_fake,
+    RemoteSigner, SignJob, SignOutput, login_fake, login_fake_name, remember_named_fake, sign_here,
 };
 pub use sandbox::{SandboxKind, SandboxLaunch, SandboxPolicy, SandboxTarget, set_sandbox_launcher};
 pub use seatbelt::{
