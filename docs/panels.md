@@ -121,7 +121,7 @@ rows.
 
 ## Browser panels and tasks panel
 
-- **Embedded browser panels**: available when built with `--features browser` (embeds
-  Servo). Open URLs from the command palette or by clicking change requests in the rail.
+- **Embedded browser panels**: available in the build from
+  `crates/cmdterm-browser/Cargo.toml` (embeds Servo). Open URLs from the command palette or by clicking change requests in the rail.
 - **Tasks panel**: open with the `tasks` action or the command palette to inspect every
   worktree's panels (shown, hidden, frozen or exited), extension tasks and app threads.

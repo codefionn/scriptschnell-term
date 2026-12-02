@@ -29,8 +29,9 @@ symlink to this directory so Claude Code discovers it too; edit only this file.
 
 When the user asks for a release: move `## [Unreleased]` under a new
 `## [x.y.z] - YYYY-MM-DD` heading with today's date, start a fresh empty
-`## [Unreleased]`, bump `version` in the root `Cargo.toml` and the `cmdterm*`
-entries in `Cargo.lock`, and add the compare and release link refs at the bottom of
+`## [Unreleased]`, bump `version` in the root `Cargo.toml` and in
+`crates/cmdterm-browser/Cargo.toml`, and the `cmdterm*` entries in both `Cargo.lock`
+files, and add the compare and release link refs at the bottom of
 the file. Completion: `cargo pkgid -p cmdterm` reports the new version, and the tag
 the user pushes matches it, because CI compares `v` + the workspace version with the
 tag.

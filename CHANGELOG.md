@@ -15,8 +15,20 @@ All notable changes to scriptschnell-term are in this file. The format is
   shows that project and waits for its repository to load before it creates the
   worktree. An unknown project fails at once with the list of projects.
 
+### Changed
+
+- The app now lays out text with parley 0.13. The build with Servo browser panels
+  moved to its own workspace, `crates/cmdterm-browser`, and stays on parley 0.11,
+  because Servo 0.8 needs an older ICU. Build it with
+  `cargo build --release --manifest-path crates/cmdterm-browser/Cargo.toml`
+  instead of `--features browser`.
+
 ### Fixed
 
+- The app no longer crashes right after it starts when the window is resized before
+  the GPU takes over drawing, as on Hyprland, which tiles a window once it maps.
+  The panic read "range end index ... out of range for slice" in schnellui's
+  `render_soft/surface.rs`.
 - Clearing the log on Windows now empties the log file too, so the cleared entries
   no longer come back at the next start.
 - Windows servers now refuse a `cmdterm-remote:cpu` share or scope request with the

@@ -1,0 +1,128 @@
+# scriptschnell-term with Servo browser panels.
+#
+# Servo 0.8 pins ICU 2.1. schnellui's default text engine, parley 0.13, needs ICU
+# 2.3, and one Cargo.lock holds one ICU 2.x. So the main workspace builds the app
+# on parley 0.13 without Servo, and this workspace, with its own Cargo.lock, builds
+# the same sources (crates/cmdterm) with Servo and schnellui on parley 0.11:
+#
+#   cargo run --release --manifest-path crates/cmdterm-browser/Cargo.toml
+#
+# The package mirrors crates/cmdterm/Cargo.toml plus the browser feature. The test
+# browser_manifest_matches_the_app in crates/cmdterm/src/tests.rs fails when the two
+# drift apart, so change both together.
+
+[package]
+name = "cmdterm"
+description = "GPU-rendered terminal and browser panels organized by VCS project and worktree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "../cmdterm/build.rs"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+path = "../cmdterm/src/lib.rs"
+
+[[bin]]
+name = "scriptschnell-term"
+path = "../cmdterm/src/main.rs"
+
+[features]
+default = ["third-party-extensions", "browser"]
+third-party-extensions = []
+# Servo-rendered browser panels.
+browser = ["dep:schnellui-servo", "dep:url", "dep:rustls"]
+debug-instrumentation = ["schnellui/debug-instrumentation"]
+count-allocations = ["dep:allocation-counter", "schnellui/count-allocations"]
+
+[dependencies]
+allocation-counter = { version = "0.8.1", optional = true }
+base64 = "0.22.1"
+clap = { version = "4.6.7", features = ["derive"] }
+cmdterm-env.workspace = true
+cmdterm-remote.workspace = true
+cmdterm-update.workspace = true
+cmdterm-vt.workspace = true
+getrandom = "0.3.4"
+hayro = "0.8.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+oximond.workspace = true
+pulldown-cmark = { version = "0.13.4", default-features = false }
+resvg = "0.48.1"
+rustls = { version = "0.23.45", optional = true }
+schnellui.workspace = true
+schnellui-icons-md.workspace = true
+schnellui-servo = { workspace = true, optional = true, features = ["servo-engine"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror.workspace = true
+toml = "1.1.8"
+toml_edit = "0.25.17"
+unicode-width = "0.2.2"
+ureq.workspace = true
+url = { version = "2.5.8", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", features = ["process", "stdio", "termios"] }
+signal-hook = "0.3.18"
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2.1"
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.5"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+
+[workspace.dependencies]
+cmdterm-env = { path = "../cmdterm-env" }
+cmdterm-remote = { path = "../cmdterm-remote" }
+cmdterm-update = { path = "../cmdterm-update" }
+cmdterm-vt = { path = "../cmdterm-vt" }
+
+schnellui = { git = "https://github.com/codefionn/schnellui", default-features = false, features = ["parley-0-11"] }
+schnellui-icons-md = { git = "https://github.com/codefionn/schnellui", default-features = false, features = ["parley-0-11"] }
+schnellui-servo = { git = "https://github.com/codefionn/schnellui" }
+oximond = { git = "https://github.com/codefionn/oximond" }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.21"
+ureq = { version = "3.4.2", features = ["json", "platform-verifier"] }
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "debuginfo"

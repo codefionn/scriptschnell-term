@@ -6828,3 +6828,87 @@ fn project_environment_variables_reach_terminals_and_survive_reload() {
             .contains_key(&(crate::project_env::SERVICE.to_owned(), account))
     );
 }
+
+/// crates/cmdterm-browser builds this crate's sources with Servo in a workspace
+/// of its own, so its manifest repeats this one. Every feature and dependency
+/// here has to be the same there, at the version of this workspace.
+#[test]
+fn browser_manifest_matches_the_app() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read =
+        |path: &Path| -> toml::Table { std::fs::read_to_string(path).unwrap().parse().unwrap() };
+    let app = read(&dir.join("Cargo.toml"));
+    let browser = read(&dir.join("../cmdterm-browser/Cargo.toml"));
+    let root = read(&dir.join("../../Cargo.toml"));
+    for key in ["version", "edition", "rust-version", "license"] {
+        assert_eq!(
+            browser["workspace"]["package"][key], root["workspace"]["package"][key],
+            "workspace.package.{key} of crates/cmdterm-browser"
+        );
+    }
+    for (name, value) in app["features"].as_table().unwrap() {
+        // The browser build turns its browser feature on by default.
+        let mut value = value.clone();
+        if name == "default" {
+            value.as_array_mut().unwrap().push("browser".into());
+        }
+        assert_eq!(
+            browser["features"].get(name),
+            Some(&value),
+            "feature {name} of crates/cmdterm-browser"
+        );
+    }
+    let mut tables = vec![
+        (
+            "dependencies".to_owned(),
+            &app["dependencies"],
+            &browser["dependencies"],
+        ),
+        (
+            "build-dependencies".to_owned(),
+            &app["build-dependencies"],
+            &browser["build-dependencies"],
+        ),
+        (
+            "dev-dependencies".to_owned(),
+            &app["dev-dependencies"],
+            &browser["dev-dependencies"],
+        ),
+    ];
+    for (target, table) in app["target"].as_table().unwrap() {
+        tables.push((
+            format!("target.{target}.dependencies"),
+            &table["dependencies"],
+            &browser["target"][target]["dependencies"],
+        ));
+    }
+    let workspace =
+        |table: &toml::Table, name: &str| table["workspace"]["dependencies"].get(name).cloned();
+    for (section, ours, theirs) in tables {
+        for (name, value) in ours.as_table().unwrap() {
+            assert_eq!(
+                theirs.get(name),
+                Some(value),
+                "{section}.{name} of crates/cmdterm-browser"
+            );
+            // Registry versions of inherited dependencies match as well; path,
+            // git and schnellui's text engine differ on purpose.
+            if value.get("workspace").is_some()
+                && let Some(root_entry) = workspace(&root, name)
+                && let Some(version) = root_entry
+                    .as_str()
+                    .or_else(|| root_entry.get("version")?.as_str())
+            {
+                let browser_entry = workspace(&browser, name).unwrap();
+                let browser_version = browser_entry
+                    .as_str()
+                    .or_else(|| browser_entry.get("version")?.as_str());
+                assert_eq!(
+                    browser_version,
+                    Some(version),
+                    "workspace.dependencies.{name} of crates/cmdterm-browser"
+                );
+            }
+        }
+    }
+}

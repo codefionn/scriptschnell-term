@@ -14,7 +14,7 @@ Built on [SchnellUI](https://github.com/codefionn/schnellui), `cmdterm-vt`,
 
 ```sh
 cargo run --release -p cmdterm -- ~/src/myrepo devbox:/srv/service
-cargo run --release -p cmdterm --features browser       # with Servo browser panels
+cargo run --release --manifest-path crates/cmdterm-browser/Cargo.toml  # with Servo browser panels
 cargo build --release -p cmdterm --no-default-features  # shipped extensions only
 ```
 
@@ -28,6 +28,10 @@ nix develop  # toolchain from rust-toolchain.toml, libraries, git, hg and bwrap 
 
 The flake also has `overlays.default`, which adds `pkgs.scriptschnell-term`. It builds
 without the Servo browser panels.
+
+The build with browser panels is its own workspace in `crates/cmdterm-browser`, with
+its own `Cargo.lock`. Servo 0.8 pins ICU 2.1, and the text engine of the default build,
+parley 0.13, needs ICU 2.3. The browser build compiles the same sources on parley 0.11.
 
 Pass one or more locations to open on startup: a local path, `host:/path` or
 `ssh://[user@]host[:port]/path`, `cmdterm://host[:port]/path`, `vm://name/path`, or a

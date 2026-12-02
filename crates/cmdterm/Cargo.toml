@@ -16,8 +16,10 @@ default = ["third-party-extensions"]
 # directory's `extensions/`, and changes agents make through the control
 # socket. Without it only the shipped extensions load, as shipped.
 third-party-extensions = []
-# Servo-rendered browser panels. Off by default: Servo adds a long first build.
-browser = ["dep:schnellui-servo", "dep:url", "dep:rustls"]
+# Servo-rendered browser panels are the `browser` feature of
+# crates/cmdterm-browser/Cargo.toml, which builds these sources in a workspace of
+# its own: Servo needs ICU 2.1, this workspace's parley 0.13 ICU 2.3. A change to
+# this manifest goes into that one too.
 # SchnellUI's debug server, for driving a headless instance from an agent.
 debug-instrumentation = ["schnellui/debug-instrumentation"]
 # Allocation budget tests: cargo test -p cmdterm --features count-allocations
@@ -38,10 +40,8 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 oximond.workspace = true
 pulldown-cmark = { version = "0.13.4", default-features = false }
 resvg = "0.48.1"
-rustls = { version = "0.23.45", optional = true }
 schnellui.workspace = true
 schnellui-icons-md.workspace = true
-schnellui-servo = { workspace = true, optional = true, features = ["servo-engine"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
@@ -50,7 +50,6 @@ toml = "1.1.8"
 toml_edit = "0.25.17"
 unicode-width = "0.2.2"
 ureq.workspace = true
-url = { version = "2.5.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `scriptschnell-term fix` relays the agent's PTY to the user's terminal.

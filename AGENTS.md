@@ -88,8 +88,13 @@ to skip it.
 
 To drive a live instance, build with `--features debug-instrumentation` and run with
 `SCHNELLUI_HEADLESS_WINDOWED=1`; `../schnellui/docs/debugging/DEBUG_INSTRUMENTATION.md`
-covers the endpoint. The `browser` feature embeds Servo; its first build takes tens of
-minutes, so leave it off unless you work on browser panels.
+covers the endpoint. Servo browser panels build from `crates/cmdterm-browser/Cargo.toml`
+(`--manifest-path`), a workspace of its own with its own `Cargo.lock`: Servo 0.8 pins
+ICU 2.1, and schnellui's default parley 0.13 needs ICU 2.3. It compiles
+`crates/cmdterm`'s sources with the `browser` feature and schnellui on parley 0.11. A
+change to `crates/cmdterm/Cargo.toml` goes into its manifest too, which
+`browser_manifest_matches_the_app` checks. Its first build takes tens of minutes, so
+leave it alone unless you work on browser panels.
 
 ## Conventions
 

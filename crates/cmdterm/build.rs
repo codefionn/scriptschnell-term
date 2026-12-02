@@ -33,13 +33,17 @@ struct Crate {
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let workspace = manifest_dir.join("../..");
-    println!(
-        "cargo:rerun-if-changed={}",
-        workspace.join("Cargo.lock").display()
-    );
+    // crates/cmdterm-browser, which builds these sources with Servo, has a
+    // Cargo.lock of its own; crates/cmdterm uses the workspace's.
+    let lock = [
+        manifest_dir.join("Cargo.lock"),
+        manifest_dir.join("../../Cargo.lock"),
+    ]
+    .into_iter()
+    .find(|path| path.exists())
+    .unwrap_or_else(|| manifest_dir.join("../../Cargo.lock"));
+    println!("cargo:rerun-if-changed={}", lock.display());
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=build.rs");
 
     let mut texts = Vec::new();
     let crates = third_party(&manifest_dir, &mut texts).unwrap_or_else(|err| {
@@ -166,6 +170,11 @@ fn third_party(manifest_dir: &Path, texts: &mut Vec<String>) -> Result<Vec<Crate
         let Some(package) = packages.get(id) else {
             continue;
         };
+        // Path packages are this repository's own crates, which are not
+        // members of the crates/cmdterm-browser workspace.
+        if package["source"].is_null() {
+            continue;
+        }
         let text = |key: &str| package[key].as_str().unwrap_or_default().to_owned();
         let mut files = Vec::new();
         if let Some(dir) = package["manifest_path"]

@@ -8,6 +8,9 @@ members = [
     "crates/cmdterm-vt",
     "crates/cmdterm",
 ]
+# Servo 0.8 pins ICU 2.1 and parley 0.13 needs ICU 2.3, which one Cargo.lock
+# cannot hold, so the app with browser panels has its own workspace there.
+exclude = ["crates/cmdterm-browser"]
 
 [workspace.package]
 edition = "2024"
@@ -22,10 +25,11 @@ cmdterm-update = { path = "crates/cmdterm-update" }
 cmdterm-vt = { path = "crates/cmdterm-vt" }
 
 # GitHub dependencies (override locally with Cargo [patch] when hacking on schnellui).
+# Without Servo, so schnellui runs its default parley 0.13. The build with Servo
+# browser panels is its own workspace in crates/cmdterm-browser.
 schnellui = { git = "https://github.com/codefionn/schnellui" }
 schnellui-widgets = { git = "https://github.com/codefionn/schnellui" }
 schnellui-icons-md = { git = "https://github.com/codefionn/schnellui" }
-schnellui-servo = { git = "https://github.com/codefionn/schnellui" }
 oximond = { git = "https://github.com/codefionn/oximond" }
 
 rustix = { version = "1.1.5", features = ["fs", "process", "pty", "stdio", "termios"] }
@@ -43,6 +47,9 @@ unicode-segmentation = "=1.13.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+# crates/cmdterm's sources check the browser feature, which only the
+# crates/cmdterm-browser manifest declares.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("browser"))'] }
 
 [workspace.lints.clippy]
 all = "warn"
