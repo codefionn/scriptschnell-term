@@ -539,10 +539,12 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     }
     for (address, key) in &files.known_hosts {
         let open = ws.clone();
+        let session = ws.clone();
         let forget = ws.clone();
         let fuse = ws.clone();
         let location = format!("cmdterm://{address}/~/");
         let target = address.clone();
+        let session_target = address.clone();
         let fused = address.clone();
         let mut subtitle = key.fingerprint();
         if ws.fused_unreachable(address) {
@@ -566,12 +568,17 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
                         .on_click(move || open.open_project_at(&location)),
                 ),
                 Box::new(
+                    button((tr.session_on)(address), tr.session)
+                        .width(BUTTON_WIDTH)
+                        .on_click(move || session.open_session_on(&session_target)),
+                ),
+                Box::new(
                     quiet_button((tr.forget_named)(address), tr.forget)
                         .width(BUTTON_WIDTH)
                         .on_click(move || forget.forget_machine(&target)),
                 ),
             ],
-            BUTTON_WIDTH * 2.0 + 44.0,
+            BUTTON_WIDTH * 3.0 + 44.0,
         ));
     }
     let connect = ws.clone();

@@ -1070,6 +1070,10 @@ pub struct Strings {
     pub add: &'static str,
     pub open: &'static str,
     pub open_on: fn(&str) -> String,
+    /// The button on a trusted machine's row that opens a temporary global
+    /// session in its home directory.
+    pub session: &'static str,
+    pub session_on: fn(&str) -> String,
     pub forget: &'static str,
     pub forget_named: fn(&str) -> String,
     /// The switch on a trusted machine's row that shows its projects in the
@@ -2611,6 +2615,8 @@ pub static EN: Strings = Strings {
     add: "Add",
     open: "Open",
     open_on: |name| format!("Open a project on {name}"),
+    session: "Session",
+    session_on: |name| format!("Open a temporary global session on {name}"),
     forget: "Forget",
     forget_named: |name| format!("Forget {name}"),
     fuse_named: |name| format!("Show projects of {name}"),
@@ -3992,6 +3998,8 @@ pub static DE: Strings = Strings {
     add: "Hinzufügen",
     open: "Öffnen",
     open_on: |name| format!("Projekt auf {name} öffnen"),
+    session: "Sitzung",
+    session_on: |name| format!("Temporäre globale Sitzung auf {name} öffnen"),
     forget: "Vergessen",
     forget_named: |name| format!("{name} vergessen"),
     fuse_named: |name| format!("Projekte von {name} zeigen"),

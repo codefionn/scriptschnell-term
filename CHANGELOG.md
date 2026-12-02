@@ -8,6 +8,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Session on a trusted machine's row under Remote machines opens a temporary global
+  session in that machine's home directory, without typing its `cmdterm://` location.
 - Agents can start worktrees and agents in another of the app's projects:
   `control worktree` and `control agents` take `--project NAME` (a name, main worktree
   root or id), and `POST /v1/worktrees` and `/v1/agents` take `"project"`. The dialog

@@ -1224,7 +1224,9 @@ app quits, but never reaches `state.json`. Opening the same project for good kee
 A global session is a folder without a repository, by default a machine's home
 directory, for work on the machine itself: dotfiles, installed tools, system settings.
 Open one with "New global session…" or `--global`. It takes a folder, `host:` for the
-home on an SSH host, or any location the project input takes. Its terminals run on the
+home on an SSH host, or any location the project input takes. Session on a machine's row
+under Remote machines opens one in that machine's home (`cmdterm://host:port/~`); the
+machine has to allow your key its shell. Its terminals run on the
 host, since a sandbox may only write the worktree; "Run terminals in a sandbox" in the palette
 changes that like for any worktree. Each machine and folder has one global session.
 

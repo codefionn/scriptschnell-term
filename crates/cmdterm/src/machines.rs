@@ -716,6 +716,16 @@ impl Workspace {
         self.set_palette_query(location);
     }
 
+    /// Opens a temporary global session in the home directory of the
+    /// trusted machine at `address`, as the palette's New global session
+    /// does for `cmdterm://address/~`. Its terminals run on that machine's
+    /// host, so a key the machine allows only VMs gets its refusal as a
+    /// notice.
+    pub fn open_session_on(&self, address: &str) {
+        self.close_settings();
+        self.open_global_session(&format!("cmdterm://{address}/~"));
+    }
+
     /// Where a repository can be cloned to: this machine, its VMs (built
     /// images start one on first use) and the remote machines it trusts.
     pub fn clone_targets(&self) -> Vec<CloneTarget> {
@@ -1798,6 +1808,27 @@ mod tests {
         );
         server.stop_serving();
         assert!(server.serving_on().is_none());
+    }
+
+    #[test]
+    fn a_machine_row_opens_a_global_session_in_its_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace(dir.path());
+        ws.open_settings();
+        // Nothing listens on port 1, so the session fails after it was asked for.
+        ws.open_session_on("127.0.0.1:1");
+        assert!(!ws.settings_is_open());
+        assert_eq!(
+            ws.borrow().pending_projects,
+            ["cmdterm://127.0.0.1:1/~".to_owned()]
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ws.borrow().pending_projects.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            ws.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ws.borrow().state.projects.is_empty());
     }
 
     #[test]
