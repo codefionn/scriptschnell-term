@@ -27,6 +27,8 @@
 
 pub mod client;
 pub mod exec;
+#[cfg(unix)]
+pub mod guest;
 pub mod handshake;
 pub mod image;
 pub mod jump;

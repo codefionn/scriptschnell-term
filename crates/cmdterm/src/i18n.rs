@@ -1023,6 +1023,23 @@ pub struct Strings {
     pub your_key: &'static str,
     /// The accessible name of this machine's key fingerprint.
     pub your_key_named: fn(&str) -> String,
+    /// The fetched key of a machine to trust, by address and fingerprint.
+    pub server_key_named: fn(&str, &str) -> String,
+    /// The fingerprint line of an allowed key or a trusted machine.
+    pub key_fingerprint_named: fn(&str, &str) -> String,
+    /// Palette entries for each trusted remote machine.
+    pub palette_open_on: fn(&str) -> String,
+    pub palette_add_machine: &'static str,
+    /// The project prompt's folders on another machine.
+    pub folders_loading: &'static str,
+    pub folder_named: fn(&str) -> String,
+    pub folders_failed: fn(&str) -> String,
+    pub folders_in: fn(&str, &str) -> String,
+    pub folders_none: &'static str,
+    pub folders_none_match: &'static str,
+    pub trust_machine: &'static str,
+    pub trust_machine_named: fn(&str) -> String,
+    pub palette_session_on: fn(&str) -> String,
     pub copy_key_short: &'static str,
     pub key_copied: &'static str,
     pub serve_machine: &'static str,
@@ -1074,6 +1091,11 @@ pub struct Strings {
     pub key_own_settings: &'static str,
     pub known_machines: &'static str,
     pub no_known_machines: &'static str,
+    pub keys_on_machines: &'static str,
+    pub forward_signing: &'static str,
+    pub forward_signing_note: &'static str,
+    pub forward_ssh_agent: &'static str,
+    pub forward_ssh_agent_note: &'static str,
     pub machine_address: &'static str,
     pub add_machine: &'static str,
     pub add: &'static str,
@@ -1101,6 +1123,69 @@ pub struct Strings {
     pub key_changed: fn(&str) -> String,
     pub connect_failed: fn(&str) -> String,
     pub remote_note: &'static str,
+    /// Why a remote machine refused or failed a connection, in words, from
+    /// [`crate::machines::Trouble`].
+    pub remote_untrusted: fn(&str) -> String,
+    pub remote_changed: fn(&str) -> String,
+    pub remote_refused: fn(&str, &str) -> String,
+    pub remote_offline: fn(&str, &str) -> String,
+    /// Under a remote project in the rail and on a trusted machine's row.
+    pub machine_offline: fn(&str) -> String,
+    /// Why a machine did not answer, for the common reasons.
+    pub reason_refused: &'static str,
+    pub reason_timed_out: &'static str,
+    pub reason_unknown_host: &'static str,
+    pub reason_unreachable: &'static str,
+    pub machine_not_trusted: &'static str,
+    pub machine_key_changed: &'static str,
+    pub machine_refused: &'static str,
+    pub machine_checking: &'static str,
+    pub machine_online: &'static str,
+    /// Beside the switch on a trusted machine's row.
+    pub show_projects: &'static str,
+    /// A notification card about a remote machine.
+    pub machine_notice_title: &'static str,
+    pub open_machine_settings: fn(&str) -> String,
+    /// A location in the sidebar that waits for its machine.
+    pub waiting_hint: fn(&str) -> String,
+    pub waiting_remove: &'static str,
+    pub waiting_title: &'static str,
+    /// Beside "Show its projects in the sidebar" while it is on.
+    pub shares_none: &'static str,
+    pub shares_projects: fn(usize) -> String,
+    pub shares_asking: &'static str,
+    pub waiting_untrusted: &'static str,
+    pub waiting_message: &'static str,
+    pub waiting_on: fn(&str, &str) -> String,
+    /// A trusted machine's row while its check finds trouble.
+    pub check_again: &'static str,
+    pub check_again_named: fn(&str) -> String,
+    pub forget_confirm: &'static str,
+    pub copy_key_for: fn(&str) -> String,
+    pub remove_confirm: &'static str,
+    pub remove_confirm_named: fn(&str) -> String,
+    pub remove_key_note: &'static str,
+    pub forget_confirm_named: fn(&str) -> String,
+    pub forget_confirm_note: fn(&str) -> String,
+    pub changed_help: &'static str,
+    pub key_now: &'static str,
+    pub key_now_named: fn(&str, &str) -> String,
+    pub refused_help: &'static str,
+    pub reason_dropped: &'static str,
+    pub remote_busy: fn(&str) -> String,
+    pub machine_busy: &'static str,
+    /// Under "Machines you connect to": setting up a machine without the app.
+    pub headless_hint: &'static str,
+    /// The first line of a remote sandbox's log while its server is asked.
+    pub sandbox_asking_proxy: fn(&str) -> String,
+    /// Accessible names of the tab strip and the rail's Projects and Agents tabs.
+    pub tab_strip: &'static str,
+    pub sidebar_sections: &'static str,
+    /// On a trusted machine's row while a project waits to open there.
+    pub try_again: &'static str,
+    pub try_again_named: fn(&str) -> String,
+    /// The heading over serving this machine and the keys it allows.
+    pub connections_here: &'static str,
     pub section_vpn: &'static str,
     pub vpn_scan: &'static str,
     pub vpn_scan_again: &'static str,
@@ -1354,6 +1439,12 @@ pub struct Strings {
     pub project_base_hint: &'static str,
     pub project_base_note: &'static str,
     pub project_base_set: &'static str,
+    /// Accessible names that tell apart the Project page's Set buttons and
+    /// value fields.
+    pub base_set_name: &'static str,
+    pub secret_add_name: &'static str,
+    pub secret_value_name: &'static str,
+    pub env_value_name: &'static str,
     pub project_env: &'static str,
     pub project_env_note_keyring: &'static str,
     pub project_env_note_plain: &'static str,
@@ -1377,6 +1468,14 @@ pub struct Strings {
     pub no_project_folders: &'static str,
     pub add_readable: &'static str,
     pub project_remote_note: &'static str,
+    pub project_server_note: &'static str,
+    pub project_remote_path: &'static str,
+    pub project_server_path: &'static str,
+    pub project_path_not_absolute: &'static str,
+    pub project_path_absolute_only: &'static str,
+    pub project_folder_unused_relative: &'static str,
+    pub project_folder_unused_home: &'static str,
+    pub project_folder_unused_network: &'static str,
     pub project_not_sandboxed: &'static str,
     /// The Sandboxing page's note under where new worktrees run.
     pub default_runtime_note: &'static str,
@@ -1603,7 +1702,7 @@ fn keywords_de(section: SettingsSection) -> &'static str {
             "Agenten-Integrationen, Hooks aktualisieren, Steuer-Socket, CPU | claude codex gemini antigravity agy installieren Prozessor Kerne nice Limit"
         }
         SettingsSection::Remote => {
-            "Schlüssel-Fingerabdruck, Andere Maschinen verbinden lassen, Erlaubte Schlüssel, Maschinen, mit denen du dich verbindest | ssh server port koppeln"
+            "Schlüssel-Fingerabdruck, Andere Rechner verbinden lassen, Erlaubte Schlüssel, Rechner, mit denen du dich verbindest | ssh server port koppeln maschine"
         }
         SettingsSection::Vpn => "Tailscale, NetBird, Nebula | vpn peers netzwerk",
         SettingsSection::Vms => "Virtuelle Maschinen, VM-Images | firecracker",
@@ -2278,7 +2377,7 @@ pub static EN: Strings = Strings {
     forget_project: |name| format!("Forget project {name}"),
     open_temporary_ask: "Open project temporarily…",
     global_session_ask: "New global session…",
-    prompt_global_session: "Folder, host:, or ssh://host/path (leave empty for home directory)",
+    prompt_global_session: "Folder, host:, ssh://host/path or cmdterm://host/~ (empty for your home)",
     global_session: "Global session",
     temporary: "temporary",
     keep_session: |name| format!("Keep session {name}"),
@@ -2591,6 +2690,19 @@ pub static EN: Strings = Strings {
     this_machine: "This machine",
     your_key: "Your key fingerprint",
     your_key_named: |fingerprint| format!("Your key {fingerprint}"),
+    server_key_named: |address, fingerprint| format!("Key of {address} {fingerprint}"),
+    key_fingerprint_named: |name, fingerprint| format!("Key fingerprint of {name} {fingerprint}"),
+    palette_open_on: |address| format!("Open project on remote machine {address}…"),
+    palette_add_machine: "Add remote machine…",
+    folders_loading: "Listing folders…",
+    folder_named: |name| format!("Folder {name}"),
+    folders_failed: |why| format!("Cannot list its folders: {why}"),
+    folders_in: |machine, path| format!("{machine} · {path}"),
+    folders_none: "No folders here. Type . for hidden ones.",
+    folders_none_match: "No folder starts like that.",
+    trust_machine: "Trust…",
+    trust_machine_named: |address| format!("Compare the key of {address} and trust it"),
+    palette_session_on: |address| format!("Global session on remote machine {address}"),
     copy_key_short: "Copy key",
     key_copied: "public key copied",
     serve_machine: "Let other machines connect",
@@ -2602,11 +2714,11 @@ pub static EN: Strings = Strings {
     serve_failed: |error| format!("could not serve this machine: {error}"),
     offer_host: "Offer this machine's shell",
     offer_host_note: "Default for new keys. When off, clients can only access VMs.",
-    offer_host_no_vms: "Keep enabled until VMs are set up.",
+    offer_host_no_vms: "Off: connecting machines get only VMs, no shell here. Keep it on until VMs are set up.",
     share_projects: "Share this machine's projects",
     share_projects_note: "Default for new keys. Connected clients display shared projects in their sidebar.",
-    web_links_vm_only: "Restrict linked web servers to VMs only",
-    web_links_vm_only_note: "When enabled, linked web servers can access VMs only, not this machine's shell.",
+    web_links_vm_only: "Browsers get VMs only",
+    web_links_vm_only_note: "A scriptschnell-term-web server this machine is linked to opens terminals for phones and browsers. On: those terminals run only in VMs, never in this machine's shell.",
     allowed_keys: "Keys allowed to connect",
     settings_results: "PAGES THAT MATCH",
     allowed_keys_not_serving: "Enable \"Let other machines connect\" to accept incoming connections.",
@@ -2630,6 +2742,11 @@ pub static EN: Strings = Strings {
     key_own_settings: "Own settings",
     known_machines: "Machines you connect to",
     no_known_machines: "No trusted machines yet",
+    keys_on_machines: "Your keys on those machines",
+    forward_signing: "Sign commits on this machine",
+    forward_signing_note: "Terminals on those machines and in their VMs sign commits and tags with your keys here, after asking. Off: they sign with the machine's own keys. Applies to terminals started afterwards.",
+    forward_ssh_agent: "Use your SSH agent there",
+    forward_ssh_agent_note: "Terminals on those machines and in their VMs get an agent that asks here before each login or signature with your keys. The keys never leave this machine. Applies to terminals started afterwards.",
     machine_address: "Machine address, host or host:port",
     add_machine: "Add machine",
     add: "Add",
@@ -2644,7 +2761,7 @@ pub static EN: Strings = Strings {
     fetching_key: |address| format!("Fetching key from {address}…"),
     compare_key: |address| {
         format!(
-            "{address} has this key. Compare it with scriptschnell-term-remote keygen on that machine."
+            "{address} has this key. Compare it with \"Your key fingerprint\" in Remote machines on that machine, or with the host key that scriptschnell-term-remote serve printed there, then trust it."
         )
     },
     trust: "Trust",
@@ -2660,6 +2777,85 @@ pub static EN: Strings = Strings {
     },
     connect_failed: |error| format!("Could not connect: {error}"),
     remote_note: "The other machine must allow your key, too.",
+    remote_untrusted: |address| {
+        format!("{address} is not trusted yet. Compare its key in Remote machines and trust it")
+    },
+    remote_changed: |address| {
+        format!("The key of {address} changed. Someone may be intercepting the connection")
+    },
+    remote_refused: |address, reason| {
+        if reason.is_empty() {
+            format!(
+                "{address} does not allow your key yet. Copy your key in Remote machines and allow it there"
+            )
+        } else {
+            format!(
+                "{address} does not allow your key ({reason}). Copy your key in Remote machines and allow it there"
+            )
+        }
+    },
+    remote_offline: |address, reason| format!("{address} is offline: {reason}"),
+    machine_offline: |reason| format!("Offline: {reason}"),
+    reason_refused: "nothing answers on its port",
+    reason_timed_out: "no answer in time",
+    reason_unknown_host: "unknown host name",
+    reason_unreachable: "no route to it",
+    machine_not_trusted: "Not trusted yet",
+    machine_key_changed: "Key changed, not connecting",
+    machine_refused: "Does not allow your key yet",
+    machine_checking: "Checking…",
+    machine_online: "Connected",
+    show_projects: "Show its projects in the sidebar",
+    machine_notice_title: "Remote machine",
+    open_machine_settings: |address| format!("Open Remote machines for {address}"),
+    waiting_hint: |input| format!("{input} opens once its machine lets you in. Click to try now."),
+    waiting_remove: "Stop waiting",
+    waiting_title: "Waiting for another machine",
+    headless_hint: "On a server without the app, run scriptschnell-term-remote serve, allow your copied key there with scriptschnell-term-remote authorize, then add the server here.",
+    sandbox_asking_proxy: |address| {
+        format!("scriptschnell-term: asking {address} for this sandbox's proxy")
+    },
+    shares_none: "It shares no projects yet. Turn on \"Share this machine's projects\" on that machine.",
+    shares_projects: |count| {
+        if count == 1 {
+            "It shares 1 project".to_owned()
+        } else {
+            format!("It shares {count} projects")
+        }
+    },
+    shares_asking: "Asking it for its projects…",
+    waiting_untrusted: "Not trusted. A project of yours is on it.",
+    waiting_message: "These open by themselves once their machine lets you in; the app keeps checking.",
+    waiting_on: |name, address| format!("{name} on {address}"),
+    check_again: "Check again",
+    check_again_named: |address| format!("Check {address} again"),
+    forget_confirm: "Really forget?",
+    copy_key_for: |address| format!("Copy your key to allow it on {address}"),
+    remove_confirm: "Really remove?",
+    remove_confirm_named: |name| format!("Really remove {name}?"),
+    remove_key_note: "Its machine can no longer connect until you allow the key again. Click again to remove it.",
+    forget_confirm_named: |address| format!("Really forget {address}?"),
+    forget_confirm_note: |address| {
+        format!(
+            "Projects on {address} stop connecting until you trust it again. Click again to forget it."
+        )
+    },
+    changed_help: "If the machine got a new key on purpose, forget it: the app fetches the new key for you to compare and trust. If not, someone may be intercepting the connection.",
+    key_now: "It shows this key now instead:",
+    key_now_named: |address, fingerprint| format!("Key {address} shows now {fingerprint}"),
+    refused_help: "Allow your key there: on its Remote machines page under \"Connections to this machine\", or, on a server without the app, with scriptschnell-term-remote authorize and the key Copy key copies.",
+    reason_dropped: "it hung up during login, maybe after too many tries",
+    remote_busy: |address| {
+        format!(
+            "{address} is busy: it turns this machine away for up to a minute after too many tries. The app tries again by itself"
+        )
+    },
+    machine_busy: "Busy: too many tries from here. The app tries again within a minute",
+    tab_strip: "Tabs",
+    sidebar_sections: "Sidebar sections",
+    try_again: "Try again",
+    try_again_named: |address| format!("Open the project on {address} again"),
+    connections_here: "Connections to this machine",
     section_vpn: "VPN networks",
     vpn_scan: "Scan for VPN peers again",
     vpn_scan_again: "Scan again",
@@ -2780,7 +2976,7 @@ pub static EN: Strings = Strings {
     remote_sandbox_update_failed: |server, error| {
         format!("{server} kept the old sandbox rules: {error}")
     },
-    remote_secrets: "Secrets on this machine",
+    remote_secrets: "Secrets on the server",
     remote_secrets_note: "The server keeps them and gives this project's sandboxes fakes that its proxy swaps for the real values on the hosts you name. You can replace or delete a secret here, but never read it back.",
     remote_secrets_loading: "Asking the server…",
     remote_secrets_none: "No secrets yet",
@@ -2791,7 +2987,7 @@ pub static EN: Strings = Strings {
     remote_secret_hosts: "Hosts, such as api.example.com",
     remote_secret_add: "Set",
     remote_secret_invalid: "A secret needs a name, a value and at least one host. A variable takes letters, digits and _.",
-    remote_extensions: "Extensions in this machine's sandboxes",
+    remote_extensions: "Extensions in the server's sandboxes",
     remote_extensions_note: "The server's proxy applies the rules of the extensions you turn on here: their hosts, guards and secrets. Only extensions made for servers are listed.",
     remote_extensions_none: "No installed extension is made for servers",
     remote_secrets_failed: |error| format!("The server did not answer: {error}"),
@@ -2934,11 +3130,15 @@ pub static EN: Strings = Strings {
     project_base_hint: "Leave empty to auto-detect (origin/HEAD, main, master, or trunk)",
     project_base_note: "Default branch or revision for code reviews. Leave empty to auto-detect (origin/HEAD, main, master, or trunk; default for Mercurial; trunk() for jj).",
     project_base_set: "Set",
+    base_set_name: "Set reference branch",
+    secret_add_name: "Set secret",
+    secret_value_name: "Secret value",
+    env_value_name: "Variable value",
     project_env: "Environment variables",
     project_env_note_keyring: "Set for newly started terminals in this project, including sandboxed terminals. Values are stored encrypted in the system keyring and never written to state.json.",
     project_env_note_plain: "Set for newly started terminals in this project, including sandboxed terminals. No system keyring is available here, so values are stored in state.json (readable only by your user).",
     project_env_note_temporary: "Set for newly started terminals in this temporary session. Values stay in memory until the app closes.",
-    project_env_remote_note: "This project is on another machine. Terminals there receive variables on the remote command line, which other users on this machine can inspect.",
+    project_env_remote_note: "This project is on another machine. Terminals there receive variables on the remote command line, which other users of that machine can inspect.",
     project_env_name: "Variable name",
     project_env_value: "Value",
     project_env_add: "Save",
@@ -2957,6 +3157,14 @@ pub static EN: Strings = Strings {
     no_project_folders: "None yet",
     add_readable: "Add as read-only",
     project_remote_note: "This project is on another machine. Only absolute paths apply there.",
+    project_server_note: "This project is on a remote machine, and these folders are too. ~/ means the home directory there. The server leaves out folders that are missing there, hold a hidden path, or hold its own keys and vault.",
+    project_remote_path: "Absolute path on that machine",
+    project_server_path: "Path on that machine, ~/ allowed",
+    project_path_not_absolute: "Use an absolute path or one that starts with ~/.",
+    project_path_absolute_only: "That machine takes absolute paths only, such as /srv/data.",
+    project_folder_unused_relative: "Not used: neither absolute nor under ~/",
+    project_folder_unused_home: "Not used: that machine takes absolute paths only",
+    project_folder_unused_network: "Not used while sandboxes have no network: the server resolves ~/ for its proxy",
     project_not_sandboxed: "This worktree is not using a sandbox, so these folder rules do not apply.",
     default_runtime_note: "Where the terminals of a worktree run when the app opens it for the first time. A project can choose for itself on its settings page, and the palette changes it for one worktree.",
     project_runtime_note: "Replaces the default from Sandboxing for this project's worktrees and moves the ones it knows. A devcontainer applies only to worktrees with a devcontainer.json; the others use the default.",
@@ -3104,11 +3312,11 @@ pub static DE: Strings = Strings {
         "terminal" => "Öffnet Terminals und sendet Eingaben an sie",
         "browser" => "Öffnet Browser-Bereiche",
         "worktree" => "Wechselt den aktiven Worktree",
-        "copy" => "Kopiert Dateien in Devcontainer, VMs und entfernte Maschinen",
+        "copy" => "Kopiert Dateien in Devcontainer, VMs und entfernte Rechner",
         "run" => "Führt Befehle in der Umgebung eines Worktrees aus",
         "trust" => "Fügt Zertifikate zum Vertrauensspeicher einer Umgebung hinzu",
         "sandbox" => "Ändert den Netzwerk- und Dateizugriff von Sandboxes",
-        "secrets" => "Liest und speichert Geheimnisse im Schlüsselbund dieser Maschine",
+        "secrets" => "Liest und speichert Geheimnisse im Schlüsselbund dieses Rechners",
         "guards" => "Fängt Sandbox-Anfragen wie Pushes ab, bis du sie freigibst",
         "network" => "Sendet HTTP-Anfragen und lädt Sperrlisten herunter",
         "agents" => "Registriert Agenten-Werkzeuge und eigene Coding-Agenten",
@@ -3118,8 +3326,8 @@ pub static DE: Strings = Strings {
         "storage" => "Speichert Erweiterungsdaten global in der App",
         "project_storage" => "Speichert Erweiterungsdaten pro Projekt",
         "filesystem" => "Liest und schreibt Dateien außerhalb des eigenen Ordners",
-        "process" => "Startet Programme auf dieser Maschine",
-        "env" => "Liest die Umgebungsvariablen dieser Maschine",
+        "process" => "Startet Programme auf diesem Rechner",
+        "env" => "Liest die Umgebungsvariablen dieses Rechners",
         _ => "",
     },
     builtin_page: "Eingebaute Regeln",
@@ -3410,7 +3618,7 @@ pub static DE: Strings = Strings {
     explore_open_history: "Verlauf ansehen",
     status_open_history: "Branch-Verlauf anzeigen",
     status_open_files: "Worktree-Dateien durchsuchen",
-    status_open_machines: "Maschineneinstellungen öffnen",
+    status_open_machines: "Rechnereinstellungen öffnen",
     explore_open_review: "Änderungen prüfen",
     explore_review_against: "Änderungen gegen einen Branch prüfen",
     explore_pick: "Links einen Eintrag auswählen. Mit v zwischen Verlauf, Review und Merge-Request wechseln.",
@@ -3664,7 +3872,7 @@ pub static DE: Strings = Strings {
     forget_project: |name| format!("Projekt {name} vergessen"),
     open_temporary_ask: "Projekt vorübergehend öffnen…",
     global_session_ask: "Neue globale Sitzung…",
-    prompt_global_session: "Ordner, host: oder ssh://host/pfad (leer für Home-Verzeichnis)",
+    prompt_global_session: "Ordner, host:, ssh://host/pfad oder cmdterm://host/~ (leer für dein Home)",
     global_session: "Globale Sitzung",
     temporary: "vorübergehend",
     keep_session: |name| format!("Sitzung {name} behalten"),
@@ -3985,22 +4193,37 @@ pub static DE: Strings = Strings {
     this_machine: "Dieser Rechner",
     your_key: "Fingerabdruck deines Schlüssels",
     your_key_named: |fingerprint| format!("Dein Schlüssel {fingerprint}"),
+    server_key_named: |address, fingerprint| format!("Schlüssel von {address} {fingerprint}"),
+    key_fingerprint_named: |name, fingerprint| {
+        format!("Schlüssel-Fingerabdruck von {name} {fingerprint}")
+    },
+    palette_open_on: |address| format!("Projekt auf entferntem Rechner {address} öffnen…"),
+    palette_add_machine: "Entfernten Rechner hinzufügen…",
+    folders_loading: "Ordner werden gelistet…",
+    folder_named: |name| format!("Ordner {name}"),
+    folders_failed: |why| format!("Ordner nicht lesbar: {why}"),
+    folders_in: |machine, path| format!("{machine} · {path}"),
+    folders_none: "Hier sind keine Ordner. Tippe . für verborgene.",
+    folders_none_match: "Kein Ordner beginnt so.",
+    trust_machine: "Vertrauen…",
+    trust_machine_named: |address| format!("Schlüssel von {address} vergleichen und ihm vertrauen"),
+    palette_session_on: |address| format!("Globale Sitzung auf entferntem Rechner {address}"),
     copy_key_short: "Schlüssel kopieren",
     key_copied: "Öffentlicher Schlüssel kopiert",
     serve_machine: "Andere Rechner verbinden lassen",
     when_machines_connect: "Zugriff verbundener Rechner",
-    pairing_steps: "Um zwei Rechner zu koppeln, kopiere deinen Schlüssel und lasse ihn auf dem anderen Rechner zu, dann füge den Rechner unter \"Rechner, mit denen du dich verbindest\" hinzu. Für den Zugriff in die andere Richtung dort dasselbe tun.",
+    pairing_steps: "Um zwei Rechner zu koppeln, kopiere deinen Schlüssel und lasse ihn auf dem anderen Rechner zu, dann füge den Rechner unter „Rechner, mit denen du dich verbindest“ hinzu. Für den Zugriff in die andere Richtung mach dort dasselbe.",
     serve_on: |address| format!("Wenn aktiv, erreichen andere Rechner diesen unter {address}"),
     serving_on: |address| format!("Bereit auf {address}"),
     any_address: |port| format!("Port {port} auf allen Netzwerkschnittstellen"),
     serve_failed: |error| format!("Rechner konnte nicht freigegeben werden: {error}"),
     offer_host: "Shell dieses Rechners anbieten",
     offer_host_note: "Standard für neue Schlüssel. Wenn aus, sind nur VMs erreichbar.",
-    offer_host_no_vms: "Aktiviert lassen, bis VMs eingerichtet sind.",
+    offer_host_no_vms: "Aus: verbundene Rechner bekommen nur VMs, keine Shell hier. Lass es an, bis VMs eingerichtet sind.",
     share_projects: "Projekte dieses Rechners teilen",
     share_projects_note: "Standard für neue Schlüssel. Verbundene Clients zeigen geteilte Projekte in ihrer Seitenleiste.",
-    web_links_vm_only: "Verknüpfte Webserver auf VMs beschränken",
-    web_links_vm_only_note: "Wenn aktiv, erreichen verknüpfte Webserver nur VMs, nicht die Shell dieses Rechners.",
+    web_links_vm_only: "Browser bekommen nur VMs",
+    web_links_vm_only_note: "Ein scriptschnell-term-web-Server, mit dem dieser Rechner verknüpft ist, öffnet Terminals für Handys und Browser. An: Diese Terminals laufen nur in VMs, nie in der Shell dieses Rechners.",
     allowed_keys: "Zugelassene Schlüssel",
     settings_results: "PASSENDE SEITEN",
     allowed_keys_not_serving: "Aktiviere „Andere Rechner verbinden lassen“, um eingehende Verbindungen anzunehmen.",
@@ -4024,7 +4247,12 @@ pub static DE: Strings = Strings {
     key_own_settings: "Eigene Einstellungen",
     known_machines: "Rechner, mit denen du dich verbindest",
     no_known_machines: "Noch keine vertrauten Rechner",
-    machine_address: "Adresse des Rechners, host oder host:port",
+    keys_on_machines: "Deine Schlüssel auf diesen Rechnern",
+    forward_signing: "Commits auf diesem Rechner signieren",
+    forward_signing_note: "Terminals auf diesen Rechnern und in ihren VMs signieren Commits und Tags mit deinen Schlüsseln hier, nachdem gefragt wurde. Aus: Sie signieren mit den Schlüsseln des Rechners. Gilt für danach gestartete Terminals.",
+    forward_ssh_agent: "Deinen SSH-Agenten dort nutzen",
+    forward_ssh_agent_note: "Terminals auf diesen Rechnern und in ihren VMs bekommen einen Agenten, der hier vor jeder Anmeldung oder Signatur mit deinen Schlüsseln fragt. Die Schlüssel verlassen diesen Rechner nie. Gilt für danach gestartete Terminals.",
+    machine_address: "Adresse des Rechners, Host oder Host:Port",
     add_machine: "Rechner hinzufügen",
     add: "Hinzufügen",
     open: "Öffnen",
@@ -4038,7 +4266,7 @@ pub static DE: Strings = Strings {
     fetching_key: |address| format!("Schlüssel von {address} wird abgerufen…"),
     compare_key: |address| {
         format!(
-            "{address} hat diesen Schlüssel. Vergleiche ihn mit scriptschnell-term-remote keygen auf dem Rechner."
+            "{address} hat diesen Schlüssel. Vergleiche ihn mit „Fingerabdruck deines Schlüssels“ unter Entfernte Rechner auf dem Rechner oder mit dem Host-Schlüssel, den scriptschnell-term-remote serve dort ausgab, und vertraue ihm dann."
         )
     },
     trust: "Vertrauen",
@@ -4054,6 +4282,95 @@ pub static DE: Strings = Strings {
     },
     connect_failed: |error| format!("Verbindung fehlgeschlagen: {error}"),
     remote_note: "Der andere Rechner muss deinen Schlüssel auch zulassen.",
+    remote_untrusted: |address| {
+        format!(
+            "{address} ist noch nicht vertraut. Vergleiche seinen Schlüssel unter Entfernte Rechner und vertraue ihm"
+        )
+    },
+    remote_changed: |address| {
+        format!(
+            "Der Schlüssel von {address} hat sich geändert. Jemand könnte die Verbindung abfangen"
+        )
+    },
+    remote_refused: |address, reason| {
+        if reason.is_empty() {
+            format!(
+                "{address} lässt deinen Schlüssel noch nicht zu. Kopiere ihn unter Entfernte Rechner und lass ihn dort zu"
+            )
+        } else {
+            format!(
+                "{address} lässt deinen Schlüssel nicht zu ({reason}). Kopiere ihn unter Entfernte Rechner und lass ihn dort zu"
+            )
+        }
+    },
+    remote_offline: |address, reason| format!("{address} ist nicht erreichbar: {reason}"),
+    machine_offline: |reason| format!("Nicht erreichbar: {reason}"),
+    reason_refused: "Port antwortet nicht",
+    reason_timed_out: "keine Antwort in der Zeit",
+    reason_unknown_host: "unbekannter Hostname",
+    reason_unreachable: "kein Weg dorthin",
+    machine_not_trusted: "Noch nicht vertraut",
+    machine_key_changed: "Schlüssel geändert, keine Verbindung",
+    machine_refused: "Lässt deinen Schlüssel noch nicht zu",
+    machine_checking: "Wird geprüft…",
+    machine_online: "Verbunden",
+    show_projects: "Seine Projekte in der Seitenleiste zeigen",
+    machine_notice_title: "Entfernter Rechner",
+    open_machine_settings: |address| format!("Entfernte Rechner für {address} öffnen"),
+    waiting_hint: |input| {
+        format!(
+            "{input} öffnet sich, sobald sein Rechner dich hereinlässt. Klicke, um es jetzt zu versuchen."
+        )
+    },
+    waiting_remove: "Nicht mehr warten",
+    waiting_title: "Warten auf einen anderen Rechner",
+    headless_hint: "Auf einem Server ohne die App: Starte dort scriptschnell-term-remote serve, lasse deinen kopierten Schlüssel mit scriptschnell-term-remote authorize zu und füge den Server dann hier hinzu.",
+    sandbox_asking_proxy: |address| {
+        format!("scriptschnell-term: frage {address} nach dem Proxy dieser Sandbox")
+    },
+    shares_none: "Er teilt noch keine Projekte. Schalte dort „Projekte dieses Rechners teilen“ ein.",
+    shares_projects: |count| {
+        if count == 1 {
+            "Er teilt 1 Projekt".to_owned()
+        } else {
+            format!("Er teilt {count} Projekte")
+        }
+    },
+    shares_asking: "Er wird nach seinen Projekten gefragt…",
+    waiting_untrusted: "Nicht vertraut. Ein Projekt von dir liegt darauf.",
+    waiting_message: "Sie öffnen sich von selbst, sobald ihr Rechner dich hereinlässt; die App prüft weiter.",
+    waiting_on: |name, address| format!("{name} auf {address}"),
+    check_again: "Erneut prüfen",
+    check_again_named: |address| format!("{address} erneut prüfen"),
+    forget_confirm: "Wirklich vergessen?",
+    copy_key_for: |address| format!("Deinen Schlüssel kopieren, um ihn auf {address} zuzulassen"),
+    remove_confirm: "Wirklich entfernen?",
+    remove_confirm_named: |name| format!("{name} wirklich entfernen?"),
+    remove_key_note: "Sein Rechner kann sich nicht mehr verbinden, bis du den Schlüssel wieder zulässt. Klicke erneut, um ihn zu entfernen.",
+    forget_confirm_named: |address| format!("{address} wirklich vergessen?"),
+    forget_confirm_note: |address| {
+        format!(
+            "Projekte auf {address} verbinden sich nicht mehr, bis du ihm wieder vertraust. Klicke erneut, um ihn zu vergessen."
+        )
+    },
+    changed_help: "Hat der Rechner absichtlich einen neuen Schlüssel, vergiss ihn: Die App holt den neuen Schlüssel, damit du ihn vergleichst und ihm vertraust. Wenn nicht, hört vielleicht jemand die Verbindung ab.",
+    key_now: "Er zeigt jetzt stattdessen diesen Schlüssel:",
+    key_now_named: |address, fingerprint| {
+        format!("Schlüssel, den {address} jetzt zeigt, {fingerprint}")
+    },
+    refused_help: "Lass deinen Schlüssel dort zu: unter Entfernte Rechner bei „Verbindungen zu diesem Rechner“, oder auf einem Server ohne die App mit scriptschnell-term-remote authorize und dem Schlüssel, den „Schlüssel kopieren“ kopiert.",
+    reason_dropped: "er hat bei der Anmeldung aufgelegt, vielleicht nach zu vielen Versuchen",
+    remote_busy: |address| {
+        format!(
+            "{address} ist ausgelastet: Er weist diesen Rechner nach zu vielen Versuchen bis zu eine Minute ab. Die App versucht es selbst erneut"
+        )
+    },
+    machine_busy: "Ausgelastet: zu viele Versuche von hier. Die App versucht es innerhalb einer Minute erneut",
+    tab_strip: "Tabs",
+    sidebar_sections: "Bereiche der Seitenleiste",
+    try_again: "Erneut versuchen",
+    try_again_named: |address| format!("Das Projekt auf {address} erneut öffnen"),
+    connections_here: "Verbindungen zu diesem Rechner",
     section_vpn: "VPN-Netze",
     vpn_scan: "Erneut nach VPN-Rechnern suchen",
     vpn_scan_again: "Neu suchen",
@@ -4168,13 +4485,13 @@ pub static DE: Strings = Strings {
     sidecar_ready: |name| format!("Sidecar {name} ist bereit"),
     sidecar_failed: |error| format!("Sidecar fehlgeschlagen: {error}"),
     remote_sandbox_failed: |server, error| {
-        format!("{server} hat keinen Proxy für Sandboxen, sie behalten sein ganzes Netz: {error}")
+        format!("{server} hat keinen Proxy für Sandboxes, sie behalten sein ganzes Netz: {error}")
     },
     remote_sandbox_update_failed: |server, error| {
         format!("{server} behält die alten Sandbox-Regeln: {error}")
     },
-    remote_secrets: "Geheimnisse auf dieser Maschine",
-    remote_secrets_note: "Der Server bewahrt sie auf und gibt den Sandboxen dieses Projekts Platzhalter, die sein Proxy bei den genannten Hosts gegen die echten Werte tauscht. Hier lässt sich ein Geheimnis ersetzen oder löschen, aber nie wieder lesen.",
+    remote_secrets: "Geheimnisse auf dem Server",
+    remote_secrets_note: "Der Server bewahrt sie auf und gibt den Sandboxes dieses Projekts Platzhalter, die sein Proxy bei den genannten Hosts gegen die echten Werte tauscht. Hier lässt sich ein Geheimnis ersetzen oder löschen, aber nie wieder lesen.",
     remote_secrets_loading: "Der Server wird gefragt…",
     remote_secrets_none: "Noch keine Geheimnisse",
     remote_secrets_refresh: "Aktualisieren",
@@ -4184,7 +4501,7 @@ pub static DE: Strings = Strings {
     remote_secret_hosts: "Hosts, etwa api.example.com",
     remote_secret_add: "Setzen",
     remote_secret_invalid: "Ein Geheimnis braucht einen Namen, einen Wert und mindestens einen Host. Eine Variable besteht aus Buchstaben, Ziffern und _.",
-    remote_extensions: "Erweiterungen in den Sandboxen dieser Maschine",
+    remote_extensions: "Erweiterungen in den Sandboxes des Servers",
     remote_extensions_note: "Der Proxy des Servers wendet die Regeln der hier eingeschalteten Erweiterungen an: ihre Hosts, Wächter und Geheimnisse. Nur Erweiterungen für Server stehen hier.",
     remote_extensions_none: "Keine installierte Erweiterung ist für Server gemacht",
     remote_secrets_failed: |error| format!("Der Server hat nicht geantwortet: {error}"),
@@ -4224,7 +4541,7 @@ pub static DE: Strings = Strings {
     setup_agents_intro: "Ausgewählte Agenten erhalten Hooks, um ihren Status an scriptschnell-term zu melden, sowie einen Skill zur Bedienung der App. Abwählen entfernt beides.",
     settings_group_app: "ALLGEMEIN",
     settings_group_integrations: "INTEGRATIONEN",
-    settings_group_machines: "MASCHINEN",
+    settings_group_machines: "RECHNER",
     settings_group_sandbox: "SANDBOX",
     settings_group_about: "ÜBER",
     section_changelog: "Änderungen",
@@ -4317,9 +4634,9 @@ pub static DE: Strings = Strings {
     project_launches: "Agenten dürfen Worktrees ohne Nachfrage öffnen",
     section_project_allowed: "Erlaubt",
     section_project_blocked: "Blockiert",
-    project_allowed_note: "Anfragen aus den Sandboxen dieses Projekts, die ohne Nachfrage durchgehen. \"In diesem Projekt immer erlauben\" im Freigabedialog fügt sie hier hinzu.",
-    project_blocked_note: "Anfragen aus den Sandboxen dieses Projekts, die ohne Nachfrage abgelehnt werden. \"In diesem Projekt immer blockieren\" im Freigabedialog fügt sie hier hinzu.",
-    project_answers_remote_note: "Nur Sandboxen von Projekten auf dieser Maschine verwenden diese Einträge.",
+    project_allowed_note: "Anfragen aus den Sandboxes dieses Projekts, die ohne Nachfrage durchgehen. \"In diesem Projekt immer erlauben\" im Freigabedialog fügt sie hier hinzu.",
+    project_blocked_note: "Anfragen aus den Sandboxes dieses Projekts, die ohne Nachfrage abgelehnt werden. \"In diesem Projekt immer blockieren\" im Freigabedialog fügt sie hier hinzu.",
+    project_answers_remote_note: "Nur Sandboxes von Projekten auf diesem Rechner verwenden diese Einträge.",
     project_answer_to_blocked: "Stattdessen blockieren",
     project_answer_to_allowed: "Stattdessen erlauben",
     project_answer_add_heading: "Eintrag hinzufügen",
@@ -4331,11 +4648,15 @@ pub static DE: Strings = Strings {
     project_base_hint: "Leer für automatische Erkennung (origin/HEAD, main, master oder trunk)",
     project_base_note: "Standard-Branch oder Revision für Code-Reviews. Leer für automatische Erkennung (origin/HEAD, main, master oder trunk; default für Mercurial; trunk() für jj).",
     project_base_set: "Setzen",
+    base_set_name: "Referenzzweig setzen",
+    secret_add_name: "Geheimnis setzen",
+    secret_value_name: "Wert des Geheimnisses",
+    env_value_name: "Wert der Variable",
     project_env: "Umgebungsvariablen",
     project_env_note_keyring: "Gilt für neu gestartete Terminals in diesem Projekt, auch in Sandboxes. Werte werden verschlüsselt im System-Schlüsselbund gespeichert und nicht in state.json geschrieben.",
     project_env_note_plain: "Gilt für neu gestartete Terminals in diesem Projekt, auch in Sandboxes. Kein System-Schlüsselbund verfügbar, daher werden Werte in state.json gespeichert (nur für deinen Benutzer lesbar).",
     project_env_note_temporary: "Gilt für neu gestartete Terminals in dieser temporären Sitzung. Werte bleiben nur bis zum Beenden im Speicher.",
-    project_env_remote_note: "Dieses Projekt liegt auf einem anderen Rechner. Terminals dort erhalten Variablen über die Kommandozeile, die andere Benutzer auf diesem Rechner einsehen können.",
+    project_env_remote_note: "Dieses Projekt liegt auf einem anderen Rechner. Terminals dort erhalten Variablen über die Kommandozeile, die andere Benutzer jenes Rechners einsehen können.",
     project_env_name: "Variablenname",
     project_env_value: "Wert",
     project_env_add: "Speichern",
@@ -4354,6 +4675,14 @@ pub static DE: Strings = Strings {
     no_project_folders: "Noch keine",
     add_readable: "Als nur lesbar hinzufügen",
     project_remote_note: "Dieses Projekt liegt auf einem anderen Rechner. Dort gelten nur absolute Pfade.",
+    project_server_note: "Dieses Projekt liegt auf einem entfernten Rechner, und diese Ordner auch. ~/ meint dort das Home-Verzeichnis. Der Server lässt Ordner aus, die dort fehlen, einen verborgenen Pfad enthalten oder seine Schlüssel und seinen Tresor enthalten.",
+    project_remote_path: "Absoluter Pfad auf dem anderen Rechner",
+    project_server_path: "Pfad auf dem anderen Rechner, ~/ erlaubt",
+    project_path_not_absolute: "Nutze einen absoluten Pfad oder einen, der mit ~/ beginnt.",
+    project_path_absolute_only: "Jener Rechner nimmt nur absolute Pfade, etwa /srv/data.",
+    project_folder_unused_relative: "Nicht verwendet: weder absolut noch unter ~/",
+    project_folder_unused_home: "Nicht verwendet: jener Rechner nimmt nur absolute Pfade",
+    project_folder_unused_network: "Nicht verwendet, solange Sandboxes kein Netzwerk haben: der Server löst ~/ für seinen Proxy auf",
     project_not_sandboxed: "Dieser Worktree läuft nicht in einer Sandbox, daher gelten diese Ordnerregeln nicht.",
     default_runtime_note: "Wo die Terminals eines Worktrees laufen, wenn die App ihn zum ersten Mal öffnet. Ein Projekt kann das auf seiner Einstellungsseite selbst festlegen, und die Palette ändert es für einen einzelnen Worktree.",
     project_runtime_note: "Ersetzt für die Worktrees dieses Projekts den Standard aus Sandboxing und verschiebt die bekannten. Ein Devcontainer gilt nur für Worktrees mit einer devcontainer.json; die anderen nutzen den Standard.",

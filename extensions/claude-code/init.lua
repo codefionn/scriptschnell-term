@@ -39,7 +39,9 @@ local function exists(path)
   return false
 end
 
-local function set_up(worktree)
+-- `tell` says what it copies: the command does, the automatic copy on
+-- environment_ready stays quiet unless it fails.
+local function set_up(worktree, tell)
   if not exists(source) then
     term.notify("claude-code: no ~/.claude to copy", "warning")
     return
@@ -65,12 +67,14 @@ local function set_up(worktree)
       worktree = worktree,
     }
   end
-  term.notify("claude-code: copying " .. copied .. " entries of ~/.claude")
+  if tell then
+    term.notify("claude-code: copying " .. copied .. " entries of ~/.claude")
+  end
 end
 
 term.on("environment_ready", function(e)
   if config.kinds[e.kind] then
-    set_up(e.worktree)
+    set_up(e.worktree, false)
   end
 end)
 
@@ -90,6 +94,6 @@ term.command{
       )
       return
     end
-    set_up(ctx.worktree)
+    set_up(ctx.worktree, true)
   end,
 }

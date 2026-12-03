@@ -63,6 +63,12 @@ impl Manager {
 pub enum Topic {
     /// A status bar notice.
     Notice(String),
+    /// A status bar notice about the remote machine at `address`, with a
+    /// way to its row under Remote machines.
+    Machine {
+        address: String,
+        text: String,
+    },
     /// An agent integration that an older version installed, or that was
     /// edited since.
     IntegrationOutdated {
@@ -113,6 +119,10 @@ impl Topic {
     /// check result replaces the older one.
     fn same_subject(&self, other: &Topic) -> bool {
         match (self, other) {
+            // The newest word about a machine replaces the older ones.
+            (Topic::Machine { address, .. }, Topic::Machine { address: other, .. }) => {
+                address == other
+            }
             (
                 Topic::IntegrationOutdated { agent, env },
                 Topic::IntegrationOutdated {
@@ -186,7 +196,7 @@ impl List {
         if self.dismissed.contains(&topic) {
             return;
         }
-        if let Topic::Notice(_) = topic {
+        if matches!(topic, Topic::Notice(_) | Topic::Machine { .. }) {
             // A repeated notice moves to the top with its new time.
             self.items.retain(|item| item.topic != topic);
         } else if self.items.iter().any(|item| item.topic == topic) {

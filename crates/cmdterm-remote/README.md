@@ -96,7 +96,10 @@ The accept loops of `serve` and of cmdterm-web's link port cap connections
 (`MAX_CONNECTIONS`/`MAX_LINKS`) and, before any handshake work is spent on
 a socket, limit each peer address to 8 connection attempts per minute
 (`src/rate.rs`), so unauthenticated callers cannot keep the ML-DSA
-signatures busy. IPv6 addresses count per /64. A connection that logs in
+signatures busy. `serve` answers a connection over the limit with a short
+busy frame instead of its hello, and the client reports that the server turns
+the address away for up to a minute; the server logs the first such refusal
+of each minute. IPv6 addresses count per /64. A connection that logs in
 with an authorized key gives its attempt back, so `exec --direct` can run
 any number of commands. `serve` gives a client 15 seconds for the whole
 handshake, however slowly it sends, and reads each handshake message only
@@ -287,8 +290,12 @@ starts the first terminal of a project. It sends the project's root, the allowed
 blocked hosts, guards and blocklists, the login rules of its agents and of the
 extensions turned on for this server, and the secrets of those extensions. The server
 then runs one filtering proxy per client key and project, in
-`$XDG_RUNTIME_DIR/sandboxes-PID/`, and answers with what the sandbox needs: the
+`$XDG_RUNTIME_DIR/sandboxes-PID-N/`, and answers with what the sandbox needs: the
 proxy's address, the bridge command, variables, paths and the paths it hides. The
+project's own writable and read-only folders arrive as the app's Project page lists
+them; the server reads `~/` as its home directory and leaves out folders that are
+missing, hold a hidden path, or lie in or hold its keys, configuration or data
+directories. The
 sandbox reaches the proxy through the bridge, as sandboxes on the app's own machine
 do, so it gets no other network.
 
@@ -353,7 +360,7 @@ change nothing.
 
 `CMDTERM_REMOTE_FORWARD=agent` (or `sign,agent`) gives a terminal on the host
 `SSH_AUTH_SOCK` naming the client key's filtering agent,
-`$XDG_RUNTIME_DIR/sandboxes-PID/KEY/agent.sock` with mode 0600
+`$XDG_RUNTIME_DIR/sandboxes-PID-N/KEY/agent.sock` with mode 0600
 (`src/sandboxes/forward.rs`). It takes two requests of the agent protocol and fails
 every other one, such as adding, removing or locking keys: the list of keys
 (`SSH_AGENTC_REQUEST_IDENTITIES`) and a signature (`SSH_AGENTC_SIGN_REQUEST`). Both go
@@ -368,8 +375,24 @@ one, and refuses logins at once, so `ssh` falls back to other keys. A signature 
 namespace (`ssh-keygen -Y sign`) waits `sign_wait_secs` like a commit's. With a
 client, the list waits up to 15 seconds and a login up to two minutes.
 
-VMs on the server get neither: their programs cannot reach the server's loopback or
-sockets.
+### Signing and the SSH agent in VMs
+
+A VM's programs cannot reach the server's loopback or sockets, so the forwards go
+through the VM's vsock device (`src/guest.rs`). An open with `?vm=` and
+`CMDTERM_REMOTE_FORWARD` starts the key's signing proxy and agent as for the host,
+and reaches the guest agent with `CMDTERM_GUEST_FORWARD=sign,agent` (what started)
+and `CMDTERM_SIGN_PROXY` in place of the request. Once the VM is up, the server
+listens on `vsock.sock_7724` and `vsock.sock_7725` in the VM's directory, where
+Firecracker connects the guest's vsock connections to the host's ports 7724 and 7725,
+and carries them to the proxy and the agent.
+
+The guest agent starts, once, a loopback port that it carries to port 7724 and an
+agent socket (mode 0600, in its own temporary directory) that it carries to port
+7725. The command gets `gpg.program` and `gpg.ssh.program` set to a script that runs
+the guest agent as the proxy bridge, through the dynamic loader the image brings when
+it runs that way, `CMDTERM_SIGN_PROXY` with the loopback port in place of the
+server's, and `SSH_AUTH_SOCK`. A guest agent from before passes the variables on and
+nothing changes. Local VMs (`vmd`) get neither.
 
 ### Vault
 
@@ -461,8 +484,12 @@ docker run -d --name box -p 7722:7722 -v box-home:/home/cmdterm \
   ghcr.io/codefionn/scriptschnell-term-remote
 docker exec box scriptschnell-term-remote authorize 'cmdterm-hybrid-v1 AAAA... me@laptop'
 docker logs box                             # the host key's fingerprint
-scriptschnell-term-remote trust server:7722 --fingerprint SHA3-256:...
+scriptschnell-term-remote trust server:7722 --fingerprint 'SHA3-256: abcd efgh ...'
 ```
+
+`serve`, `keygen`, `authorize` and `trust` print fingerprints in blocks of
+four, as the app's Remote machines page shows them. `--fingerprint` takes them
+with or without the spaces.
 
 The app's terminals reach the image as on any remote machine, with sessions,
 the control socket (`curl` is in the image for the agents' helper) and

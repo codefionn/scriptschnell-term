@@ -154,6 +154,8 @@ pub enum Reply {
     DiscoverFailed {
         input: String,
         message: String,
+        /// The input asked for a global session, not a project.
+        global: bool,
     },
     /// The absolute folder of the global session asked for with `input`.
     GlobalOpened {
@@ -267,10 +269,15 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
                             Err(error) => send(Reply::DiscoverFailed {
                                 input,
                                 message: error.to_string(),
+                                global: false,
                             }),
                         }
                     }
-                    Err(message) => send(Reply::DiscoverFailed { input, message }),
+                    Err(message) => send(Reply::DiscoverFailed {
+                        input,
+                        message,
+                        global: false,
+                    }),
                 }
                 None
             }
@@ -290,6 +297,7 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
                     Err(error) => send(Reply::DiscoverFailed {
                         input,
                         message: error.to_string(),
+                        global: false,
                     }),
                 }
                 None
@@ -317,6 +325,7 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
                             Err(error) => Reply::DiscoverFailed {
                                 input,
                                 message: error.to_string(),
+                                global: false,
                             },
                         };
                         if replies.send(reply).is_ok() {
@@ -331,6 +340,7 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
                     Err(error) => Reply::DiscoverFailed {
                         input,
                         message: error.to_string(),
+                        global: true,
                     },
                 });
                 None

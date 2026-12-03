@@ -89,6 +89,9 @@ const TAB_CHAR: f32 = 6.6;
 /// icons.
 const MIN_TITLE_CHARS: usize = 6;
 
+/// Most characters a tab title shows, however much room the strip has.
+const LONGEST_TITLE_CHARS: usize = 56;
+
 /// Characters an icon tab beside the shown one gets when the strip has room
 /// left: enough for a short name and its number, as "cmdter… (6)".
 const NEIGHBOR_TITLE_CHARS: usize = 11;
@@ -142,12 +145,19 @@ fn fit_tabs(room: f32, count: usize, lengths: impl Iterator<Item = usize>) -> Fi
             + count as f32 * TAB_CHROME
     };
     let longest = lengths.iter().copied().max().unwrap_or(0);
-    if count == 0 || width(longest) <= room {
+    // A title as long as a remote shell's `user@host:/long/path` is cut
+    // even on an empty strip: the estimate per character drifts over that
+    // many, and the end of the path says more than its middle.
+    let cap = longest.min(LONGEST_TITLE_CHARS);
+    if count == 0 || (cap == longest && width(longest) <= room) {
         return Fit::Whole;
+    }
+    if width(cap) <= room {
+        return Fit::Cut(cap);
     }
     // The most characters every title may keep: the widths grow with it,
     // so a binary search finds the largest that fits.
-    let (mut fits, mut over) = (0, longest);
+    let (mut fits, mut over) = (0, cap);
     while over - fits > 1 {
         let mid = (fits + over) / 2;
         if width(mid) <= room {
@@ -483,7 +493,11 @@ pub fn tabs(ws: &Workspace, width: f32) -> impl View + use<> {
         };
         // A cut strip keeps the shown tab's title whole when the others can
         // give it the room and still read.
+        let active_long = lengths
+            .get(live.active)
+            .is_some_and(|&length| length > LONGEST_TITLE_CHARS);
         let (fit, active_whole) = match fit {
+            Fit::Cut(_) if active_long => (fit, false),
             Fit::Cut(_) => match cut_around(room, &lengths, live.active) {
                 Some(others) => (Fit::Cut(others), true),
                 None => (fit, false),
@@ -817,7 +831,7 @@ pub fn tabs(ws: &Workspace, width: f32) -> impl View + use<> {
         ));
         strip = strip.child(super::rail::bell(ws));
     }
-    let mut strip = strip.child(bar);
+    let mut strip = strip.child(super::Named(tr.tab_strip.into(), bar));
     let hidden = hidden_before + hidden_after;
     if hidden > 0 {
         strip = strip.child(more(hidden));
@@ -1104,6 +1118,11 @@ mod short_title_tests {
     fn titles_shorten_alike_only_when_the_strip_is_full() {
         use super::Fit;
         assert_eq!(fit_tabs(1000.0, 3, [10, 12, 8].into_iter()), Fit::Whole);
+        // A remote shell's `user@host:/long/path` is cut on an empty strip.
+        assert_eq!(
+            fit_tabs(1000.0, 1, [110].into_iter()),
+            Fit::Cut(super::LONGEST_TITLE_CHARS)
+        );
         let Fit::Cut(budget) = fit_tabs(800.0, 6, [14; 6].into_iter()) else {
             panic!("six long tabs in 800 px should cut their titles");
         };

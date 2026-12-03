@@ -223,6 +223,28 @@ impl RemoteClient {
     }
 }
 
+/// The app's language ("en" or "de") for the lines the remote client
+/// writes into a terminal, such as why it reconnects. Empty until the app
+/// sets it: a client run by hand speaks English.
+static CLIENT_LANGUAGE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
+
+/// The variable that hands [`set_client_language`]'s language to the remote
+/// client. Its presence also tells the client that the app runs it.
+pub const CLIENT_LANGUAGE_VAR: &str = "CMDTERM_REMOTE_UI_LANGUAGE";
+
+/// Sets the language the remote client speaks in terminals started from now on.
+pub fn set_client_language(language: &'static str) {
+    *CLIENT_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = language;
+}
+
+/// Passes [`set_client_language`]'s language to a remote client's terminal.
+fn pass_client_language(builder: &mut pty::CommandBuilder) {
+    let language = *CLIENT_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if !language.is_empty() {
+        builder.env(CLIENT_LANGUAGE_VAR, language);
+    }
+}
+
 /// The remote client: what [`set_remote_client`] set, otherwise
 /// [`RemoteClient::discover`].
 pub fn remote_client() -> &'static RemoteClient {
@@ -493,6 +515,7 @@ impl Environment {
             // Windows.
             Self::Remote(_) | Self::Vm(_) => {
                 let mut builder = pty::CommandBuilder::new(&remote_client().program);
+                pass_client_language(&mut builder);
                 builder.args(client_args(self).unwrap_or_default());
                 builder.args(["--pty", "--shell"]);
                 if let Some(session) = session {
@@ -993,6 +1016,7 @@ impl EnvCommand {
             }
             Environment::Remote(_) | Environment::Vm(_) => {
                 let mut builder = pty::CommandBuilder::new(&remote_client().program);
+                pass_client_language(&mut builder);
                 builder.args(self.remote_client_args(true));
                 builder.env("TERM", "xterm-256color");
                 builder

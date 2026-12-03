@@ -9,6 +9,7 @@
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,6 +23,7 @@ use crate::link::{self, Link};
 use crate::mux::{self, Backend};
 use crate::projects;
 use crate::proto::OpenSpec;
+use crate::sandboxes::GUEST_FORWARD_VAR;
 use crate::session::{END_PROGRAM, LIST_PROGRAM, Sessions};
 use crate::vm::{FirecrackerConfig, VmChannel, VmManager};
 use crate::{Paths, handshake};
@@ -236,7 +238,15 @@ impl Server {
         if let Err(error) = &vault {
             eprintln!("the vault did not open, so sandboxes get no proxy here: {error}");
         }
-        let sandbox_dir = crate::runtime_dir().join(format!("sandboxes-{}", std::process::id()));
+        // One directory per server, as an app that serves again, or a test,
+        // runs one server after or beside another, and stopping one removes
+        // its directory.
+        static SERVERS: AtomicUsize = AtomicUsize::new(0);
+        let sandbox_dir = crate::runtime_dir().join(format!(
+            "sandboxes-{}-{}",
+            std::process::id(),
+            SERVERS.fetch_add(1, Ordering::Relaxed)
+        ));
         // Sandboxes see neither this server's keys and vault nor its VMs.
         let hidden = vec![
             paths.keys_dir().to_path_buf(),
@@ -408,6 +418,48 @@ impl Server {
         result
     }
 
+    /// Tells a connection from an address over its attempt limit why it ends
+    /// ([`handshake::BUSY`]), on a short-lived thread, and logs the first such
+    /// refusal of each minute. At most [`MAX_TURNING_AWAY`] run at once; past
+    /// that a connection just closes, so the refusals cost the server little.
+    fn turn_away(stream: TcpStream, ip: std::net::IpAddr, wait: Duration) {
+        static TURNING_AWAY: AtomicUsize = AtomicUsize::new(0);
+        static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+        {
+            let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+            if logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                *logged = Some(Instant::now());
+                log(&format!(
+                    "turning away connections from {ip}: too many attempts this minute"
+                ));
+            }
+        }
+        if TURNING_AWAY.fetch_add(1, Ordering::SeqCst) >= Self::MAX_TURNING_AWAY {
+            TURNING_AWAY.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        thread::spawn(move || {
+            use std::io::Read;
+            // Reads the client's hello first: closing with it unread would
+            // reset the connection, and the client would lose the answer.
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let mut hello = [0u8; 4096];
+            let _ = (&stream).read(&mut hello);
+            // The seconds until the address may try again follow the words.
+            let mut answer = handshake::BUSY.to_vec();
+            answer.extend_from_slice(format!(" {}", wait.as_secs() + 1).as_bytes());
+            let mut plain = crate::transport::Plain(&stream);
+            let _ = crate::transport::FrameWrite::write_frame(&mut plain, &answer);
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = (&stream).read(&mut hello);
+            TURNING_AWAY.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    /// Connections [`turn_away`] answers at once.
+    const MAX_TURNING_AWAY: usize = 16;
+
     /// Accepts connections until the listener fails or [`Server::stop`].
     pub fn serve(self: Arc<Self>, listener: TcpListener) {
         for stream in listener.incoming() {
@@ -420,6 +472,7 @@ impl Server {
             if let Some(ip) = stream.peer_addr().ok().map(|a| a.ip())
                 && !self.attempts.allow(ip)
             {
+                Self::turn_away(stream, ip, self.attempts.retry_after(ip));
                 continue;
             }
             if self.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -515,18 +568,23 @@ struct ConnectionBackend<'a> {
 
 impl Backend for ConnectionBackend<'_> {
     fn open(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
-        // Signing and the SSH agent for a terminal on this host, which the
-        // client asks for among its variables (see `sandboxes/forward.rs`).
+        // Signing and the SSH agent for a terminal on this host or in a
+        // VM, which the client asks for among its variables (see
+        // `sandboxes/forward.rs`).
         let forwarded;
-        let spec = if spec.vm.is_empty()
-            && !self.options.storage
+        let spec = if !self.options.storage
             && spec
                 .vars
                 .iter()
                 .any(|(key, _)| key == crate::sandboxes::FORWARD_VAR)
-            && self.may_run("").is_ok()
+            && self.may_run(&spec.vm).is_ok()
         {
-            forwarded = self.server.sandboxes.forward(&self.client.short_id(), spec);
+            let owner = self.client.short_id();
+            forwarded = if spec.vm.is_empty() {
+                self.server.sandboxes.forward(&owner, spec)
+            } else {
+                self.server.sandboxes.forward_vm(&owner, spec)
+            };
             &forwarded
         } else {
             spec
@@ -641,13 +699,21 @@ impl ConnectionBackend<'_> {
     fn start(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
         self.may_run(&spec.vm)?;
         match &self.server.vms {
-            Some(vms) if !spec.vm.is_empty() => Ok(VmChannel::open(
-                vms.clone(),
-                self.client.short_id(),
-                id,
-                spec,
-                out,
-            )),
+            Some(vms) if !spec.vm.is_empty() => {
+                let owner = self.client.short_id();
+                // The guest reaches the forwards `open` started for it.
+                let booted = spec
+                    .vars
+                    .iter()
+                    .any(|(key, _)| key == GUEST_FORWARD_VAR)
+                    .then(|| {
+                        let sandboxes = Arc::clone(&self.server.sandboxes);
+                        let owner = owner.clone();
+                        Box::new(move |socket: &Path| sandboxes.relay_vm(&owner, socket))
+                            as crate::vm::Booted
+                    });
+                Ok(VmChannel::open(vms.clone(), owner, id, spec, out, booted))
+            }
             _ => exec::open_local(id, spec, out),
         }
     }

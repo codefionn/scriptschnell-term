@@ -8,6 +8,16 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- The command palette has "Add remote machine…", which opens Remote machines
+  with the address field focused.
+- A remote machine whose projects show in the sidebar says how many it shares,
+  or that it shares none yet.
+- A project on a scriptschnell-term remote machine can use `~/` folders on its Project
+  page: the server reads them as its own home directory, and checks every writable and
+  read-only folder there, leaving out missing ones and ones that hold a hidden path or
+  its keys and vault. Read-only folders show through hidden paths, as on your machine.
+  The page refuses relative paths, and `~/` ones on SSH hosts and VMs, which take
+  absolute paths only, and marks saved folders that do not apply.
 - The command palette's list scrolls with the mouse wheel and has a scroll bar. The
   wheel moves the view without moving the highlight, the footer's `1–14 of 54` follows
   the view, and the arrow keys bring the highlight back into view.
@@ -25,6 +35,33 @@ All notable changes to scriptschnell-term are in this file. The format is
   under the new `cmdterm.ssh-agent` guard before each login or signature, naming the
   key and the user or namespace. It never adds, removes or hands out keys. While your
   machine is offline it lists the keys it last saw and refuses logins at once.
+- Terminals in VMs on a scriptschnell-term server (`cmdterm://host/path?vm=name`) sign
+  commits and tags on your machine and use your SSH agent too, through the VM's vsock
+  device. VMs whose image has an older guest agent sign with their own keys as before;
+  rebuild the image to get it.
+- Settings, Remote machines has switches for signing on this machine and for your SSH
+  agent on those machines, under "Your keys on those machines".
+- Settings, Remote machines checks every trusted machine when it opens and says in
+  its row whether it is connected, offline and why, does not allow your key yet, or
+  shows another key than the one you trusted. The row then offers what fixes it:
+  Check again for an offline machine, Copy key and the steps to allow it for a
+  refused one, and Forget with both fingerprints for a changed key.
+- The command palette has "Open project on remote machine ADDRESS…" and "Global
+  session on remote machine ADDRESS" for every trusted machine.
+- The Open project input lists the folders on the other machine for a `cmdterm://`
+  location, filtered by what you type after the last `/`. A click puts one into the
+  field. Hidden folders show once you type a `.`. Above them it names the folder and
+  the machine, and says why when it cannot list them, with Trust… for a machine not
+  trusted yet, or that a folder has none. The folder chooser button hides for such
+  locations, since it only sees yours.
+- A project or global session that fails to open because its machine is offline,
+  refuses your key or is not trusted yet stays in the sidebar with the reason, also
+  across restarts (`waiting` in `state.json`). The app checks the machine every 20
+  seconds and opens it once the machine lets you in. A click tries at once, and Stop
+  waiting in its menu drops it. With nothing else open, the main area lists them
+  with Try again, Remote machines and Stop waiting. Remote machines lists machines
+  your projects are on that are not trusted, with Trust… to fetch and compare their
+  key.
 - Session on a trusted machine's row under Remote machines opens a temporary global
   session in that machine's home directory, without typing its `cmdterm://` location.
 - Agents can start worktrees and agents in another of the app's projects:
@@ -103,6 +140,40 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- Errors from remote machines say what fixes them, in English and German, without
+  the operating system's error text. A machine that is not trusted yet opens Remote
+  machines and checks its key. A machine that refuses your key keeps the location you
+  typed, and the machine's row offers Try again, which opens it once it allows the
+  key. An offline project's note in the sidebar names the reason, such as "nothing
+  answers on its port".
+- Settings, Remote machines lists the machines you connect to before the keys you
+  use there, then "Connections to this machine". Every fingerprint shows in full in
+  one grouped format, and allowed keys whose comments are the same add a short id to
+  tell them apart.
+- Worktrees of a project on an offline remote machine keep their branch names,
+  which `state.json` now records per worktree (`branch`), instead of showing
+  "(detached)".
+- Tab titles longer than 56 characters are cut, so one long title no longer pushes
+  the other tabs into the overflow menu.
+- The status bar's notice has its whole text in its tooltip and accessible name. The
+  tab strip and the sidebar's Projects and Agents tabs have accessible names.
+- The reconnect line of a remote terminal is shorter and in the app's language, such
+  as `[host:7722: nothing answers on its port; reconnecting…]`. A terminal whose
+  machine is not trusted or changed its key no longer reconnects every few seconds:
+  it waits until you trust the machine in Remote machines, and a refused one tries
+  once a minute, so it does not use up the attempts the server allows.
+- Notifications about a remote machine name it in their title and have a button that
+  opens Remote machines. A newer one about the same machine replaces the older.
+- Forget on a trusted machine's row and Remove on an allowed key ask for a second
+  click. Forgetting a machine whose key changed fetches its new key right away, to
+  compare and trust.
+- The settings window grows taller on tall screens.
+- `scriptschnell-term-remote keygen`, `serve`, `authorize` and `trust` print
+  fingerprints in blocks of four, as the app shows them, and `trust --fingerprint`
+  takes that form too. Allowed keys with the same comment show the first blocks of
+  their fingerprint to tell them apart.
+- A remote project's settings say "on the server" for its secrets and extensions
+  instead of "this machine", which elsewhere means yours.
 - The clone dialog for a repository URL starts on the target, folder and VM name of
   the last clone, kept in `state.json` as `last_clone`. Before the first clone it
   starts on the first trusted remote machine, else on this machine.
@@ -122,6 +193,24 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Extensions no longer run their jobs against a remote machine that is offline,
+  which filled the notifications with failed copies. They run once the machine
+  connects. The `claude-code` extension no longer announces its copy every time a
+  project opens, only when you run its command.
+- A scriptschnell-term server no longer logs a protocol error each time the app
+  fetches its key to trust it.
+- A remote machine whose key changed or that refuses your key no longer also
+  reports that its sandboxes have no proxy.
+- A server that turns an address away after too many attempts now says so, with
+  the seconds until it lets the address try again: the client and the app call the
+  machine busy instead of reporting "server hello has the wrong size" or "offline".
+  The app waits that long before it checks again, disables Try again, Check again
+  and Trust… meanwhile, keeps a refused or changed key it knows of on the machine's
+  row, and the server logs the first refusal of each minute.
+- The status bar's machine item says what is wrong with the machine, such as
+  "offline" or "key changed", in the sidebar's words.
+- Remote machines explains how to add a server without the app
+  (`scriptschnell-term-remote serve` and `authorize`) while no machine is trusted.
 - Sandboxes on SSH hosts with another processor architecture than the app's, such as
   an arm64 host reached from the x86_64 AppImage, now get the proxy bridge that keeps
   them from the host's abstract Unix sockets. The AppImage and both variants of the

@@ -648,6 +648,31 @@ fn direct_commands_are_not_rate_limited() {
     }
 }
 
+/// An address over its attempt limit hears why, instead of a broken
+/// handshake: unauthorized logins use up the limit here.
+#[test]
+fn a_busy_server_says_so() {
+    let s = setup(ServerConfig::default(), "");
+    let other = Paths::new(Some(s.root.join("stranger")));
+    Identity::load_or_generate(&other.identity()).unwrap();
+    cmdterm_remote::client::trust(&other, &s.address, |_, _| true).unwrap();
+    let mut last = String::new();
+    for _ in 0..12 {
+        let error = match cmdterm_remote::client::connect(&other, &s.address) {
+            Ok(_) => panic!("a stranger logged in"),
+            Err(error) => error.to_string(),
+        };
+        last = error;
+        if last.contains("too many attempts") {
+            break;
+        }
+    }
+    assert!(
+        last.contains(cmdterm_remote::handshake::BUSY_MESSAGE),
+        "{last}"
+    );
+}
+
 /// Writes a stand-in for the firecracker binary: it serves the guest agent
 /// on the vsock socket path the config file names.
 fn fake_firecracker(dir: &Path) -> PathBuf {
@@ -747,6 +772,54 @@ fn key_options_override_the_server_config() {
     assert!(out.stdout.is_empty());
     let out = hidden.exec(&["--direct"], &["true"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+/// A terminal in a VM that asks for signing and the SSH agent reaches the
+/// key's signing proxy and agent on the server through the VM's vsock
+/// socket.
+#[test]
+fn vm_commands_reach_the_signing_proxy_and_the_agent_on_the_server() {
+    use std::io::Write;
+    let fc_root = tempfile::tempdir().unwrap();
+    let s = setup(vm_config(fc_root.path()), "");
+    let out = s.exec(
+        &["--vm", "ci", "--env", "CMDTERM_REMOTE_FORWARD=sign,agent"],
+        &[
+            "sh",
+            "-c",
+            "printf '%s\\n%s\\n%s\\n%s\\n' \"$GIT_CONFIG_KEY_1\" \"$CMDTERM_GUEST_FORWARD\" \
+             \"$CMDTERM_SIGN_PROXY\" \"$SSH_AUTH_SOCK\"",
+        ],
+    );
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout} {}", text(&out.stderr));
+    assert_eq!(lines[..2], ["gpg.ssh.program", ""]);
+
+    // The guest's port reaches the proxy, which wants its password.
+    let port: u16 = lines[2].rsplit_once(':').unwrap().1.parse().unwrap();
+    let mut proxy = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    proxy
+        .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    let mut answer = [0u8; 12];
+    proxy.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer[..9], b"HTTP/1.1 ");
+
+    // The guest's agent socket reaches the server's agent, which knows no
+    // keys while no client answers.
+    let mut agent = std::os::unix::net::UnixStream::connect(lines[3]).unwrap();
+    cmdterm_env::ssh_agent::write_message(
+        &mut agent,
+        &[cmdterm_env::ssh_agent::REQUEST_IDENTITIES],
+    )
+    .unwrap();
+    assert_eq!(
+        cmdterm_env::ssh_agent::read_message(&mut agent)
+            .unwrap()
+            .unwrap(),
+        cmdterm_env::ssh_agent::no_identities()
+    );
 }
 
 #[test]

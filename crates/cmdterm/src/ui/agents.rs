@@ -75,12 +75,13 @@ pub fn tabs(ws: &Workspace) -> impl View + use<> {
     Column::new()
         .width(rail_inner())
         .child(
-            Pad::insets(EdgeInsets::symmetric(PAD - 12.0, 0.0)).child(
+            Pad::insets(EdgeInsets::symmetric(PAD - 12.0, 0.0)).child(super::Named(
+                tr.sidebar_sections.into(),
                 TabBar::new()
                     .gap(0.0)
                     .child(tab(tr.projects.to_owned(), RailTab::Projects))
                     .child(tab(agents, RailTab::Agents)),
-            ),
+            )),
         )
         .child(Fill::new(rail_inner(), 1.0, scheme.line))
 }

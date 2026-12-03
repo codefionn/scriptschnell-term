@@ -71,7 +71,18 @@ fn status_items(ws: &Workspace) -> Vec<(Part, String)> {
     } else {
         Part::Machine
     };
-    parts.push((machine, project.env.label().to_owned()));
+    // A machine that failed says so beside its name, in the same words as
+    // the sidebar.
+    let trouble = (crate::machines::remote_address(&project.env))
+        .and_then(|_| inner.errors.get(&project.id))
+        .and_then(|error| crate::machines::Trouble::of(error));
+    parts.push((
+        machine,
+        match trouble {
+            Some(trouble) => format!("{} · {}", project.env.label(), trouble.short(inner.tr)),
+            None => project.env.label().to_owned(),
+        },
+    ));
     let tr = inner.tr;
     if inner.active_runtime_preparing() {
         parts.push((Part::Runtime, tr.runtime_starting.to_owned()));
@@ -445,6 +456,7 @@ pub fn status(ws: &Workspace, width: f32) -> impl View + use<> {
     // after the status bar lets it go.
     if !notice.is_empty() {
         let open = ws.clone();
+        let full = message.clone().unwrap_or_default();
         let width = notice.chars().count() as f32 * CHAR_WIDTH + ICON + ICON_GAP;
         let content = Row::new()
             .gap(ICON_GAP)
@@ -466,10 +478,12 @@ pub fn status(ws: &Workspace, width: f32) -> impl View + use<> {
                 .align(Align::Center)
                 .justify(Justify::End)
                 .child(content)
+                // The whole notice, which the bar may cut, in its name and
+                // on hover.
                 .child(
-                    Button::new(tr.notifications)
+                    Button::new(format!("{}: {full}", tr.notifications))
                         .icon_only()
-                        .tooltip(tr.notifications)
+                        .tooltip(full.clone())
                         .appearance(ButtonAppearance::Ghost)
                         .width(width)
                         .height(STATUS_HEIGHT - 4.0)

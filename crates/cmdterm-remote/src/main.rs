@@ -244,7 +244,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             let line = std::fs::read_to_string(&line_path)
                 .unwrap_or_else(|_| identity.public().to_line(""));
             println!("{}", line.trim());
-            eprintln!("fingerprint {}", identity.public().fingerprint());
+            eprintln!("fingerprint {}", identity.public().grouped_fingerprint());
             Ok(0)
         }
         Command::Serve { listen, server_dir } => {
@@ -262,7 +262,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             let address = server.spawn(&listen)?;
             eprintln!(
                 "scriptschnell-term-remote: serving on {address}, host key {}",
-                server.public_key().fingerprint()
+                server.public_key().grouped_fingerprint()
             );
             eprintln!(
                 "scriptschnell-term-remote: authorized keys in {}",
@@ -379,7 +379,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             };
             let line = options.prefix(line.trim());
             keys::authorize(&paths.authorized_keys(), &line)?;
-            eprintln!("authorized {}", public.fingerprint());
+            eprintln!("authorized {}", public.grouped_fingerprint());
             Ok(0)
         }
         Command::Trust {
@@ -393,9 +393,11 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
                 }
                 let seen = key.fingerprint();
                 if let Some(expected) = &fingerprint {
-                    return *expected == seen;
+                    // The grouped form the app and `serve` show counts too.
+                    let bare = |text: &str| text.split_whitespace().collect::<String>();
+                    return bare(expected) == bare(&seen);
                 }
-                eprintln!("{address} has key {seen}");
+                eprintln!("{address} has key {}", key.grouped_fingerprint());
                 if !io::stdin().is_terminal() {
                     eprintln!("not a terminal; pass --fingerprint to confirm it");
                     return false;
@@ -613,12 +615,14 @@ fn guest_unix(path: &std::path::Path) -> io::Result<()> {
 /// run Linux; vsock sockets exist on no other Unix this builds for.
 #[cfg(target_os = "linux")]
 fn guest_vsock(port: u32) -> io::Result<()> {
-    use cmdterm_remote::mux::{self, LocalBackend};
+    use cmdterm_remote::guest::{GuestBackend, Host};
+    use cmdterm_remote::mux;
     use cmdterm_remote::transport::Plain;
     use nix::sys::socket::{
         AddressFamily, Backlog, SockFlag, SockType, VsockAddr, bind, listen, socket,
     };
     use std::os::fd::AsRawFd;
+    use std::sync::Arc;
     const VMADDR_CID_ANY: u32 = u32::MAX;
     let listener = socket(
         AddressFamily::Vsock,
@@ -628,11 +632,13 @@ fn guest_vsock(port: u32) -> io::Result<()> {
     )?;
     bind(listener.as_raw_fd(), &VsockAddr::new(VMADDR_CID_ANY, port))?;
     listen(&listener, Backlog::new(16)?)?;
+    let backend = Arc::new(GuestBackend::new(Host::Vsock));
     loop {
         let stream = std::fs::File::from(rustix::net::accept(&listener)?);
+        let backend = Arc::clone(&backend);
         std::thread::spawn(move || {
             if let Ok(read) = stream.try_clone() {
-                let _ = mux::serve(Plain(read), Plain(stream), &LocalBackend);
+                let _ = mux::serve(Plain(read), Plain(stream), &*backend);
             }
         });
     }
@@ -642,13 +648,17 @@ fn guest_vsock(port: u32) -> io::Result<()> {
 /// `CONNECT <port>` line first.
 #[cfg(unix)]
 fn guest_unix(path: &std::path::Path) -> io::Result<()> {
-    use cmdterm_remote::mux::{self, LocalBackend};
+    use cmdterm_remote::guest::{GuestBackend, Host};
+    use cmdterm_remote::mux;
     use cmdterm_remote::transport::Plain;
     use std::io::Read;
+    use std::sync::Arc;
     let _ = std::fs::remove_file(path);
     let listener = std::os::unix::net::UnixListener::bind(path)?;
+    let backend = Arc::new(GuestBackend::new(Host::Unix(path.to_owned())));
     for stream in listener.incoming() {
         let mut stream = stream?;
+        let backend = Arc::clone(&backend);
         std::thread::spawn(move || {
             let mut line = Vec::new();
             let mut byte = [0u8; 1];
@@ -659,7 +669,7 @@ fn guest_unix(path: &std::path::Path) -> io::Result<()> {
                 return;
             }
             if let Ok(read) = stream.try_clone() {
-                let _ = mux::serve(Plain(read), Plain(stream), &LocalBackend);
+                let _ = mux::serve(Plain(read), Plain(stream), &*backend);
             }
         });
     }

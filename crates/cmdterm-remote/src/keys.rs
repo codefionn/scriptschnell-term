@@ -243,6 +243,12 @@ impl PublicKey {
         )
     }
 
+    /// [`Self::fingerprint`] in blocks of four, as the app shows it, so
+    /// the two can be compared by eye.
+    pub fn grouped_fingerprint(&self) -> String {
+        group_fingerprint(&self.fingerprint())
+    }
+
     /// A short, path-safe name for this key, used for per-client VM
     /// directories.
     pub fn short_id(&self) -> String {
@@ -392,6 +398,26 @@ pub fn authorize(path: &Path, line: &str) -> io::Result<()> {
         return Err(invalid("not a cmdterm public key line".into()));
     }
     append_line(path, line.trim())
+}
+
+/// A fingerprint such as `SHA3-256:abcdefgh` in blocks of four after its
+/// algorithm (`SHA3-256: abcd efgh`). Only for display: spaces are not part
+/// of the fingerprint.
+pub fn group_fingerprint(fingerprint: &str) -> String {
+    let (algorithm, digest) = fingerprint.split_once(':').unwrap_or(("", fingerprint));
+    let digest = digest.trim();
+    let mut out = String::with_capacity(fingerprint.len() + fingerprint.len() / 4);
+    if !algorithm.is_empty() {
+        out.push_str(algorithm);
+        out.push_str(": ");
+    }
+    for (i, c) in digest.chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What `known_hosts` says about a server key.

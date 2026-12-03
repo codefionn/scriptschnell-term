@@ -149,7 +149,7 @@ fn body_layout(height: f32) -> (f32, f32) {
 }
 
 /// The most the section content grows to in a tall window.
-const BODY_MAX_HEIGHT: f32 = 820.0;
+const BODY_MAX_HEIGHT: f32 = 1040.0;
 const NAV_WIDTH: f32 = 184.0;
 /// Room the nav's rows leave for its scrollbar when the pages scroll.
 const NAV_SCROLLBAR: f32 = 12.0;
@@ -752,6 +752,9 @@ impl Workspace {
         ) {
             self.refresh_machines();
         }
+        if section == SettingsSection::Remote {
+            self.check_machines();
+        }
         if section == SettingsSection::Vpn {
             self.refresh_vpn();
         }
@@ -791,6 +794,8 @@ impl Workspace {
                 inner.settings_ui.recording = None;
                 inner.settings_ui.machines.form.project_env_value.clear();
                 inner.settings_ui.machines.form.project_env_error = None;
+                inner.settings_ui.machines.form.project_path_error = None;
+                inner.settings_ui.machines.forget_armed = None;
                 inner.dirty.settings = true;
             }
         }
@@ -1136,7 +1141,14 @@ impl Workspace {
         drop(inner);
         match section {
             SettingsSection::Agents => self.refresh_agents(),
-            SettingsSection::Remote | SettingsSection::Vms => self.refresh_machines(),
+            SettingsSection::Remote => {
+                self.refresh_machines();
+                // Only an open overlay shows the rows the check is for.
+                if self.borrow().settings_ui.open {
+                    self.check_machines();
+                }
+            }
+            SettingsSection::Vms => self.refresh_machines(),
             SettingsSection::Vpn => {
                 self.refresh_machines();
                 self.refresh_vpn();
@@ -5867,6 +5879,14 @@ mod tests {
         ws.borrow_mut().settings.remote.listen = "127.0.0.1:0".into();
         ws.show_settings_section(SettingsSection::Remote);
         let mut app = crate::build_app(&ws, viewport);
+        // Your SSH agent on other machines is off until turned on here.
+        assert_eq!(ws.forwards_on(), (true, false));
+        let agent = app
+            .find_widget(Role::Switch, Some(EN.forward_ssh_agent))
+            .unwrap();
+        app.dispatch_click(agent);
+        assert_eq!(ws.forwards_on(), (true, true));
+        let mut app = crate::build_app(&ws, viewport);
         let serve = app
             .find_widget(Role::Switch, Some(EN.serve_machine))
             .unwrap();
@@ -5930,7 +5950,7 @@ mod tests {
         assert!(app.set_text_value(base, "develop"));
         assert_eq!(ws.borrow().state.project(id).unwrap().base, None);
         let set = app
-            .find_widget(Role::Button, Some(EN.project_base_set))
+            .find_widget(Role::Button, Some(EN.base_set_name))
             .unwrap();
         app.dispatch_click(set);
         assert_eq!(
@@ -5966,6 +5986,17 @@ mod tests {
         app.dispatch_click(add);
         ws.set_machine_text(crate::machines::MachineText::ProjectPath, "/etc/creds");
         ws.add_project_sandbox_path(false);
+        // A relative path applies nowhere, so it is refused and stays typed.
+        ws.set_machine_text(crate::machines::MachineText::ProjectPath, "relative/dir");
+        ws.add_project_sandbox_path(true);
+        {
+            let form = &ws.borrow().settings_ui.machines.form;
+            assert_eq!(
+                form.project_path_error.as_deref(),
+                Some(EN.project_path_not_absolute)
+            );
+            assert_eq!(form.project_path, "relative/dir");
+        }
         let saved = || {
             let state = StateStore::new(root.join("cfg/state.json")).load().unwrap();
             state.projects[0].sandbox.clone()

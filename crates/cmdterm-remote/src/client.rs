@@ -95,6 +95,126 @@ impl Route {
     }
 }
 
+/// A lost connection's problem without what the line around it says
+/// already: "could not connect to host:port: Connection refused (os error
+/// 111)" is "Connection refused" after the target's name.
+fn short_problem(problem: &str) -> &str {
+    let problem = problem
+        .split_once("could not connect to ")
+        .map_or(problem, |(_, rest)| {
+            rest.split_once(": ").map_or(rest, |(_, why)| why)
+        });
+    match problem.rfind(" (os error ") {
+        Some(at) if problem.ends_with(')') => &problem[..at],
+        _ => problem,
+    }
+}
+
+/// How a session waits before it connects again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// Longer after every failure, up to [`MAX_RETRY`].
+    Backoff,
+    /// Until `known_hosts` changes: the server's key is not trusted, and
+    /// asking again would only find that again.
+    Trust,
+    /// Every [`REFUSED_RETRY`]: the server refused the key, until someone
+    /// allows it there.
+    Refused,
+}
+
+/// How long a session the server refused waits between tries, so it does
+/// not use up the attempts the server allows its address.
+const REFUSED_RETRY: Duration = Duration::from_secs(60);
+
+/// The line a session shows for a lost connection, in the app's language
+/// when the app runs it, and how it waits.
+fn describe_problem(problem: &str) -> (String, Wait) {
+    let language = std::env::var(cmdterm_env_language_var()).ok();
+    let de = language.as_deref() == Some("de");
+    let in_app = language.is_some();
+    let pick = |en: &str, de_text: &str| if de { de_text } else { en }.to_owned();
+    if problem.contains(" CHANGED to ") {
+        let text = if in_app {
+            pick(
+                "its key changed. If that was on purpose, forget it in Remote machines, then compare and trust the new key; this terminal connects then",
+                "sein Schlüssel hat sich geändert. War das gewollt, vergiss ihn unter Entfernte Rechner, vergleiche dann den neuen Schlüssel und vertraue ihm; dieses Terminal verbindet sich dann",
+            )
+        } else {
+            short_problem(problem).to_owned()
+        };
+        return (text, Wait::Trust);
+    }
+    if problem.contains("is not trusted yet") {
+        let text = if in_app {
+            pick(
+                "its key is not trusted yet. Trust it in Remote machines; this terminal connects then",
+                "sein Schlüssel ist noch nicht vertraut. Vertraue ihm unter Entfernte Rechner; dieses Terminal verbindet sich dann",
+            )
+        } else {
+            short_problem(problem).to_owned()
+        };
+        return (text, Wait::Trust);
+    }
+    if problem.contains("too many attempts") {
+        return (
+            pick(
+                "it is busy after too many tries from here; trying again in a minute",
+                "er ist nach zu vielen Versuchen von hier ausgelastet; neuer Versuch in einer Minute",
+            ),
+            Wait::Refused,
+        );
+    }
+    if problem.contains("server refused login") {
+        return (
+            pick(
+                "it does not allow your key yet; trying again every minute",
+                "es lässt deinen Schlüssel noch nicht zu; neuer Versuch jede Minute",
+            ),
+            Wait::Refused,
+        );
+    }
+    let short = short_problem(problem);
+    let words = match short.to_lowercase().as_str() {
+        "connection refused" => pick("nothing answers on its port", "Port antwortet nicht"),
+        "connection lost" => pick("connection lost", "Verbindung verloren"),
+        text if text.contains("timed out") => {
+            pick("no answer in time", "keine Antwort rechtzeitig")
+        }
+        text if text.contains("did not resolve") => pick("unknown host", "unbekannter Host"),
+        text if text.contains("unreachable") => {
+            pick("network unreachable", "Netz nicht erreichbar")
+        }
+        _ if de => format!("Verbindung unterbrochen ({short})"),
+        _ => short.to_owned(),
+    };
+    (words, Wait::Backoff)
+}
+
+/// The variable through which the app names its language
+/// (`cmdterm_env::CLIENT_LANGUAGE_VAR`; this crate does not depend on it).
+fn cmdterm_env_language_var() -> &'static str {
+    "CMDTERM_REMOTE_UI_LANGUAGE"
+}
+
+/// Waits until `known_hosts` changes, as trusting or forgetting a machine
+/// does, and at most [`MAX_TRUST_WAIT`]. Reads only the local file.
+fn wait_for_trust(paths: &Paths) {
+    let path = paths.known_hosts();
+    let before = std::fs::read(&path).ok();
+    let start = std::time::Instant::now();
+    while start.elapsed() < MAX_TRUST_WAIT {
+        thread::sleep(Duration::from_secs(1));
+        if std::fs::read(&path).ok() != before {
+            return;
+        }
+    }
+}
+
+/// The longest a session waits for `known_hosts` before it asks the
+/// server again anyway.
+const MAX_TRUST_WAIT: Duration = Duration::from_secs(600);
+
 /// Connects and logs in to `address`, trusting only keys in `known_hosts`.
 /// `a,b` logs in to `b` through `a` ([`crate::jump`]), and `known_hosts`
 /// must trust `b`'s key under `b`.
@@ -815,20 +935,36 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
                 if received.is_some() && shown_problem.is_empty() {
                     retry = Duration::from_secs(1);
                 }
+                let (words, wait) = describe_problem(&problem);
                 if problem != shown_problem {
                     // Goes to the terminal, outside the session's output.
                     let mut stderr = io::stderr();
-                    let safe_problem = crate::sanitize_terminal_text(&problem);
-                    let _ = write!(
-                        stderr,
-                        "\r\n\x1b[2m[{}: {safe_problem}; reconnecting]\x1b[0m\r\n",
-                        options.target
-                    );
+                    let safe_problem = crate::sanitize_terminal_text(&words);
+                    let line = match wait {
+                        Wait::Backoff
+                            if std::env::var(cmdterm_env_language_var()).as_deref() == Ok("de") =>
+                        {
+                            format!("[{}: {safe_problem}; neuer Versuch…]", options.target)
+                        }
+                        Wait::Backoff => {
+                            format!("[{}: {safe_problem}; reconnecting…]", options.target)
+                        }
+                        Wait::Trust | Wait::Refused => {
+                            format!("[{}: {safe_problem}]", options.target)
+                        }
+                    };
+                    let _ = write!(stderr, "\r\n\x1b[2m{line}\x1b[0m\r\n");
                     let _ = stderr.flush();
                     shown_problem = problem;
                 }
-                thread::sleep(retry);
-                retry = (retry * 2).min(MAX_RETRY);
+                match wait {
+                    Wait::Backoff => {
+                        thread::sleep(retry);
+                        retry = (retry * 2).min(MAX_RETRY);
+                    }
+                    Wait::Trust => wait_for_trust(paths),
+                    Wait::Refused => thread::sleep(REFUSED_RETRY),
+                }
             }
         }
     }

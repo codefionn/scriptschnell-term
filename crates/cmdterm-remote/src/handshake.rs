@@ -62,6 +62,16 @@ impl Duplex for UnixStream {
     }
 }
 
+/// What the server sends instead of its hello to an address that made too
+/// many attempts ([`crate::rate`]), so the client can say so instead of
+/// reporting a broken handshake.
+pub const BUSY: &[u8] = b"cmdterm-remote busy: too many attempts";
+
+/// The error a client gives for [`BUSY`], followed by "; try again in N s".
+/// The app recognizes these words.
+pub const BUSY_MESSAGE: &str =
+    "the server turns away new connections from this address after too many attempts";
+
 /// An authenticated connection.
 pub struct Session<S> {
     pub reader: SealedReader<S>,
@@ -97,7 +107,19 @@ pub fn client<S: Duplex>(
     write.write_frame(&hello)?;
 
     let mut reply = Vec::new();
-    if !read.read_frame_max(&mut reply, SERVER_HELLO_LEN)? || reply.len() != SERVER_HELLO_LEN {
+    let answered = read.read_frame_max(&mut reply, SERVER_HELLO_LEN)?;
+    if answered && reply.starts_with(BUSY) {
+        // Servers since the busy answer add the seconds to wait.
+        let wait = std::str::from_utf8(&reply[BUSY.len()..])
+            .ok()
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+            .unwrap_or(60);
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("{BUSY_MESSAGE}; try again in {wait} s"),
+        ));
+    }
+    if !answered || reply.len() != SERVER_HELLO_LEN {
         return Err(protocol("server hello has the wrong size"));
     }
     let (signed, signature) = reply.split_at(SERVER_SIGNED_LEN);
@@ -208,9 +230,15 @@ pub fn server<S: Duplex>(
     let mut writer = SealedWriter::new(write.0, SealKey::new(&s2c));
 
     let mut auth = Vec::new();
-    if !reader.read_frame_max(&mut auth, PUBLIC_LEN + SIGNATURE_LEN)?
-        || auth.len() != PUBLIC_LEN + SIGNATURE_LEN
-    {
+    // A client that fetches the key to show it, or that does not trust
+    // it, closes here without logging in. That is no protocol fault.
+    if !reader.read_frame_max(&mut auth, PUBLIC_LEN + SIGNATURE_LEN)? {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "client left before logging in: a key fetch, or a client that does not trust this key",
+        ));
+    }
+    if auth.len() != PUBLIC_LEN + SIGNATURE_LEN {
         return Err(protocol("client login has the wrong size"));
     }
     let (key, signature) = auth.split_at(PUBLIC_LEN);
@@ -225,7 +253,7 @@ pub fn server<S: Duplex>(
         let _ = writer.write_frame(&answer);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("key {} is not authorized", client_key.fingerprint()),
+            format!("key {} is not authorized", client_key.grouped_fingerprint()),
         ));
     };
     let flags = if options.vm_only() { FLAG_VM_ONLY } else { 0 };

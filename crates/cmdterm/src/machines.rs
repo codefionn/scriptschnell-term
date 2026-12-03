@@ -145,6 +145,8 @@ pub struct MachineForm {
     pub project_env_value: String,
     /// Why the last project environment variable Add was refused.
     pub project_env_error: Option<String>,
+    /// Why the last project folder Add was refused.
+    pub project_path_error: Option<String>,
     /// The guard picked for a new entry on the project's Allowed or Blocked
     /// page. `None` stands for the first guard.
     pub project_guard: Option<String>,
@@ -214,6 +216,175 @@ pub enum Probe {
         address: String,
         error: String,
     },
+}
+
+/// Why a remote machine could not be used, read from the error text
+/// `scriptschnell-term-remote` gives, so the app can say it in words and
+/// point to the step that fixes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// Its key is not in `known_hosts` yet.
+    Untrusted,
+    /// Its key is not the one `known_hosts` trusts, with the fingerprint of
+    /// the key it shows now (empty when the error did not name it).
+    Changed(String),
+    /// It refused this machine's key, with its reason.
+    Refused(String),
+    /// It did not answer, with the reason the system gave.
+    Offline(String),
+    /// It answered, but turns this address away after too many attempts,
+    /// for about this many seconds.
+    Busy(u64),
+}
+
+impl Trouble {
+    /// The trouble `error` names, if it is one of a remote machine's.
+    pub fn of(error: &str) -> Option<Self> {
+        if error.contains("is not trusted yet") {
+            return Some(Self::Untrusted);
+        }
+        if let Some((_, rest)) = error.split_once(" CHANGED to ") {
+            let fingerprint = rest.split_whitespace().next().unwrap_or_default();
+            return Some(Self::Changed(fingerprint.trim_end_matches('.').to_owned()));
+        }
+        if let Some((_, reason)) = error.split_once("server refused login: ") {
+            return Some(Self::Refused(first_line(reason).to_owned()));
+        }
+        if let Some((_, rest)) = error.split_once("could not connect to ") {
+            // "could not connect to host:port: Connection refused (os error 111)"
+            let reason = rest.split_once(": ").map_or(rest, |(_, reason)| reason);
+            return Some(Self::Offline(
+                without_os_error(first_line(reason)).to_owned(),
+            ));
+        }
+        if error.contains(" did not resolve") {
+            return Some(Self::Offline("unknown host".to_owned()));
+        }
+        if error.contains("too many attempts") {
+            let wait = (error.split_once("try again in "))
+                .and_then(|(_, rest)| rest.split_whitespace().next()?.parse().ok())
+                .unwrap_or(60);
+            return Some(Self::Busy(wait));
+        }
+        // The server hung up during the handshake, as older servers do for
+        // an address that tried too often.
+        if [
+            "server hello",
+            "handshake",
+            "early eof",
+            "unexpected end of file",
+            "connection reset",
+        ]
+        .iter()
+        .any(|sign| error.to_ascii_lowercase().contains(sign))
+        {
+            return Some(Self::Offline("dropped".to_owned()));
+        }
+        if let Some(at) = error.find(" timed out") {
+            let what = error[..at].rsplit(": ").next().unwrap_or("connection");
+            return Some(Self::Offline(format!("{} timed out", first_line(what))));
+        }
+        None
+    }
+
+    /// One sentence for a notice about `address`.
+    pub fn notice(&self, tr: &'static crate::i18n::Strings, address: &str) -> String {
+        match self {
+            Self::Untrusted => (tr.remote_untrusted)(address),
+            Self::Changed(_) => (tr.remote_changed)(address),
+            // The server's own words only when they say more than the
+            // sentence does.
+            Self::Refused(reason) if reason.contains("not authorized") => {
+                (tr.remote_refused)(address, "")
+            }
+            Self::Refused(reason) => (tr.remote_refused)(address, reason),
+            Self::Offline(reason) => (tr.remote_offline)(address, reason_words(tr, reason)),
+            Self::Busy(_) => (tr.remote_busy)(address),
+        }
+    }
+
+    /// A few words for a row that names the machine already.
+    pub fn short(&self, tr: &'static crate::i18n::Strings) -> String {
+        match self {
+            Self::Untrusted => tr.machine_not_trusted.to_owned(),
+            Self::Changed(_) => tr.machine_key_changed.to_owned(),
+            Self::Refused(_) => tr.machine_refused.to_owned(),
+            Self::Offline(reason) => (tr.machine_offline)(reason_words(tr, reason)),
+            Self::Busy(_) => tr.machine_busy.to_owned(),
+        }
+    }
+}
+
+/// The system's reason a connection failed in the UI's language, for the
+/// common ones; others as the system said them.
+fn reason_words<'a>(tr: &'static crate::i18n::Strings, reason: &'a str) -> &'a str {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("refused") {
+        tr.reason_refused
+    } else if lower.contains("timed out") {
+        tr.reason_timed_out
+    } else if lower == "unknown host" {
+        tr.reason_unknown_host
+    } else if lower.contains("unreachable") || lower.contains("no route") {
+        tr.reason_unreachable
+    } else if lower == "dropped" {
+        tr.reason_dropped
+    } else {
+        reason
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default().trim()
+}
+
+/// "Connection refused (os error 111)" without the code, which says
+/// nothing the words do not.
+pub(crate) fn without_os_error(error: &str) -> &str {
+    match error.rfind(" (os error ") {
+        Some(at) if error.ends_with(')') => &error[..at],
+        _ => error,
+    }
+}
+
+/// The address of the remote machine `env` runs on, for an
+/// `Environment::Remote` under any sandbox or container.
+pub fn remote_address(env: &cmdterm_env::Environment) -> Option<&str> {
+    match env.base() {
+        cmdterm_env::Environment::Remote(target) => Some(&target.address),
+        _ => None,
+    }
+}
+
+/// How often the machines that waiting locations need are checked.
+const WAITING_CHECK: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A location to open again once its machine is trusted.
+#[derive(Clone, Debug)]
+pub struct Reopen {
+    pub input: String,
+    pub global: bool,
+    pub temporary: bool,
+}
+
+/// The folders in one directory on another machine, for the project
+/// prompt's suggestions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folders {
+    /// The location of the directory, as typed up to its last `/`.
+    pub dir: String,
+    pub names: Vec<String>,
+    pub loading: bool,
+    /// Why the folders could not be listed, as the remote client said it.
+    pub problem: Option<String>,
+}
+
+/// What checking a trusted machine found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Checking,
+    Online,
+    Trouble(Trouble),
 }
 
 /// A ready-made image build.
@@ -304,6 +475,20 @@ const ARM_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
 #[derive(Default)]
 pub struct MachinesUi {
     pub files: MachineFiles,
+    /// When the machines that waiting locations need were last checked.
+    pub waiting_checked: Option<std::time::Instant>,
+    /// What the last check of each trusted machine found, by address.
+    pub reach: Shared<BTreeMap<String, Reach>>,
+    /// The addresses of the trusted machines, for the palette.
+    pub known: Vec<String>,
+    /// Whether `known` was read since the app started.
+    pub known_loaded: bool,
+    /// The machine whose Forget, or the allowed key (`key:` and its
+    /// fingerprint) whose Remove, was clicked once: the second click acts.
+    pub forget_armed: Option<String>,
+    /// The folders under the directory a remote location in the palette's
+    /// project prompt names.
+    pub folders: Shared<Folders>,
     pub form: MachineForm,
     pub probe: Shared<Probe>,
     pub vpn: Shared<VpnScan>,
@@ -426,8 +611,19 @@ impl Workspace {
         if ui.form.vm.is_empty() {
             ui.form.vm = vm_form(&paths, &files.config);
         }
+        ui.known = files
+            .known_hosts
+            .iter()
+            .map(|(address, _)| address.clone())
+            .collect();
+        ui.known_loaded = true;
         ui.files = files;
         inner.dirty.settings = true;
+        // Waiting locations say whether their machine is still trusted.
+        if !inner.state.waiting.is_empty() {
+            inner.dirty.sidebar = true;
+            inner.dirty.main = true;
+        }
     }
 
     /// Mirrors a text field. The field keeps its own text, so this sets no
@@ -635,6 +831,40 @@ impl Workspace {
 
     // --- machines this one connects to -----------------------------------------
 
+    /// Whether terminals on remote machines sign with this machine's keys
+    /// and reach its SSH agent: `remote.forward_signing` and
+    /// `remote.forward_ssh_agent`.
+    pub fn forwards_on(&self) -> (bool, bool) {
+        let inner = self.borrow();
+        let remote = &inner.settings.remote;
+        (remote.forward_signing, remote.forward_ssh_agent)
+    }
+
+    /// Turns `remote.forward_signing` on or off for terminals started
+    /// afterwards.
+    pub fn set_forward_signing(&self, on: bool) {
+        self.set_forward(|remote| &mut remote.forward_signing, on);
+    }
+
+    /// Turns `remote.forward_ssh_agent` on or off for terminals started
+    /// afterwards.
+    pub fn set_forward_ssh_agent(&self, on: bool) {
+        self.set_forward(|remote| &mut remote.forward_ssh_agent, on);
+    }
+
+    fn set_forward(&self, field: fn(&mut crate::state::RemoteSettings) -> &mut bool, on: bool) {
+        {
+            let mut inner = self.borrow_mut();
+            let value = field(&mut inner.settings.remote);
+            if *value == on {
+                return;
+            }
+            *value = on;
+            inner.dirty.settings = true;
+        }
+        self.save_settings();
+    }
+
     /// Fetches the key of the server typed into the address field, on a
     /// thread, to show its fingerprint before trusting it.
     pub fn probe_machine(&self) {
@@ -686,11 +916,376 @@ impl Workspace {
                     slot.set(Probe::Idle);
                     self.borrow_mut().settings_ui.machines.form.address.clear();
                     self.toast_done((self.tr().toast_trusted)(&address));
+                    // The projects that failed for want of this trust open
+                    // now, as if asked again.
+                    if self.retry_open(&address) {
+                        return;
+                    }
                 }
                 Err(error) => self.toast_failed((self.tr().config_not_saved)(&error.to_string())),
             }
         }
         self.refresh_machines();
+        self.check_machines();
+    }
+
+    /// Shows what fixes `trouble` with the machine at `address` after
+    /// opening `reopen` failed: an untrusted machine's key, fetched to
+    /// compare and trust, after which `reopen` opens again; for a machine
+    /// that refused this one's key, the page with Copy key.
+    /// Keeps `reopen` in the sidebar until its machine lets this one in,
+    /// and shows what fixes `trouble`: an untrusted machine's key, fetched
+    /// to compare and trust; for a machine that refused this one's key or
+    /// changed its own, the Remote machines page. An offline machine is
+    /// checked again now and then.
+    pub fn offer_fix(&self, address: &str, trouble: &Trouble, reopen: Reopen, error: &str) {
+        {
+            let mut inner = self.borrow_mut();
+            let waiting = &mut inner.state.waiting;
+            waiting.retain(|w| w.input != reopen.input);
+            waiting.push(crate::state::WaitingOpen {
+                address: address.to_owned(),
+                input: reopen.input,
+                global: reopen.global,
+                temporary: reopen.temporary,
+                error: error.to_owned(),
+            });
+            inner.settings_ui.machines.waiting_checked = Some(std::time::Instant::now());
+            inner.dirty.sidebar = true;
+            inner.dirty.main = true;
+        }
+        self.save();
+        match trouble {
+            Trouble::Untrusted => {
+                self.borrow_mut().settings_ui.machines.form.address = address.to_owned();
+                self.show_settings_section(crate::ui::SettingsSection::Remote);
+                self.open_settings();
+                self.refresh_machines();
+                self.probe_machine();
+            }
+            Trouble::Refused(_) | Trouble::Changed(_) => {
+                self.show_settings_section(crate::ui::SettingsSection::Remote);
+                self.open_settings();
+                self.refresh_machines();
+            }
+            Trouble::Offline(_) | Trouble::Busy(_) => {}
+        }
+    }
+
+    /// Opens the locations waiting for the machine at `address` again, as
+    /// Try again does. Whether there were any.
+    pub fn retry_open(&self, address: &str) -> bool {
+        let reopen: Vec<crate::state::WaitingOpen> = {
+            let mut inner = self.borrow_mut();
+            let (ready, wait) = std::mem::take(&mut inner.state.waiting)
+                .into_iter()
+                .partition(|w| w.address == address);
+            inner.state.waiting = wait;
+            inner.dirty.sidebar = true;
+            inner.dirty.main = true;
+            ready
+        };
+        if reopen.is_empty() {
+            return false;
+        }
+        self.save();
+        self.close_settings();
+        for waiting in reopen {
+            self.reopen(&Reopen {
+                input: waiting.input,
+                global: waiting.global,
+                temporary: waiting.temporary,
+            });
+        }
+        true
+    }
+
+    /// Opens Remote machines with `address` typed and its key fetched, to
+    /// compare and trust it, as the project prompt's Trust… does.
+    pub fn compare_machine_key(&self, address: &str) {
+        self.close_palette();
+        self.borrow_mut().settings_ui.machines.form.address = address.to_owned();
+        self.show_settings_section(crate::ui::SettingsSection::Remote);
+        self.open_settings();
+        self.refresh_machines();
+        self.probe_machine();
+    }
+
+    /// Drops a location from the waiting ones, as its Remove does.
+    pub fn drop_waiting(&self, input: &str) {
+        {
+            let mut inner = self.borrow_mut();
+            inner.state.waiting.retain(|w| w.input != input);
+            inner.dirty.sidebar = true;
+            inner.dirty.main = true;
+        }
+        self.save();
+    }
+
+    /// Opens the locations that waited for their machine once a check found
+    /// the machine letting this one in. Cold: runs when a check ends.
+    pub fn reopen_reached(&self) {
+        let ready: Vec<String> = {
+            let inner = self.borrow();
+            let reach = inner.settings_ui.machines.reach.get();
+            let mut ready: Vec<String> = (inner.state.waiting.iter())
+                .filter(|w| reach.get(&w.address) == Some(&Reach::Online))
+                .map(|w| w.address.clone())
+                .collect();
+            ready.dedup();
+            ready
+        };
+        for address in ready {
+            self.retry_open(&address);
+        }
+    }
+
+    /// Checks the machines that waiting locations need every
+    /// [`WAITING_CHECK`], so they open once the machine is back. Cold:
+    /// one clock read per poll while something waits.
+    pub fn check_waiting(&self) {
+        // Once, so the rail can tell projects on machines no longer trusted.
+        if !self.borrow().settings_ui.machines.known_loaded {
+            self.load_known_machines();
+        }
+        let due = {
+            let inner = self.borrow();
+            !inner.state.waiting.is_empty()
+                && (inner.settings_ui.machines.waiting_checked)
+                    .is_none_or(|at| at.elapsed() >= WAITING_CHECK)
+        };
+        if !due {
+            return;
+        }
+        // A machine that turns this one away says how long; asking sooner
+        // would only extend that. Read only once a check is due.
+        let busy = {
+            let inner = self.borrow();
+            let reach = inner.settings_ui.machines.reach.get();
+            let longest = (inner.state.waiting.iter())
+                .filter_map(|w| match reach.get(&w.address) {
+                    Some(Reach::Trouble(Trouble::Busy(wait))) => Some(*wait),
+                    _ => None,
+                })
+                .max();
+            longest.zip(inner.settings_ui.machines.waiting_checked)
+        };
+        if let Some((wait, at)) = busy
+            && at.elapsed() < std::time::Duration::from_secs(wait)
+        {
+            return;
+        }
+        self.load_known_machines();
+        let addresses: Vec<String> = {
+            let mut inner = self.borrow_mut();
+            inner.settings_ui.machines.waiting_checked = Some(std::time::Instant::now());
+            inner.dirty.sidebar = true;
+            inner.dirty.main = true;
+            inner
+                .state
+                .waiting
+                .iter()
+                .map(|w| w.address.clone())
+                .collect()
+        };
+        self.check_addresses(addresses);
+    }
+
+    /// Opens `reopen` the way it was asked for the first time.
+    pub fn reopen(&self, reopen: &Reopen) {
+        if reopen.global {
+            self.open_global_session(&reopen.input);
+        } else if reopen.temporary {
+            self.add_temporary_project(&reopen.input);
+        } else {
+            self.add_project(&reopen.input);
+        }
+    }
+
+    /// Checks on a thread whether each trusted machine answers and lets
+    /// this one in, for the rows of the Remote machines page. Cold: runs
+    /// when the page opens.
+    pub fn check_machines(&self) {
+        let paths = self.remote_paths();
+        let hosts: Vec<String> = keys::known_hosts_list(&paths.known_hosts())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        let slot = self.borrow().settings_ui.machines.reach.clone();
+        // Forgotten machines go.
+        slot.update(|reach| reach.retain(|address, _| hosts.contains(address)));
+        self.check_addresses(hosts);
+    }
+
+    /// Checks whether each of `addresses` answers and lets this one in, on
+    /// a thread per machine. One still being checked is left alone.
+    fn check_addresses(&self, hosts: Vec<String>) {
+        let paths = self.remote_paths();
+        let slot = self.borrow().settings_ui.machines.reach.clone();
+        let previous = slot.get();
+        let mut fresh = Vec::new();
+        slot.update(|reach| {
+            for address in hosts {
+                if reach.get(&address) != Some(&Reach::Checking) {
+                    reach.insert(address.clone(), Reach::Checking);
+                    fresh.push(address);
+                }
+            }
+        });
+        // What failed opens found out about each machine: a changed or
+        // refused key the row's own check has not seen yet.
+        let serious = |trouble: &Trouble| {
+            matches!(
+                trouble,
+                Trouble::Changed(_) | Trouble::Refused(_) | Trouble::Untrusted
+            )
+        };
+        let opened: Vec<(String, Trouble)> = {
+            let inner = self.borrow();
+            let projects = (inner.state.projects.iter()).filter_map(|project| {
+                let address = remote_address(&project.env)?;
+                let trouble = Trouble::of(inner.errors.get(&project.id)?)?;
+                Some((address.to_owned(), trouble))
+            });
+            let waiting = (inner.state.waiting.iter())
+                .filter_map(|w| Some((w.address.clone(), Trouble::of(&w.error)?)));
+            projects
+                .chain(waiting)
+                .filter(|(_, trouble)| serious(trouble))
+                .collect()
+        };
+        let wake = self.redraw_handle();
+        for address in fresh {
+            let (paths, slot, wake) = (paths.clone(), slot.clone(), wake.clone());
+            let before = match previous.get(&address) {
+                Some(reach @ Reach::Trouble(trouble)) if serious(trouble) => Some(reach.clone()),
+                _ => (opened.iter())
+                    .find(|(known, _)| *known == address)
+                    .map(|(_, trouble)| Reach::Trouble(trouble.clone())),
+            };
+            std::thread::spawn(move || {
+                let found = match cmdterm_remote::client::connect(&paths, &address) {
+                    Ok(_) => Reach::Online,
+                    Err(error) => Trouble::of(&error.to_string()).map_or_else(
+                        || Reach::Trouble(Trouble::Offline(error.to_string())),
+                        Reach::Trouble,
+                    ),
+                };
+                // A server that turns this address away for a while says
+                // nothing new about a key it refused or one that changed:
+                // that diagnosis stays.
+                let turned_away = matches!(&found, Reach::Trouble(Trouble::Busy(_)))
+                    || matches!(&found, Reach::Trouble(Trouble::Offline(reason)) if reason == "dropped");
+                let found = match before {
+                    Some(
+                        known @ Reach::Trouble(
+                            Trouble::Changed(_) | Trouble::Refused(_) | Trouble::Untrusted,
+                        ),
+                    ) if turned_away => known,
+                    _ => found,
+                };
+                slot.update(|reach| {
+                    reach.insert(address, found);
+                });
+                wake_up(&wake);
+            });
+        }
+    }
+
+    /// Lists the folders of the directory `typed` names up to its last
+    /// `/`, on a thread, when it is a location on another machine: the
+    /// project prompt suggests them, since the file chooser only sees this
+    /// one. Cold: runs when the typed directory changes.
+    pub fn browse_folders(&self, typed: &str) {
+        let slot = self.borrow().settings_ui.machines.folders.clone();
+        let Some((dir, _)) = typed.trim().rsplit_once('/') else {
+            return;
+        };
+        let dir = format!("{dir}/");
+        if slot.get().dir == dir {
+            return;
+        }
+        let Some((env, path)) = crate::workspace::parse_location(&dir) else {
+            return;
+        };
+        if env.is_local() {
+            return;
+        }
+        slot.set(Folders {
+            dir: dir.clone(),
+            names: Vec::new(),
+            loading: true,
+            problem: None,
+        });
+        let wake = self.redraw_handle();
+        std::thread::spawn(move || {
+            // `~` is the home there, which only a shell there knows.
+            let script = r#"p=$1; case $p in "~"*) p="$HOME${p#"~"}";; esac; cd -- "$p" 2>/dev/null && ls -1Ap"#;
+            let output = env
+                .command("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .arg(path.as_os_str())
+                .output();
+            // The client exits with 255 when it cannot reach or log in to
+            // the machine; a folder that is missing lists nothing.
+            let (mut names, problem): (Vec<String>, Option<String>) = match output {
+                Ok(out) if out.status.code() == Some(255) => (
+                    Vec::new(),
+                    Some(String::from_utf8_lossy(&out.stderr).into_owned()),
+                ),
+                Ok(out) => (
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .filter_map(|line| line.strip_suffix('/'))
+                        .map(str::to_owned)
+                        .collect(),
+                    None,
+                ),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            };
+            names.sort_by_key(|name| (name.starts_with('.'), name.to_lowercase()));
+            names.truncate(500);
+            slot.update(|folders| {
+                // A newer directory was typed meanwhile: it has its own.
+                if folders.dir == dir {
+                    *folders = Folders {
+                        dir,
+                        names,
+                        loading: false,
+                        problem,
+                    };
+                }
+            });
+            wake_up(&wake);
+        });
+    }
+
+    /// Puts `location` into the project prompt, as a click on a suggested
+    /// folder does, and lists that folder's own folders.
+    pub fn complete_folder(&self, location: &str) {
+        {
+            let mut inner = self.borrow_mut();
+            inner.palette.query = location.to_owned();
+            inner.dirty.palette = true;
+        }
+        self.browse_folders(location);
+    }
+
+    /// Reads which machines this one trusts, for the palette's entries.
+    /// Cold: once per opening of the palette.
+    pub fn load_known_machines(&self) {
+        let paths = self.remote_paths();
+        let known = keys::known_hosts_list(&paths.known_hosts())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        let mut inner = self.borrow_mut();
+        inner.settings_ui.machines.known = known;
+        inner.settings_ui.machines.known_loaded = true;
     }
 
     pub fn dismiss_probe(&self) {
@@ -699,6 +1294,32 @@ impl Workspace {
     }
 
     /// Removes a server from `known_hosts`. Its key has to be trusted again.
+    /// Forget on a trusted machine's row: the first click asks, by turning
+    /// the button into a confirmation; the second forgets.
+    pub fn forget_machine_clicked(&self, address: &str) {
+        let confirmed = {
+            let mut inner = self.borrow_mut();
+            let ui = &mut inner.settings_ui.machines;
+            let confirmed = ui.forget_armed.as_deref() == Some(address);
+            ui.forget_armed = (!confirmed).then(|| address.to_owned());
+            inner.dirty.settings = true;
+            confirmed
+        };
+        if confirmed {
+            // A machine forgotten for its changed key is fetched again at
+            // once, to compare its new key and trust it.
+            let changed = matches!(
+                self.borrow().settings_ui.machines.reach.get().get(address),
+                Some(Reach::Trouble(Trouble::Changed(_)))
+            );
+            self.forget_machine(address);
+            if changed {
+                self.borrow_mut().settings_ui.machines.form.address = address.to_owned();
+                self.probe_machine();
+            }
+        }
+    }
+
     pub fn forget_machine(&self, address: &str) {
         let paths = self.remote_paths();
         match keys::forget_host(&paths.known_hosts(), address) {
@@ -909,6 +1530,22 @@ impl Workspace {
 
     /// Removes a key from `authorized_keys`. Its sessions that are logged in
     /// keep running until they end.
+    /// Remove on an allowed key: the first click asks, the second removes.
+    pub fn remove_allowed_clicked(&self, key: &PublicKey) {
+        let id = format!("key:{}", key.fingerprint());
+        let confirmed = {
+            let mut inner = self.borrow_mut();
+            let ui = &mut inner.settings_ui.machines;
+            let confirmed = ui.forget_armed.as_deref() == Some(id.as_str());
+            ui.forget_armed = (!confirmed).then_some(id);
+            inner.dirty.settings = true;
+            confirmed
+        };
+        if confirmed {
+            self.remove_allowed(key);
+        }
+    }
+
     pub fn remove_allowed(&self, key: &PublicKey) {
         match keys::unauthorize(&self.remote_paths().authorized_keys(), key) {
             Ok(_) => self.toast_done(self.tr().toast_key_removed),
@@ -1478,14 +2115,27 @@ impl Workspace {
             let Some(id) = inner.state.active_project else {
                 return;
             };
+            let network = inner.settings.sandbox.network;
+            let tr = inner.tr;
             let Some(project) = inner.state.project_mut(id).filter(|_| !path.is_empty()) else {
                 return;
             };
+            let refused = match folder_use(&project.env, &path, network) {
+                FolderUse::NotAbsolute => Some(tr.project_path_not_absolute),
+                FolderUse::AbsoluteOnly => Some(tr.project_path_absolute_only),
+                FolderUse::Applies | FolderUse::NeedsNetwork => None,
+            };
+            if let Some(error) = refused {
+                inner.settings_ui.machines.form.project_path_error = Some(error.to_owned());
+                inner.dirty.settings = true;
+                return;
+            }
             let list = project.sandbox.list_mut(writable);
             if !list.contains(&path) {
                 list.push(path.clone());
             }
             inner.settings_ui.machines.form.project_path.clear();
+            inner.settings_ui.machines.form.project_path_error = None;
             inner.dirty.settings = true;
             let added = (inner.tr.toast_path_added)(&path);
             inner.toast(false, added);
@@ -1755,6 +2405,86 @@ impl Workspace {
     }
 }
 
+/// Whether a project folder as typed applies to a project on `env`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderUse {
+    Applies,
+    /// Neither absolute nor under `~/`, which no machine resolves.
+    NotAbsolute,
+    /// Under `~/` on a machine whose home the app does not know: an SSH
+    /// host or a VM, see `runtime::sandbox_env`.
+    AbsoluteOnly,
+    /// Under `~/` on a scriptschnell-term server, which resolves it only
+    /// while it runs the sandbox's proxy, so with `sandbox.network` on.
+    NeedsNetwork,
+}
+
+/// How `path`, a project folder, applies on `env`; `network` is
+/// `sandbox.network`. A local project expands `~/` itself, a server
+/// does in its own home (`remote_sandbox::request`), and other machines
+/// take absolute paths only, which start with `/` there whatever this
+/// machine is.
+pub(crate) fn folder_use(env: &cmdterm_env::Environment, path: &str, network: bool) -> FolderUse {
+    let home = path.starts_with("~/");
+    if env.is_local() {
+        return if home || std::path::Path::new(path).is_absolute() {
+            FolderUse::Applies
+        } else {
+            FolderUse::NotAbsolute
+        };
+    }
+    match (path.starts_with('/'), home) {
+        (true, _) => FolderUse::Applies,
+        (false, false) => FolderUse::NotAbsolute,
+        _ if crate::remote_sandbox::server_of(env).is_none() => FolderUse::AbsoluteOnly,
+        _ if network => FolderUse::Applies,
+        _ => FolderUse::NeedsNetwork,
+    }
+}
+
+#[cfg(test)]
+mod trouble_tests {
+    use super::Trouble;
+
+    #[test]
+    fn remote_errors_read_as_what_fixes_them() {
+        let untrusted = "scriptschnell-term-remote: box:7722: the key of box is not trusted yet \
+            (SHA3-256:abc). Run `scriptschnell-term-remote trust box:7722` and compare the fingerprint";
+        assert_eq!(Trouble::of(untrusted), Some(Trouble::Untrusted));
+        assert_eq!(
+            Trouble::of("the key of box CHANGED to SHA3-256:x. Someone may be intercepting"),
+            Some(Trouble::Changed("SHA3-256:x".to_owned()))
+        );
+        assert_eq!(
+            Trouble::of("handshake: server hello has the wrong size"),
+            Some(Trouble::Offline("dropped".to_owned()))
+        );
+        assert_eq!(
+            Trouble::of(&format!(
+                "{}; try again in 42 s",
+                cmdterm_remote::handshake::BUSY_MESSAGE
+            )),
+            Some(Trouble::Busy(42))
+        );
+        assert_eq!(
+            Trouble::of("command exited with 255: server refused login: key not authorized\n"),
+            Some(Trouble::Refused("key not authorized".to_owned()))
+        );
+        assert_eq!(
+            Trouble::of(
+                "command exited with 255: scriptschnell-term-remote: box:7722: could not connect \
+                 to box:7722: Connection refused (os error 111)"
+            ),
+            Some(Trouble::Offline("Connection refused".to_owned()))
+        );
+        assert_eq!(
+            Trouble::of("box:7722 did not resolve"),
+            Some(Trouble::Offline("unknown host".to_owned()))
+        );
+        assert_eq!(Trouble::of("fatal: not a git repository"), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::state::{SettingsStore, StateStore};
@@ -1767,6 +2497,35 @@ mod tests {
             SettingsStore::new(root.join("cfg/settings.json")),
             &root.join("cfg/extensions"),
         )
+    }
+
+    #[test]
+    fn project_folders_apply_where_their_machine_resolves_them() {
+        use cmdterm_env::{Environment, RemoteTarget, SshTarget};
+        let local = Environment::Local;
+        let server = Environment::Remote(RemoteTarget::new("box"));
+        let mut vm = RemoteTarget::new("box");
+        vm.vm = Some("ci".into());
+        let (ssh, vm) = (
+            Environment::Ssh(SshTarget::new("host")),
+            Environment::Remote(vm),
+        );
+        assert_eq!(folder_use(&local, "~/shared", false), FolderUse::Applies);
+        assert_eq!(folder_use(&local, "relative", true), FolderUse::NotAbsolute);
+        assert_eq!(folder_use(&server, "~/shared", true), FolderUse::Applies);
+        assert_eq!(
+            folder_use(&server, "~/shared", false),
+            FolderUse::NeedsNetwork
+        );
+        assert_eq!(folder_use(&server, "/srv/data", false), FolderUse::Applies);
+        assert_eq!(
+            folder_use(&server, "C:\\data", true),
+            FolderUse::NotAbsolute
+        );
+        for env in [&ssh, &vm] {
+            assert_eq!(folder_use(env, "/srv/data", true), FolderUse::Applies);
+            assert_eq!(folder_use(env, "~/shared", true), FolderUse::AbsoluteOnly);
+        }
     }
 
     #[test]

@@ -983,6 +983,7 @@ impl Workspace {
         let state = store.load();
         let settings = settings_store.load();
         let tr = Lang::resolve(settings.as_ref().map_or("", |s| s.language.as_str())).strings();
+        cmdterm_env::set_client_language(Lang::of(tr).id());
         let state = match state {
             Ok(state) => state,
             Err(error) => {
@@ -1568,6 +1569,7 @@ impl Workspace {
                 inner.vcs.send(watch(project, inner.settings.jj));
                 inner.settings_ui.machines.form.project_env_value.clear();
                 inner.settings_ui.machines.form.project_env_error = None;
+                inner.settings_ui.machines.form.project_path_error = None;
             }
             project.active_worktree = Some(path.to_path_buf());
             let env = project.env.clone();
@@ -2888,6 +2890,7 @@ impl Workspace {
             inner.settings.language = id.to_owned();
             inner.dirty.settings = true;
             let tr = Lang::resolve(id).strings();
+            cmdterm_env::set_client_language(Lang::resolve(id).id());
             if !std::ptr::eq(tr, inner.tr) {
                 inner.tr = tr;
                 inner.dirty.full = true;
@@ -2906,6 +2909,7 @@ impl Workspace {
             let inner = &mut *inner;
             inner.settings = Settings::default();
             inner.tr = Lang::resolve(&inner.settings.language).strings();
+            cmdterm_env::set_client_language(Lang::of(inner.tr).id());
             inner.update_proxies();
             inner.dirty.full = true;
         }
@@ -3150,6 +3154,7 @@ impl Workspace {
             let inner = &mut *inner;
             inner.settings = settings;
             inner.tr = Lang::resolve(&inner.settings.language).strings();
+            cmdterm_env::set_client_language(Lang::of(inner.tr).id());
             inner.update_proxies();
             inner.dirty.full = true;
         }
@@ -3180,11 +3185,25 @@ impl Workspace {
         if cmdterm_env::sandbox_warnings_pending() {
             self.report_sandbox_warnings();
         }
+        let reached = self.0.borrow().settings_ui.machines.reach.changed();
+        if reached {
+            self.reopen_reached();
+            let mut inner = self.0.borrow_mut();
+            if !inner.state.waiting.is_empty() {
+                inner.dirty.sidebar = true;
+                inner.dirty.main = true;
+            }
+        }
+        self.check_waiting();
         {
             let mut inner = self.0.borrow_mut();
+            if inner.settings_ui.machines.folders.changed() && inner.palette.open {
+                inner.dirty.palette = true;
+            }
             let probed = inner.settings_ui.machines.probe.changed()
                 | inner.settings_ui.machines.vpn.changed()
-                | inner.settings_ui.machines.secrets.changed();
+                | inner.settings_ui.machines.secrets.changed()
+                | reached;
             let agents = inner.settings_ui.agents.changed();
             if (agents || probed) && inner.settings_ui.open {
                 inner.dirty.settings = true;
@@ -3480,6 +3499,22 @@ impl Workspace {
                         }
                     }
                 }
+                // A project on another machine keeps its worktrees' branches,
+                // so the rail still names them while the machine is offline.
+                let mut branches_changed = false;
+                if let Some(state) = inner.state.project_mut(project)
+                    && !state.env.is_local()
+                {
+                    for worktree in &snapshot.worktrees {
+                        if let Some(config) =
+                            state.worktrees.iter_mut().find(|c| c.path == worktree.path)
+                            && config.branch != worktree.branch
+                        {
+                            config.branch.clone_from(&worktree.branch);
+                            branches_changed = true;
+                        }
+                    }
+                }
                 if inner.snapshots.insert(project, *snapshot).is_none() {
                     // Tasks for the project wait for its worktrees.
                     inner.tasks.look_again();
@@ -3494,19 +3529,46 @@ impl Workspace {
                 if recorded {
                     self.save();
                     self.reread_project(project);
+                } else if branches_changed {
+                    self.save();
                 }
+                // Extensions may wait for this project's machine to answer.
+                self.announce_waiting(project);
                 // Change request pages may wait for this repository.
                 self.ask_waiting_discussions();
                 // So may launches of agents into this project.
                 self.resume_launches(project);
             }
             Reply::Error { project, message } => {
-                self.0.borrow_mut().errors.insert(project, message.clone());
+                let (before, address) = {
+                    let mut inner = self.0.borrow_mut();
+                    let before = inner.errors.insert(project, message.clone());
+                    let address = inner
+                        .state
+                        .project(project)
+                        .and_then(|p| crate::machines::remote_address(&p.env))
+                        .map(str::to_owned);
+                    (before, address)
+                };
                 if message.starts_with("could not add worktree") {
                     self.fail_launches(project, &message);
                 }
                 self.fail_unloaded_launches(project, &message);
-                self.notify(message);
+                // Polls of a machine that stays offline fail the same way
+                // each time; the rail shows it, and the notice comes once.
+                if before.as_deref() == Some(message.as_str()) {
+                    return;
+                }
+                let trouble = address
+                    .as_deref()
+                    .and_then(|address| Some((address, crate::machines::Trouble::of(&message)?)));
+                match trouble {
+                    Some((address, trouble)) => {
+                        let text = trouble.notice(self.tr(), address);
+                        self.0.borrow_mut().push_machine_notice(address, text);
+                    }
+                    None => self.notify(message),
+                }
             }
             Reply::WorktreeAdded { project, path } => {
                 self.activate_worktree(project, &path);
@@ -3562,9 +3624,29 @@ impl Workspace {
                 self.select_project(id);
                 self.save();
             }
-            Reply::DiscoverFailed { input, message } => {
-                self.clear_pending(&input);
-                self.notify(format!("{input}: {message}"));
+            Reply::DiscoverFailed {
+                input,
+                message,
+                global,
+            } => {
+                let temporary = self.clear_pending(&input);
+                let address = parse_location(&input)
+                    .and_then(|(env, _)| crate::machines::remote_address(&env).map(str::to_owned));
+                // A remote machine's refusal says what to do about it, and
+                // the settings show the step that fixes it.
+                match (address, crate::machines::Trouble::of(&message)) {
+                    (Some(address), Some(trouble)) => {
+                        let text = trouble.notice(self.tr(), &address);
+                        self.0.borrow_mut().push_machine_notice(&address, text);
+                        let reopen = crate::machines::Reopen {
+                            input,
+                            global,
+                            temporary,
+                        };
+                        self.offer_fix(&address, &trouble, reopen, &message);
+                    }
+                    _ => self.notify(format!("{input}: {message}")),
+                }
             }
         }
     }
@@ -5036,6 +5118,25 @@ impl Inner {
         self.show_notice(text);
     }
 
+    /// [`Self::push_notice`] about the remote machine at `address`: its
+    /// card in the notifications names the machine and opens its page.
+    pub(crate) fn push_machine_notice(&mut self, address: &str, text: String) {
+        crate::logs::info("notice", &text);
+        if self.notices.len() == MAX_NOTICES {
+            self.notices.pop_front();
+        }
+        self.notifications.push(
+            crate::notifications::Topic::Machine {
+                address: address.to_owned(),
+                text: text.clone(),
+            },
+            true,
+        );
+        self.notices.push_back(Notice::new(text));
+        self.dirty.status = true;
+        arm_notice_expiry(self.wake.clone());
+    }
+
     /// Shows a notice without logging it.
     pub(crate) fn show_notice(&mut self, text: String) {
         if self.notices.len() == MAX_NOTICES {
@@ -5690,7 +5791,8 @@ impl Inner {
                         let (control, mut control_vars, sockets, seat) =
                             self.terminal_control(env, worktree, saved);
                         // Signing and the SSH agent on this machine, for a
-                        // terminal on a scriptschnell-term server's host.
+                        // terminal on a scriptschnell-term server's host or
+                        // in one of its VMs.
                         if let Some(value) =
                             crate::remote_sandbox::forwards(env, &self.settings.remote)
                         {

@@ -63,7 +63,9 @@ use crate::vault::{Entry, Kind, Vault};
 
 mod forward;
 
-pub use forward::{FORWARD_VAR, Forwards};
+pub use forward::{FORWARD_VAR, Forwards, GUEST_FORWARD_VAR};
+#[cfg(unix)]
+pub(crate) use forward::{add_git_config, bridge_program};
 
 /// The program of the channel that prepares a sandbox.
 pub const PROGRAM: &str = "cmdterm-remote:sandbox";
@@ -127,6 +129,17 @@ pub struct SandboxRequest {
     /// see, such as `.ssh`: the client's hidden paths and its extensions'.
     #[serde(default)]
     pub home_hidden: Vec<String>,
+    /// The project's own folders that sandboxes may write, as its Project
+    /// page lists them: absolute paths on this server, or paths that start
+    /// with `~/` in its home directory. One that is missing here, holds a
+    /// hidden path, or lies in or holds this server's own directories is
+    /// left out.
+    #[serde(default)]
+    pub project_writable: Vec<String>,
+    /// The same for the project's folders that sandboxes may read. They
+    /// show through hidden paths and stay read-only inside writable ones.
+    #[serde(default)]
+    pub project_readable: Vec<String>,
     /// Files that stand in for sandbox files, as (sandbox path, content):
     /// extensions' configuration files with fakes. A path that starts with
     /// `~/` is in this server's home directory.
@@ -203,6 +216,15 @@ pub struct SandboxGrant {
     pub writable: Vec<String>,
     #[serde(default)]
     pub read_only: Vec<String>,
+    /// Paths that show through the hidden ones: the project's readable
+    /// folders, which `read_only` lists too.
+    #[serde(default)]
+    pub readable: Vec<String>,
+    /// Whether this server took the request's project folders. Then the
+    /// lists above hold the ones that apply, and the client binds none of
+    /// its own. Servers from before leave it false.
+    #[serde(default)]
+    pub project_folders: bool,
     /// Directories the sandbox must not see: this server's keys, its vault
     /// and the copies of agents' credentials.
     #[serde(default)]
@@ -908,9 +930,13 @@ impl Sandboxes {
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect()
         };
-        let writable = (in_home(&request.home_writable).into_iter())
+        let mut writable: Vec<PathBuf> = (in_home(&request.home_writable).into_iter())
             .filter(|path| !covered(path))
             .collect();
+        let project_readable = self.project_folders(&request.project_readable, &own, &hidden);
+        writable.extend(self.project_folders(&request.project_writable, &own, &hidden));
+        let mut read_only = in_home(&request.home_read_only);
+        read_only.extend(project_readable.iter().cloned());
         let read_only_files = self.stand_ins(owner, &hash, &request.files, &hidden);
         let (hidden_dirs, hidden_files): (Vec<PathBuf>, Vec<PathBuf>) =
             (own.into_iter().chain(hidden)).partition(|path| path.is_dir());
@@ -921,11 +947,49 @@ impl Sandboxes {
             files,
             read_only_files,
             writable: strings(writable),
-            read_only: strings(in_home(&request.home_read_only)),
+            read_only: strings(read_only),
+            readable: strings(project_readable),
+            project_folders: true,
             hidden_dirs: strings(hidden_dirs),
             hidden_files: strings(hidden_files),
             scope,
         })
+    }
+
+    /// The project folders of `list` that apply here, by their real paths:
+    /// absolute ones and `~/` ones in the home directory that exist, as
+    /// [`SandboxRequest::project_writable`] describes. `own` are this
+    /// server's directories and `hidden` the request's hidden paths. A
+    /// folder may be a hidden path, which it then shows, but not hold one.
+    fn project_folders(
+        &self,
+        list: &[String],
+        own: &[PathBuf],
+        hidden: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let real = |path: &PathBuf| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let own: Vec<PathBuf> = own.iter().flat_map(|p| [p.clone(), real(p)]).collect();
+        let hidden: Vec<PathBuf> = hidden.iter().flat_map(|p| [p.clone(), real(p)]).collect();
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for entry in list {
+            let path = match entry.strip_prefix("~/") {
+                Some(rest) => match &self.home {
+                    Some(home) => home_path(home, rest.trim_end_matches('/')),
+                    None => None,
+                },
+                None if entry.starts_with('/') => Some(PathBuf::from(entry)),
+                None => None,
+            };
+            let Some(path) = path.and_then(|path| std::fs::canonicalize(path).ok()) else {
+                continue;
+            };
+            let mine = (own.iter()).any(|dir| dir.starts_with(&path) || path.starts_with(dir));
+            let holds_hidden = (hidden.iter()).any(|h| *h != path && h.starts_with(&path));
+            if !mine && !holds_hidden && !folders.contains(&path) {
+                folders.push(path);
+            }
+        }
+        folders
     }
 
     /// The proxy of one project of `owner`, started the first time with the
@@ -1469,6 +1533,53 @@ mod tests {
             sign_wait: AtomicU64::new(1),
             forwards: Mutex::default(),
         })
+    }
+
+    #[test]
+    fn project_folders_resolve_on_the_server_and_skip_its_own_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes = sandboxes(dir.path());
+        for made in [
+            "home/shared",
+            "home/.ssh",
+            "home/src",
+            "keys/sub",
+            "srv/data",
+        ] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        std::fs::write(dir.path().join("home/.ssh/known_hosts"), "").unwrap();
+        let real = |p: &str| {
+            std::fs::canonicalize(dir.path().join(p))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let absolute = |p: &str| dir.path().join(p).to_string_lossy().into_owned();
+        let request = SandboxRequest {
+            project: "/srv/p".into(),
+            home_hidden: vec![".ssh".into()],
+            project_writable: vec![
+                "~/shared/".into(),
+                absolute("srv/data"),
+                // Holds the hidden `.ssh`, lies in the keys, holds them,
+                // is missing, is relative or climbs out of the home.
+                "~/".into(),
+                absolute("keys/sub"),
+                absolute(""),
+                "~/missing".into(),
+                "relative".into(),
+                "~/../srv".into(),
+            ],
+            project_readable: vec!["~/.ssh/known_hosts".into(), "~/src".into()],
+            ..SandboxRequest::default()
+        };
+        let grant = sandboxes.prepare("o", &request).unwrap();
+        assert!(grant.project_folders);
+        assert_eq!(grant.writable, [real("home/shared"), real("srv/data")]);
+        let readable = [real("home/.ssh/known_hosts"), real("home/src")];
+        assert_eq!(grant.readable, readable);
+        assert_eq!(grant.read_only, readable);
     }
 
     fn claude() -> LoginRule {

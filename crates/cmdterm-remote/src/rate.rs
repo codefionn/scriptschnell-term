@@ -73,6 +73,25 @@ impl Attempts {
         true
     }
 
+    /// How long until `ip` may try again: until its oldest attempt in the
+    /// window leaves it. Zero when it may try now.
+    pub fn retry_after(&self, ip: IpAddr) -> Duration {
+        let now = Instant::now();
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(times) = map.get(&counted(ip)) else {
+            return Duration::ZERO;
+        };
+        let recent: Vec<&Instant> = (times.iter())
+            .filter(|t| now.duration_since(**t) < WINDOW)
+            .collect();
+        if recent.len() < MAX_PER_ADDRESS {
+            return Duration::ZERO;
+        }
+        recent.first().map_or(Duration::ZERO, |oldest| {
+            WINDOW - now.duration_since(**oldest)
+        })
+    }
+
     /// Takes back the newest attempt of `ip`, after its connection logged
     /// in with an authorized key.
     pub fn forgive(&self, ip: IpAddr) {

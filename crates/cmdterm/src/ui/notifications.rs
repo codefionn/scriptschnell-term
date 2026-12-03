@@ -418,6 +418,22 @@ fn card(
                 .with_ref(update_ref),
         );
     }
+    if let Topic::Machine { address, .. } = &item.topic {
+        let open = ws.clone();
+        buttons = buttons.child(
+            Button::new((tr.open_machine_settings)(address))
+                .display(tr.section_remote)
+                .width(super::text_button_width(tr.section_remote, 12.5))
+                .appearance(ButtonAppearance::Outline)
+                .text_size(12.5)
+                .height(28.0)
+                .on_click(move || {
+                    open.close_notifications();
+                    open.show_settings_section(crate::ui::SettingsSection::Remote);
+                    open.open_settings();
+                }),
+        );
+    }
     if !item.busy {
         let dismiss = ws.clone();
         buttons = buttons.child(
@@ -509,6 +525,7 @@ fn outdated_card(
 pub fn text(tr: &Strings, topic: &Topic) -> (String, String) {
     match topic {
         Topic::Notice(text) => (tr.notice_title.to_owned(), text.clone()),
+        Topic::Machine { text, .. } => (tr.machine_notice_title.to_owned(), text.clone()),
         Topic::IntegrationOutdated { agent, env } => (
             (tr.integration_outdated)(agent.name(), env.label()),
             tr.integration_outdated_body.to_owned(),

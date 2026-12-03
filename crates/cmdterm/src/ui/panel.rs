@@ -33,7 +33,7 @@ pub fn panel(ws: &Workspace, size: Size) -> impl View + use<> {
     let scheme = ws.borrow().scheme;
     let content = ws.with_active(|live| -> Box<dyn View> {
         let Some(live) = live else {
-            return Box::new(empty_state(ws));
+            return empty_state(ws);
         };
         if live.layout().len() == 1 {
             let view = pane_view(ws, live.pane_panel(0), 0, size, &style, true);
@@ -592,7 +592,7 @@ fn pane_view(
                 view
             }
         }
-        None => Box::new(empty_state(ws)),
+        None => empty_state(ws),
     }
 }
 
@@ -637,13 +637,18 @@ fn bar_page(
     )
 }
 
-fn empty_state(ws: &Workspace) -> impl View + use<> {
+fn empty_state(ws: &Workspace) -> Box<dyn View> {
     let muted = ws.borrow().scheme.muted_theme();
     let tr = ws.tr();
     let press = |action: &Action, otherwise: &str| match ws.borrow().keymap.keys_for(action) {
         Some(keys) => (tr.press)(&keys.to_string()),
         None => otherwise.to_owned(),
     };
+    // Nothing open, but locations wait for their machines: they come first,
+    // with what can be done about each.
+    if ws.borrow().active_key().is_none() && !ws.borrow().state.waiting.is_empty() {
+        return Box::new(waiting_state(ws));
+    }
     let (title, message) = if ws.borrow().state.projects.is_empty() {
         (
             tr.open_a_project,
@@ -686,6 +691,92 @@ fn empty_state(ws: &Workspace) -> impl View + use<> {
         column = column
             .child(Fill::new(1.0, 4.0, Color::TRANSPARENT))
             .child(list);
+    }
+    Box::new(column)
+}
+
+/// The locations waiting for their machines, when nothing else is open:
+/// each with why it waits and the ways on.
+fn waiting_state(ws: &Workspace) -> impl View + use<> {
+    let inner = ws.borrow();
+    let tr = inner.tr;
+    let scheme = inner.scheme;
+    let reach = inner.settings_ui.machines.reach.get();
+    let mut column = Column::new()
+        .gap(8.0)
+        .child(Text::new(tr.waiting_title).size(20.0))
+        .child(ThemeProvider::new(
+            scheme.muted_theme(),
+            Text::new(tr.waiting_message).size(13.0),
+        ));
+    for waiting in &inner.state.waiting {
+        let name = super::rail::waiting_name(tr, waiting);
+        let reason = super::rail::waiting_reason(&inner, waiting, reach.get(&waiting.address));
+        let (retry, settings, remove) = (ws.clone(), ws.clone(), ws.clone());
+        // A machine that turns this one away for a while cannot be tried
+        // sooner; the app tries again by itself once it may.
+        let busy = match reach.get(&waiting.address) {
+            Some(crate::machines::Reach::Trouble(trouble)) => {
+                matches!(trouble, crate::machines::Trouble::Busy(_))
+            }
+            Some(_) => false,
+            None => matches!(
+                crate::machines::Trouble::of(&waiting.error),
+                Some(crate::machines::Trouble::Busy(_))
+            ),
+        };
+        let (address, input) = (waiting.address.clone(), waiting.input.clone());
+        let button = |name: String, display: &'static str| {
+            Button::new(name)
+                .display(display)
+                .appearance(ButtonAppearance::Outline)
+                .text_size(13.0)
+                .height(30.0)
+                .width(super::text_button_width(display, 13.0).max(96.0))
+        };
+        column = column
+            .child(Fill::new(1.0, 6.0, Color::TRANSPARENT))
+            .child(Text::new((tr.waiting_on)(&name, &waiting.address)).size(15.0))
+            .child(ThemeProvider::new(
+                schnellui::widgets::Theme {
+                    text: scheme.lanes[3],
+                    ..scheme.theme()
+                },
+                Text::new(reason).size(13.0),
+            ))
+            .child(
+                Row::new()
+                    .gap(8.0)
+                    .child(
+                        button((tr.try_again_named)(&waiting.address), tr.try_again)
+                            .disabled(busy)
+                            .on_click(move || {
+                                retry.retry_open(&address);
+                            }),
+                    )
+                    .child(
+                        button(
+                            (tr.open_machine_settings)(&waiting.address),
+                            tr.section_remote,
+                        )
+                        .on_click(move || {
+                            settings.show_settings_section(super::SettingsSection::Remote);
+                            settings.open_settings();
+                        }),
+                    )
+                    .child(
+                        button(
+                            format!(
+                                "{}: {}",
+                                tr.waiting_remove,
+                                (tr.waiting_on)(&name, &waiting.address)
+                            ),
+                            tr.waiting_remove,
+                        )
+                        .appearance(ButtonAppearance::Ghost)
+                        .on_click(move || remove.drop_waiting(&input)),
+                    ),
+            );
     }
     column
 }

@@ -105,6 +105,13 @@ impl Fusion {
         self.found.changed()
     }
 
+    /// How many projects the machine at `address` shares, once it answered.
+    fn shared(&self, address: &str) -> Option<usize> {
+        (self.found.get().iter())
+            .find(|listing| listing.address == address)
+            .and_then(|listing| listing.projects.as_ref().ok().map(Vec::len))
+    }
+
     /// Whether the last ask of the machine at `address` got no answer.
     fn unreachable(&self, address: &str) -> bool {
         self.found
@@ -257,6 +264,16 @@ impl Workspace {
     pub fn fused_unreachable(&self, address: &str) -> bool {
         let address = RemoteTarget::new(address).address;
         self.is_fused(&address) && self.borrow().fusion.unreachable(&address)
+    }
+
+    /// How many projects the fused machine at `address` shares, once it
+    /// answered; `None` while it was not asked yet or did not answer.
+    pub fn fused_shared(&self, address: &str) -> Option<usize> {
+        let address = RemoteTarget::new(address).address;
+        if !self.is_fused(&address) {
+            return None;
+        }
+        self.borrow().fusion.shared(&address)
     }
 
     /// The switch on a trusted machine's row: shows its projects in the

@@ -20,6 +20,12 @@
 //!   one gave. A login waits up to two minutes for a connected client and
 //!   fails at once without one; an `ssh-keygen -Y sign` signature waits as
 //!   long as a commit's.
+//!
+//! Terminals in the key's VMs get the same proxy and agent through the
+//! VM's vsock device: [`Sandboxes::forward_vm`] asks the guest agent for
+//! them with [`GUEST_FORWARD_VAR`], and [`Sandboxes::relay_vm`]
+//! listens where Firecracker connects the guest's connections to the host
+//! (see `guest.rs`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +44,9 @@ use crate::proto::OpenSpec;
 
 /// The variable through which the app asks for signing and the SSH agent.
 pub const FORWARD_VAR: &str = "CMDTERM_REMOTE_FORWARD";
+/// The variable through which this server asks a VM's guest agent for
+/// them, see `guest.rs`.
+pub const GUEST_FORWARD_VAR: &str = "CMDTERM_GUEST_FORWARD";
 
 /// How long the list of keys waits for a connected client.
 #[cfg(unix)]
@@ -89,11 +98,16 @@ impl Forwards {
 /// One client key's signing proxy and SSH agent on this server.
 #[derive(Default)]
 pub(super) struct HostForward {
-    /// The proxy and the variables that reach it.
-    sign: Option<(NetworkProxy, Vec<(String, String)>)>,
+    /// The proxy and its URL.
+    sign: Option<(NetworkProxy, String)>,
+    /// The program git runs as `gpg` on the host.
+    bridge: Option<String>,
     // Windows servers have no agent socket.
     #[cfg_attr(not(unix), allow(dead_code))]
     agent: Option<PathBuf>,
+    /// The sockets of the key's VMs that reach the proxy and the agent.
+    #[cfg(unix)]
+    vm_relays: std::collections::HashSet<PathBuf>,
 }
 
 impl Sandboxes {
@@ -121,6 +135,92 @@ impl Sandboxes {
         spec
     }
 
+    /// `spec` for a terminal in a VM of `owner`: [`FORWARD_VAR`] becomes
+    /// [`GUEST_FORWARD_VAR`] with the forwards that started, and
+    /// the signing proxy's URL, which the guest agent points at a port of
+    /// its own. [`Self::relay_vm`] then connects the guest to them.
+    pub fn forward_vm(&self, owner: &str, spec: &OpenSpec) -> OpenSpec {
+        let wanted = Forwards::of(spec);
+        let mut spec = spec.clone();
+        spec.vars.retain(|(key, _)| key != FORWARD_VAR);
+        let mut started = Forwards::default();
+        if wanted.sign {
+            match self.sign_proxy(owner) {
+                Ok(url) => {
+                    spec.vars.push((cmdterm_env::SIGN_PROXY_VAR.into(), url));
+                    started.sign = true;
+                }
+                Err(error) => crate::server::log(&format!("signing for VM terminals: {error}")),
+            }
+        }
+        if wanted.agent {
+            match self.host_agent(owner) {
+                Ok(_) => started.agent = true,
+                Err(error) => crate::server::log(&format!("SSH agent for VM terminals: {error}")),
+            }
+        }
+        if let Some(value) = started.value() {
+            spec.vars.push((GUEST_FORWARD_VAR.into(), value));
+        }
+        spec
+    }
+
+    /// Listens for the connections of a VM of `owner`, whose vsock socket
+    /// is `socket`, to the signing proxy and the agent the key has, once
+    /// per socket. A VM's directory is private to this user.
+    #[cfg(unix)]
+    pub fn relay_vm(&self, owner: &str, socket: &Path) {
+        use crate::guest::{AGENT_PORT, SIGN_PORT, port_path, splice};
+        let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(forward) = forwards.get_mut(owner) else {
+            return;
+        };
+        let proxy = (forward.sign.as_ref()).map(|(proxy, _)| proxy.endpoint().port);
+        let targets = [
+            (SIGN_PORT, proxy.map(Target::Proxy)),
+            (AGENT_PORT, forward.agent.clone().map(Target::Agent)),
+        ];
+        for (port, target) in targets {
+            let Some(target) = target else {
+                continue;
+            };
+            let path = port_path(socket, port);
+            if forward.vm_relays.contains(&path) && path.exists() {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+            let listener = match std::os::unix::net::UnixListener::bind(&path) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    crate::server::log(&format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            let _ = crate::sys::set_mode(&path, 0o600);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    match &target {
+                        Target::Proxy(port) => {
+                            if let Ok(upstream) = std::net::TcpStream::connect(("127.0.0.1", *port))
+                            {
+                                splice(stream, upstream);
+                            }
+                        }
+                        Target::Agent(path) => {
+                            if let Ok(upstream) = std::os::unix::net::UnixStream::connect(path) {
+                                splice(stream, upstream);
+                            }
+                        }
+                    }
+                }
+            });
+            forward.vm_relays.insert(path);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn relay_vm(&self, _owner: &str, _socket: &Path) {}
+
     /// The directory of `owner`'s sockets, readable by this user only.
     fn owner_dir(&self, owner: &str) -> Result<PathBuf, String> {
         if owner.is_empty() || owner.contains(['/', '\\', '.']) {
@@ -131,18 +231,38 @@ impl Sandboxes {
         Ok(dir)
     }
 
-    /// The variables of `owner`'s signing proxy, started the first time.
+    /// The variables of `owner`'s signing proxy, started the first time,
+    /// with the bridge as git's signing programs.
     fn host_sign(&self, owner: &str) -> Result<Vec<(String, String)>, String> {
+        let url = self.sign_proxy(owner)?;
         let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
         let forward = forwards.entry(owner.to_owned()).or_default();
-        if let Some((_, vars)) = &forward.sign {
-            return Ok(vars.clone());
+        let program = match &forward.bridge {
+            Some(program) => program.clone(),
+            None => {
+                let bridge = (self.bridge.clone())
+                    .or_else(cmdterm_env::proxy_bridge_command)
+                    .ok_or("this server has no proxy bridge (scriptschnell-term-proxy-bridge)")?;
+                let program = bridge_program(&self.owner_dir(owner)?, &bridge)?;
+                forward.bridge = Some(program.clone());
+                program
+            }
+        };
+        Ok(vec![
+            ("gpg.program".to_owned(), program.clone()),
+            ("gpg.ssh.program".to_owned(), program),
+            (cmdterm_env::SIGN_PROXY_VAR.to_owned(), url),
+        ])
+    }
+
+    /// The URL of `owner`'s signing proxy, started the first time.
+    fn sign_proxy(&self, owner: &str) -> Result<String, String> {
+        let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+        let forward = forwards.entry(owner.to_owned()).or_default();
+        if let Some((_, url)) = &forward.sign {
+            return Ok(url.clone());
         }
         let dir = self.owner_dir(owner)?;
-        let bridge = (self.bridge.clone())
-            .or_else(cmdterm_env::proxy_bridge_command)
-            .ok_or("this server has no proxy bridge (scriptschnell-term-proxy-bridge)")?;
-        let program = bridge_program(&dir, &bridge)?;
         let proxy = NetworkProxy::start(&dir.join("sign.sock"), Vec::new())
             .map_err(|e| format!("cannot start the proxy: {e}"))?;
         let hub = Arc::downgrade(&self.hub(owner));
@@ -152,16 +272,9 @@ impl Sandboxes {
         })));
         let endpoint = proxy.endpoint();
         let token = endpoint.token.as_ref().ok_or("the proxy has no token")?;
-        let vars = vec![
-            ("gpg.program".to_owned(), program.clone()),
-            ("gpg.ssh.program".to_owned(), program),
-            (
-                cmdterm_env::SIGN_PROXY_VAR.to_owned(),
-                token.url(endpoint.port),
-            ),
-        ];
-        forward.sign = Some((proxy, vars.clone()));
-        Ok(vars)
+        let url = token.url(endpoint.port);
+        forward.sign = Some((proxy, url.clone()));
+        Ok(url)
     }
 
     /// The socket of `owner`'s SSH agent, started the first time.
@@ -194,9 +307,18 @@ impl Sandboxes {
     }
 }
 
+/// Where a VM's connections to the host go.
+#[cfg(unix)]
+enum Target {
+    /// The signing proxy's loopback port.
+    Proxy(u16),
+    /// The agent's socket.
+    Agent(PathBuf),
+}
+
 /// The program git runs as `gpg` and `ssh-keygen`: the bridge when it is
 /// a program of its own, else a script in `dir` that runs `bridge`.
-fn bridge_program(dir: &Path, bridge: &[String]) -> Result<String, String> {
+pub(crate) fn bridge_program(dir: &Path, bridge: &[String]) -> Result<String, String> {
     match bridge {
         [program] => Ok(program.clone()),
         [] => Err("the proxy bridge has no program".into()),
@@ -219,7 +341,7 @@ fn bridge_program(dir: &Path, bridge: &[String]) -> Result<String, String> {
 
 /// Adds `git config` pairs to `vars` through `GIT_CONFIG_COUNT`, after the
 /// ones `vars` already sets that way. Other pairs pass as variables.
-fn add_git_config(vars: &mut Vec<(String, String)>, pairs: Vec<(String, String)>) {
+pub(crate) fn add_git_config(vars: &mut Vec<(String, String)>, pairs: Vec<(String, String)>) {
     let start = (vars.iter().rev())
         .find(|(key, _)| key == "GIT_CONFIG_COUNT")
         .and_then(|(_, value)| value.parse::<usize>().ok())

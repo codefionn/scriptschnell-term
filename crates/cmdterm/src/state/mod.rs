@@ -54,6 +54,28 @@ pub struct AppState {
     /// with this target highlighted and this folder typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_clone: Option<LastClone>,
+    /// Locations on other machines that failed to open because the machine
+    /// was offline, refused this one's key or is not trusted. The sidebar
+    /// lists them and they open once the machine lets this one in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<WaitingOpen>,
+}
+
+/// A location that waits for its machine, see [`AppState::waiting`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingOpen {
+    /// The machine's address, as `known_hosts` names it.
+    pub address: String,
+    /// The location as typed, such as `cmdterm://box:7722/~/src/app`.
+    pub input: String,
+    /// A global session rather than a project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
+    /// Why it failed the last time, as the remote client said it.
+    #[serde(default)]
+    pub error: String,
 }
 
 /// The target, folder and VM name of the last clone, see
@@ -210,6 +232,10 @@ pub struct GuardEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorktreeConfig {
     pub path: PathBuf,
+    /// The branch the last poll of a project on another machine found,
+    /// for the rail while that machine does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Every panel of every tab. Tabs refer to them by index.
     #[serde(default)]
     pub panels: Vec<PanelSpec>,
@@ -462,6 +488,7 @@ impl WorktreeConfig {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            branch: None,
             panels: vec![PanelSpec::shell()],
             tabs: vec![TabConfig {
                 layout: PaneLayout::pane(0),

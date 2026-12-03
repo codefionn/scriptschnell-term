@@ -174,6 +174,9 @@ pub(crate) fn request(
         home_writable,
         home_read_only,
         home_hidden,
+        // As typed: the server reads `~/` as its own home directory.
+        project_writable: project.sandbox.writable.clone(),
+        project_readable: project.sandbox.readable.clone(),
         files,
     })
 }
@@ -215,6 +218,7 @@ pub(crate) fn apply(policy: &mut SandboxPolicy, grant: &SandboxGrant, rules: &Sa
     let path = |p: &String| PathBuf::from(p);
     policy.writable.extend(grant.writable.iter().map(path));
     policy.read_only.extend(grant.read_only.iter().map(path));
+    policy.readable.extend(grant.readable.iter().map(path));
     policy
         .hidden_dirs
         .extend(grant.hidden_dirs.iter().map(path));
@@ -572,18 +576,15 @@ fn unknown_program(stderr: &str) -> bool {
 /// What terminals in `env` ask the server for with
 /// [`cmdterm_remote::sandboxes::FORWARD_VAR`]: signing and the SSH agent on
 /// this machine, as `settings` turn them on. Only terminals on a
-/// scriptschnell-term server's own host, outside sandboxes, containers and
-/// VMs, ask.
+/// scriptschnell-term server, on its host or in its VMs, outside sandboxes
+/// and containers, ask.
 pub(crate) fn forwards(
     env: &Environment,
     settings: &crate::state::RemoteSettings,
 ) -> Option<String> {
-    let Environment::Remote(target) = env else {
+    let Environment::Remote(_) = env else {
         return None;
     };
-    if target.vm.is_some() {
-        return None;
-    }
     Forwards {
         sign: settings.forward_signing,
         agent: settings.forward_ssh_agent,
@@ -634,13 +635,18 @@ mod tests {
     }
 
     #[test]
-    fn only_terminals_on_a_servers_host_ask_for_forwards() {
+    fn terminals_on_a_server_and_in_its_vms_ask_for_forwards() {
         let settings = crate::state::RemoteSettings::default();
         let host = Environment::Remote(cmdterm_env::RemoteTarget::new("server"));
         assert_eq!(forwards(&host, &settings).as_deref(), Some("sign"));
         let mut vm = cmdterm_env::RemoteTarget::new("server");
         vm.vm = Some("ci".into());
-        assert_eq!(forwards(&Environment::Remote(vm), &settings), None);
+        assert_eq!(
+            forwards(&Environment::Remote(vm), &settings).as_deref(),
+            Some("sign")
+        );
+        let local_vm = Environment::Vm(cmdterm_env::VmTarget { name: "ci".into() });
+        assert_eq!(forwards(&local_vm, &settings), None);
         assert_eq!(forwards(&Environment::Local, &settings), None);
         let both = crate::state::RemoteSettings {
             forward_ssh_agent: true,
@@ -681,8 +687,13 @@ mod tests {
             crate::vcs::VcsKind::Git,
             None,
         );
-        let project = state.project(id).unwrap().clone();
+        let mut project = state.project(id).unwrap().clone();
+        project.sandbox.writable = vec!["~/shared".into(), "/srv/data".into()];
+        project.sandbox.readable = vec!["~/.ssh/known_hosts".into()];
         let request = request(&settings, &rules, &project).unwrap();
+        // The project's folders go as typed, for the server to resolve.
+        assert_eq!(request.project_writable, ["~/shared", "/srv/data"]);
+        assert_eq!(request.project_readable, ["~/.ssh/known_hosts"]);
         assert_eq!(request.project, "/srv/app");
         assert!(!request.any_host);
         assert!(
@@ -756,7 +767,9 @@ mod tests {
             )],
             read_only_files: Vec::new(),
             writable: vec!["/home/u/.claude".into()],
-            read_only: Vec::new(),
+            read_only: vec!["/home/u/.ssh/known_hosts".into()],
+            readable: vec!["/home/u/.ssh/known_hosts".into()],
+            project_folders: true,
             hidden_dirs: vec!["/home/u/.config/scriptschnell-term/remote".into()],
             hidden_files: vec!["/home/u/.netrc".into()],
             scope: "k:1".into(),
@@ -775,5 +788,8 @@ mod tests {
         assert_eq!(policy.synced.len(), 1);
         assert_eq!(policy.hidden_dirs.len(), 1);
         assert_eq!(policy.hidden_files, [PathBuf::from("/home/u/.netrc")]);
+        let known_hosts = PathBuf::from("/home/u/.ssh/known_hosts");
+        assert_eq!(policy.readable, std::slice::from_ref(&known_hosts));
+        assert_eq!(policy.read_only, [known_hosts]);
     }
 }

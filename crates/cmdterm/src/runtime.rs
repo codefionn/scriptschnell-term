@@ -95,7 +95,8 @@ enum Done {
     Remote {
         project: u64,
         request: u64,
-        result: Result<Option<cmdterm_remote::sandboxes::SandboxGrant>, String>,
+        /// Boxed, since a grant is much larger than the other variants.
+        result: Box<Result<Option<cmdterm_remote::sandboxes::SandboxGrant>, String>>,
     },
     /// A job an extension passed a `done` function for.
     Callback(Callback, JobResult),
@@ -108,6 +109,9 @@ pub struct Runtimes {
     sidecars: HashMap<u64, SidecarPhase>,
     /// Project environments already announced with `environment_ready`.
     announced: HashSet<u64>,
+    /// Remote projects whose `environment_ready` waits for their server's
+    /// sandbox answer, with the worktree that showed.
+    announce_later: HashMap<u64, PathBuf>,
     done: (Sender<Done>, Receiver<Done>),
     log_dir: PathBuf,
     /// One directory per project id for what sandboxed shells write, such
@@ -283,6 +287,7 @@ impl Runtimes {
             phases: HashMap::new(),
             sidecars: HashMap::new(),
             announced: HashSet::new(),
+            announce_later: HashMap::new(),
             done: mpsc::channel(),
             log_dir,
             sandbox_dir,
@@ -521,10 +526,15 @@ impl Runtimes {
     /// `env`, which signs and answers SSH agent requests of terminals
     /// there with this machine's keys (see `remote_sandbox.rs`).
     pub fn ensure_relay(&self, env: &Environment) {
-        if let Some(address) = crate::remote_sandbox::server_of(env) {
+        // A VM's terminals ask the server's host, where the questions are.
+        if let Environment::Remote(target) = env {
+            let host = cmdterm_env::RemoteTarget {
+                vm: None,
+                ..target.clone()
+            };
             self.relays.ensure(
-                address,
-                env.clone(),
+                &host.address,
+                Environment::Remote(host.clone()),
                 Arc::clone(&self.approvals),
                 Arc::clone(&self.links),
             );
@@ -773,7 +783,8 @@ fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf,
 /// read-only. They may lie in or be one of the user's hidden paths, which
 /// they then show through, but a folder that holds a hidden path or one of
 /// the app's directories, or lies in one of those, is dropped. A remote
-/// project gets only its absolute ones.
+/// project gets only its absolute ones here, unchecked; a server with the
+/// sandbox service resolves all of them instead, see `with_grant`.
 ///
 /// With `gui` on in the settings or the project, a local project's sandbox
 /// may open windows on this machine's display, see
@@ -1887,7 +1898,7 @@ impl Inner {
         let _ = std::fs::create_dir_all(&self.runtimes.log_dir);
         let _ = std::fs::write(
             &log,
-            format!("cmdterm: asking {address} for this sandbox's proxy\n"),
+            format!("{}\n", (self.tr.sandbox_asking_proxy)(&address)),
         );
         self.runtimes.remote.insert(
             id,
@@ -1901,7 +1912,7 @@ impl Inner {
         let sender = self.runtimes.done.0.clone();
         let wake = self.wake_handle();
         thread::spawn(move || {
-            let result = remote::prepare(&env, &request);
+            let result = Box::new(remote::prepare(&env, &request));
             let _ = sender.send(Done::Remote {
                 project: id,
                 request: fingerprint,
@@ -1954,7 +1965,7 @@ impl Inner {
             let sender = self.runtimes.done.0.clone();
             let wake = self.wake_handle();
             thread::spawn(move || {
-                let result = remote::prepare(&env, &request);
+                let result = Box::new(remote::prepare(&env, &request));
                 let _ = sender.send(Done::Remote {
                     project: id,
                     request: fingerprint,
@@ -1972,7 +1983,16 @@ impl Inner {
         path: &Path,
         grant: &cmdterm_remote::sandboxes::SandboxGrant,
     ) -> Environment {
-        let mut env = self.sandbox(project, path, None);
+        // A server that took the project's folders checked them on its side
+        // and sends back the ones that apply, so the unchecked ones stay out.
+        let mut env = if grant.project_folders {
+            let mut project = project.clone();
+            project.sandbox.writable.clear();
+            project.sandbox.readable.clear();
+            self.sandbox(&project, path, None)
+        } else {
+            self.sandbox(project, path, None)
+        };
         if let Environment::Sandbox(target) = &mut env {
             let address = crate::remote_sandbox::server_of(&project.env).unwrap_or_default();
             let enabled = crate::remote_sandbox::enabled(&self.settings, address);
@@ -2278,7 +2298,7 @@ impl Workspace {
                     project,
                     request,
                     result,
-                } => self.remote_sandbox_done(project, request, result),
+                } => self.remote_sandbox_done(project, request, *result),
                 Done::Job(Ok(Some(message))) => self.notify(message),
                 Done::Job(Ok(None)) => {}
                 Done::Job(Err(message)) => self.notify(message),
@@ -2342,6 +2362,7 @@ impl Workspace {
     ) {
         use crate::remote_sandbox::RemotePhase;
         let tr = self.tr();
+        let mut offline = false;
         let (waiting, failure) = {
             let mut inner = self.borrow_mut();
             let waiting = match inner.runtimes.remote.get_mut(&id) {
@@ -2403,11 +2424,16 @@ impl Workspace {
                         .as_ref()
                         .map(|env| env.label().to_owned())
                         .unwrap_or_default();
+                    // A server that does not answer is the rail's news, said
+                    // once there; its missing proxy is no separate fault.
+                    // So is a key it refuses or one that changed: the
+                    // rail and the machine's row say what fixes it.
+                    offline = crate::machines::Trouble::of(&error).is_some();
                     (
                         RemotePhase::Fallback {
                             request: fingerprint,
                         },
-                        Some((tr.remote_sandbox_failed)(&server, &error)),
+                        (!offline).then(|| (tr.remote_sandbox_failed)(&server, &error)),
                     )
                 }
             };
@@ -2420,6 +2446,31 @@ impl Workspace {
         }
         for path in waiting {
             self.restart_terminals(id, &path, false);
+        }
+        // Extensions' jobs could not reach an offline server either: the
+        // event waits until a poll of the project gets through.
+        if !offline {
+            self.announce_waiting(id);
+        }
+    }
+
+    /// Sends the `environment_ready` that waited for project `id`'s
+    /// server, now that it answered.
+    pub(crate) fn announce_waiting(&self, id: u64) {
+        let later = {
+            let mut inner = self.borrow_mut();
+            let preparing = matches!(
+                inner.runtimes.remote.get(&id),
+                Some(crate::remote_sandbox::RemotePhase::Preparing { .. })
+            );
+            if preparing {
+                None
+            } else {
+                inner.runtimes.announce_later.remove(&id)
+            }
+        };
+        if let Some(path) = later {
+            self.announce_project_env(id, &path);
         }
     }
 
@@ -2677,7 +2728,25 @@ impl Workspace {
                 return;
             };
             let kind = env_kind(&project.env);
-            if kind == "local" || !inner.runtimes.announced.insert(id) {
+            if kind == "local" {
+                return;
+            }
+            // Extensions answer the event with jobs in the worktree's
+            // environment, which a sandbox still waiting for its server's
+            // proxy does not have yet, so the event waits for the answer.
+            // So does it until a poll of the project got through, since
+            // a machine that does not answer runs no job either.
+            let unread = !inner.snapshots.contains_key(&id) || inner.errors.contains_key(&id);
+            if unread
+                || matches!(
+                    inner.runtimes.remote.get(&id),
+                    Some(crate::remote_sandbox::RemotePhase::Preparing { .. })
+                )
+            {
+                inner.runtimes.announce_later.insert(id, path.to_path_buf());
+                return;
+            }
+            if !inner.runtimes.announced.insert(id) {
                 return;
             }
             kind

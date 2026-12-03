@@ -386,6 +386,12 @@ pub enum Action {
     ProjectSettings,
     /// Opens the settings on one page.
     SettingsPage(SettingsSection),
+    /// Asks for a project on the trusted remote machine at this address.
+    OpenOn(String),
+    /// Opens a global session on the trusted remote machine at this address.
+    SessionOn(String),
+    /// Opens Remote machines with the address field focused.
+    AddMachine,
     /// Focuses the rail's search field.
     SearchWorktrees,
     /// Moves focus to the shown tab in the tab strip.
@@ -617,6 +623,19 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
         plain(tr.new_worktree_ask, Action::Ask(InputMode::Worktree)),
         plain(tr.open_url_ask, Action::Ask(InputMode::Url)),
     ];
+    out.push(plain(tr.palette_add_machine, Action::AddMachine));
+    // The trusted remote machines, so a project or a session on one is a
+    // search for its name away.
+    for address in &inner.settings_ui.machines.known {
+        out.push(plain(
+            &(tr.palette_open_on)(address),
+            Action::OpenOn(address.clone()),
+        ));
+        out.push(plain(
+            &(tr.palette_session_on)(address),
+            Action::SessionOn(address.clone()),
+        ));
+    }
     // Agents get their own group, so the agents a project uses are one
     // glance away from the project commands.
     let agents = out.len();
@@ -1086,6 +1105,9 @@ impl Workspace {
 
     fn show_palette(&self, input: Option<InputMode>, new_panel: bool) {
         self.probe_agents();
+        if input.is_none() && !new_panel {
+            self.load_known_machines();
+        }
         let mut inner = self.borrow_mut();
         inner.palette = PaletteState {
             open: true,
@@ -1151,6 +1173,7 @@ impl Workspace {
             return;
         }
         let was_empty = inner.palette.query.trim().is_empty();
+        let was_remote = inner.palette.query.contains("://");
         let tr = inner.tr;
         let was_wrong = inner
             .palette
@@ -1174,6 +1197,19 @@ impl Workspace {
                 inner.dirty.palette = true;
             }
             Some(_) => {}
+        }
+        // A location on another machine lists its folders under the field,
+        // filtered by what is typed after the last `/`.
+        let browses = matches!(
+            inner.palette.input,
+            Some(InputMode::Project | InputMode::TemporaryProject | InputMode::GlobalSession)
+        ) && (value.contains("://") || was_remote);
+        if browses {
+            inner.dirty.palette = true;
+        }
+        drop(inner);
+        if browses {
+            self.browse_folders(value);
         }
     }
 
@@ -1426,6 +1462,15 @@ impl Workspace {
             Action::KeepProject(id) => self.keep_project(id),
             Action::Settings => self.open_settings(),
             Action::ProjectSettings => self.open_project_settings(),
+            Action::OpenOn(address) => self.open_project_at(&format!("cmdterm://{address}/~/")),
+            Action::SessionOn(address) => self.open_session_on(&address),
+            Action::AddMachine => {
+                self.show_settings_section(crate::ui::SettingsSection::Remote);
+                self.open_settings();
+                let mut inner = self.borrow_mut();
+                inner.settings_ui.finding_page = false;
+                inner.settings_ui.machines.form.typing_address = true;
+            }
             Action::SettingsPage(page) => {
                 self.show_settings_section(page);
                 self.open_settings();
@@ -1584,7 +1629,11 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     };
     let prompt = mode.map_or(list_prompt, |mode| mode.prompt(tr));
     let project = mode.is_some_and(InputMode::takes_folder);
-    let input_width = if project {
+    // The folder chooser sees only this machine: for a location on
+    // another one the folders listed under the field take its place.
+    let browse = project
+        && !crate::workspace::parse_location(query.trim()).is_some_and(|(env, _)| !env.is_local());
+    let input_width = if browse {
         PALETTE_WIDTH - PAD * 2.0 - OPEN_WIDTH - GAP
     } else {
         PALETTE_WIDTH - PAD * 2.0
@@ -1619,7 +1668,7 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
         body = worktree_from_body(ws, body, input);
     } else if mode == Some(InputMode::Clone) {
         body = clone_body(ws, body, input);
-    } else if project {
+    } else if browse {
         let choose = ws.clone();
         body = body.child(
             Row::new().gap(GAP).align(Align::Center).child(input).child(
@@ -1635,6 +1684,13 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
         );
     } else {
         body = body.child(input);
+    }
+    if matches!(
+        mode,
+        Some(InputMode::Project | InputMode::TemporaryProject | InputMode::GlobalSession)
+    ) && let Some(folders) = folder_suggestions(ws)
+    {
+        body = body.child(folders);
     }
     if let Some(mode) = mode
         && mode != InputMode::Clone
@@ -1797,6 +1853,150 @@ fn worktree_from_body(ws: &Workspace, body: Column, name_input: impl View + 'sta
             ),
         ))
         .child(muted((tr.creates_next_to)(&repo)))
+}
+
+/// Most folders the project prompt suggests at once.
+const FOLDER_ROWS: usize = 8;
+
+/// The folders of the directory a remote location in the prompt names,
+/// filtered by the part after its last `/`. A click puts one into the
+/// field. `None` for a local location, which has its folder chooser.
+fn folder_suggestions(ws: &Workspace) -> Option<impl View + use<>> {
+    let inner = ws.borrow();
+    let tr = inner.tr;
+    let scheme = inner.scheme;
+    let query = inner.palette.query.trim().to_owned();
+    let folders = inner.settings_ui.machines.folders.get();
+    drop(inner);
+    let (dir, partial) = query.rsplit_once('/')?;
+    if folders.dir != format!("{dir}/") {
+        return None;
+    }
+    let partial = partial.to_lowercase();
+    let mut column = Column::new().width(PALETTE_WIDTH - PAD * 2.0).gap(2.0);
+    // The machine and the folder, which a long location scrolls out of
+    // the field.
+    let (machine, path) = (folders.dir.split_once("://"))
+        .map(|(_, rest)| rest.split_once('/').unwrap_or((rest, "")))
+        .unwrap_or_default();
+    // `~/` stays as typed; an absolute path gets back its `/`. A long one
+    // keeps its end, the folder being listed.
+    let path = if path.starts_with('~') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let path = match path.chars().count() {
+        n if n > 56 => format!("…{}", path.chars().skip(n - 55).collect::<String>()),
+        _ => path,
+    };
+    column = column.child(
+        Pad::insets(EdgeInsets {
+            left: 4.0,
+            bottom: 2.0,
+            ..EdgeInsets::default()
+        })
+        .child(ThemeProvider::new(
+            scheme.muted_theme(),
+            Text::new((tr.folders_in)(machine, &path))
+                .size(12.0)
+                .ellipsis(),
+        )),
+    );
+    if folders.loading {
+        return Some(
+            column.child(
+                Pad::insets(EdgeInsets {
+                    left: 4.0,
+                    ..EdgeInsets::default()
+                })
+                .child(ThemeProvider::new(
+                    scheme.muted_theme(),
+                    Text::new(tr.folders_loading).size(12.5),
+                )),
+            ),
+        );
+    }
+    if let Some(problem) = &folders.problem {
+        let text = match crate::machines::Trouble::of(problem) {
+            Some(trouble) => (tr.folders_failed)(&trouble.short(tr)),
+            None => (tr.folders_failed)(crate::machines::without_os_error(
+                problem.lines().next().unwrap_or_default().trim(),
+            )),
+        };
+        let mut column = column.child(
+            Pad::insets(EdgeInsets {
+                left: 4.0,
+                ..EdgeInsets::default()
+            })
+            .child(ThemeProvider::new(
+                Theme {
+                    text: scheme.lanes[3],
+                    ..scheme.theme()
+                },
+                Text::new(text)
+                    .size(12.5)
+                    .wrap(schnellui::widgets::WrapMode::Word),
+            )),
+        );
+        // A machine not trusted yet: the way to compare its key and trust it.
+        if matches!(
+            crate::machines::Trouble::of(problem),
+            Some(crate::machines::Trouble::Untrusted)
+        ) {
+            let trust = ws.clone();
+            let address = machine.to_owned();
+            column = column.child(
+                Button::new((tr.trust_machine_named)(machine))
+                    .display(tr.trust_machine)
+                    .appearance(ButtonAppearance::Outline)
+                    .text_size(13.0)
+                    .height(28.0)
+                    .width(super::text_button_width(tr.trust_machine, 13.0).max(96.0))
+                    .on_click(move || trust.compare_machine_key(&address)),
+            );
+        }
+        return Some(column);
+    }
+    // Hidden folders only once a `.` asks for them.
+    let shown: Vec<&String> = (folders.names.iter())
+        .filter(|name| partial.starts_with('.') || !name.starts_with('.'))
+        .filter(|name| name.to_lowercase().starts_with(&partial))
+        .take(FOLDER_ROWS)
+        .collect();
+    if shown.is_empty() {
+        return Some(
+            column.child(
+                Pad::insets(EdgeInsets {
+                    left: 4.0,
+                    ..EdgeInsets::default()
+                })
+                .child(ThemeProvider::new(
+                    scheme.muted_theme(),
+                    Text::new(if partial.is_empty() {
+                        tr.folders_none
+                    } else {
+                        tr.folders_none_match
+                    })
+                    .size(12.5),
+                )),
+            ),
+        );
+    }
+    for name in shown {
+        let pick = ws.clone();
+        let location = format!("{}{name}/", folders.dir);
+        // Rows set flush left, like a listing of the directory.
+        column = column.child(
+            ListRow::new(format!("{name}/"))
+                .value((tr.folder_named)(name))
+                .width(PALETTE_WIDTH - PAD * 2.0)
+                .height(26.0)
+                .title_size(13.0)
+                .on_click(move || pick.complete_folder(&location)),
+        );
+    }
+    Some(column)
 }
 
 /// The URL being cloned, the folder input, the places to clone to and,

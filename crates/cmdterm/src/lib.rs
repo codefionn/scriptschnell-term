@@ -114,6 +114,10 @@ struct Cli {
     /// With --screenshot: open the command palette filtered by this text.
     #[arg(long)]
     palette: Option<String>,
+    /// With --screenshot: open the project prompt with this location typed,
+    /// with the folders it suggests on another machine.
+    #[arg(long)]
+    project_prompt: Option<String>,
     /// With --screenshot: open the settings at this section (project, font,
     /// color-scheme, keyboard, extensions, accounts, registries, agents, remote, vpn, sandboxing,
     /// sandbox-files, sandbox-hosts, changelog, licenses or logs), or at `extensions/<name>` for one
@@ -292,6 +296,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ws.open_palette(None);
             ws.set_palette_query(query);
         }
+        if let Some(location) = &cli.project_prompt {
+            ws.open_palette(Some(ui::InputMode::Project));
+            ws.set_palette_query(location);
+            let extra = Instant::now() + Duration::from_secs(10);
+            while ws.borrow().settings_ui.machines.folders.get().loading && Instant::now() < extra {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ws.poll();
+        }
         if cli.notifications {
             ws.check_updates();
             let extra = Instant::now() + Duration::from_secs(60);
@@ -339,6 +352,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .any(|row| matches!(row.status, crate::agents::Status::Checking))
             };
             while checking(&ws) && Instant::now() < extra {
+                ws.poll();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // So does the Remote machines page, for each trusted machine.
+            let reaching = |ws: &Workspace| {
+                (ws.borrow().settings_ui.machines.reach.get().values())
+                    .any(|reach| *reach == crate::machines::Reach::Checking)
+            };
+            while reaching(&ws) && Instant::now() < extra {
                 ws.poll();
                 std::thread::sleep(Duration::from_millis(20));
             }

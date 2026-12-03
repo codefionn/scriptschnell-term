@@ -222,6 +222,17 @@ pub struct Lease {
     vm: Arc<Vm>,
 }
 
+impl Lease {
+    /// The VM's vsock socket on this host.
+    pub fn vsock_socket(&self) -> PathBuf {
+        self.vm.dir.join("vsock.sock")
+    }
+}
+
+/// Runs once a VM channel's VM is up, with the VM's vsock socket, before
+/// the channel's command starts in it.
+pub type Booted = Box<dyn FnOnce(&Path) + Send>;
+
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.vm.channels.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -613,6 +624,7 @@ impl VmChannel {
         id: u32,
         spec: &OpenSpec,
         out: Outbox,
+        booted: Option<Booted>,
     ) -> Box<dyn Channel> {
         let (tx, rx) = crate::queue::bounded::<Msg>(exec::INPUT_LIMIT);
         let pty = spec.pty.is_some();
@@ -627,6 +639,9 @@ impl VmChannel {
                     return;
                 }
             };
+            if let Some(booted) = booted {
+                booted(&lease.vsock_socket());
+            }
             let Ok(read_half) = stream.try_clone() else {
                 let _ = out.send(Msg::OpenFailed(id, "could not use the VM socket".into()));
                 return;

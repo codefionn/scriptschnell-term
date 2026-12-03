@@ -779,19 +779,25 @@ Such a sandbox hides the `sandbox.hidden` paths in the home and makes the
 `sandbox.writable` ones writable, both in the server's home and only where they exist
 there. Paths outside your home on this machine are left out, since they mean nothing
 on the server. A writable path never uncovers a hidden one or the server's own
-directories.
+directories. The project's own folders from its Project page (`sandbox` in
+`state.json`) go to the server as typed, and the server resolves them, see state.json
+below.
 
 - `remote.sandbox_extensions`: per machine address, the extensions turned on there, as
   `{"box:7722": ["npm", "cargo"]}`. A machine without an entry gets none.
-- `remote.forward_signing`: default `true`. Terminals on a scriptschnell-term server's
-  own host, outside sandboxes, containers and VMs, sign commits and tags on this
-  machine, with your GPG or SSH keys, after asking under `cmdterm.git-sign`, as
-  sandboxes there do. git there gets `gpg.program` and `gpg.ssh.program` set to the
-  server's proxy bridge through `GIT_CONFIG_COUNT`, and `CMDTERM_SIGN_PROXY` names a
-  proxy of your key's own on the server, which reaches the app. While the app is not
-  connected, git waits up to the server's `sign_wait_secs`. Turn it off to sign with
-  the server's own keys. Servers from before ignore it. It applies to terminals started
-  after the change.
+- `remote.forward_signing`: default `true`. Terminals on a scriptschnell-term server,
+  on its own host or in its VMs (`cmdterm://host/path?vm=name`), outside sandboxes
+  and containers, sign commits and tags on this machine, with your GPG or SSH keys,
+  after asking under `cmdterm.git-sign`, as sandboxes there do. git there gets
+  `gpg.program` and `gpg.ssh.program` set to the proxy bridge through
+  `GIT_CONFIG_COUNT`, and `CMDTERM_SIGN_PROXY` names a proxy of your key's own on the
+  server, which reaches the app. In a VM, the bridge is the guest agent itself and the
+  proxy is reached through a loopback port the guest agent carries over the VM's vsock
+  device. While the app is not connected, git waits up to the server's
+  `sign_wait_secs`. Turn it off to sign with the server's own keys. Servers from
+  before ignore it, and so do VMs whose image has a guest agent from before. It applies
+  to terminals started after the change. Settings, Remote machines switches it under
+  "Your keys on those machines".
 - `remote.forward_ssh_agent`: default `false`. Those terminals get `SSH_AUTH_SOCK`
   naming a filtering agent on the server, which reaches your SSH agent here: `ssh`,
   `git` over SSH and `ssh-keygen -Y sign -U` there use your keys, which never leave
@@ -799,8 +805,10 @@ directories.
   `cmdterm.ssh-agent`; it refuses to add, remove or lock keys. While the app is not
   connected it lists the keys it last saw, refuses logins at once, and holds
   `ssh-keygen -Y sign` signatures as long as a commit's. It replaces the server's own
-  `SSH_AUTH_SOCK` in those terminals. On Windows the app reaches the OpenSSH agent's
-  pipe.
+  `SSH_AUTH_SOCK` in those terminals. In a VM the socket belongs to the guest agent,
+  which carries each connection to the agent on the server. On Windows the app reaches
+  the OpenSSH agent's pipe. The same page switches it. Local VMs (`vm://`) get
+  neither setting.
 
 A machine shares the repositories in its own `state.json`, the ones its scriptschnell-term
 sidebar lists, and only those on the machine itself. A project the machine stops
@@ -1180,11 +1188,17 @@ edits: `writable` ones its sandboxes may write and `readable` ones they may read
 `{"writable": ["~/src/shared-lib"], "readable": ["~/.ssh/known_hosts"]}`. A read-only
 folder may lie in a path of `sandbox.hidden` and shows through it, and stays read-only
 inside a writable one. A folder that contains a hidden path or one of the app's
-directories, or lies in one of the app's directories, is skipped. A project on another
-machine uses only its absolute paths, on that machine. Terminals pick changes up when
-they start. `gui` there is `true` or `false` for a project that chose whether its
-sandboxes may open windows, in place of `sandbox.gui` in `settings.json`, and missing
-for one that follows it.
+directories, or lies in one of the app's directories, is skipped. A path is absolute or
+starts with `~/`; the Project page refuses others. A project on a scriptschnell-term
+remote machine sends its folders to the server, which reads `~/` as its own home
+directory and applies the same rules there, with its keys, vault and data directories in
+place of the app's; folders missing there are left out. The server does this with the
+sandbox's proxy, so its `~/` folders need `sandbox.network` on, and a server without
+the sandbox service gets only the absolute ones. A project on an SSH host or a remote VM
+uses only its absolute paths, on that machine. The Project page marks folders that do
+not apply. Terminals pick changes up when they start. `gui` there is `true` or
+`false` for a project that chose whether its sandboxes may open windows, in place of
+`sandbox.gui` in `settings.json`, and missing for one that follows it.
 `env_vars` on a project holds per-project environment variables edited on the Project
 page of the settings, passed to every newly started terminal of that project's worktrees
 (including sandboxed ones, even when a variable's name looks like a credential). Worktree
@@ -1242,6 +1256,11 @@ The Codex integration sets `daemon_auto_start = false` under `[features]` in
 sets it already. By default Codex moves sessions into a shared background server, and
 hooks that run there have no terminal, so they cannot tell the app which terminal a
 session runs in. Turning the integration off removes the line again.
+`waiting` lists the projects and sessions on other machines that failed to open
+because the machine was offline, refused your key or is not trusted yet, each with its
+`address`, the `input` location, `global` and `temporary` when they apply, and the
+last `error`. The rail shows them under the projects; the app checks their machines
+every 20 seconds and opens each once its machine lets you in, then drops it here.
 Edit it only while the app is closed.
 Forgetting a project in the palette is the safer way to remove one.
 
@@ -1270,7 +1289,8 @@ global session is saved without a `vcs` key.
 scriptschnell-term [LOCATIONS...] [--temporary] [--global [LOCATION]] [--config-dir DIR]
                    [--serve [ADDR]] [--font-size PX] [--width W --height H]
 scriptschnell-term --config-dir DIR --screenshot shot.png [--dump-a11y tree.json]
-                   [--palette TEXT] [--settings SECTION] [--setup STAGE] [--settle-ms MS]
+                   [--palette TEXT] [--project-prompt LOCATION] [--settings SECTION]
+                   [--setup STAGE] [--settle-ms MS]
                    LOCATIONS...
 scriptschnell-term fix [--agent PROGRAM] [--config-dir DIR]
 ```

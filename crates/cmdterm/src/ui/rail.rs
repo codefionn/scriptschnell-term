@@ -198,13 +198,33 @@ fn projects(mut list: Column, ws: &Workspace, inner: &Inner, matches: Option<&Ma
         let id = project.id;
         let select = ws.clone();
         let (attention, waiting) = inner.project_attention(id);
-        let trailing = if project.temporary {
-            format!("{} · {}", project.env.label(), tr.temporary)
-        } else {
-            project.env.label().to_owned()
+        // A remote machine's trouble in a few words under the name, which
+        // the machine beside it names; "temporary" goes there too, so the
+        // machine's address keeps its room.
+        let error = inner.errors.get(&id);
+        let address = crate::machines::remote_address(&project.env);
+        let machines = &inner.settings_ui.machines;
+        // A machine forgotten since says so, not its last error.
+        let forgotten = address.is_some_and(|address| {
+            let host = cmdterm_remote::jump::split(address).1;
+            machines.known_loaded && !machines.known.iter().any(|known| known == host)
+        });
+        let trouble =
+            error.map(
+                |error| match address.and_then(|_| crate::machines::Trouble::of(error)) {
+                    _ if forgotten => crate::machines::Trouble::Untrusted.short(tr),
+                    Some(trouble) => trouble.short(tr),
+                    None => truncate(error, 60),
+                },
+            );
+        let subtitle = match (project.temporary, &trouble) {
+            (true, Some(trouble)) => Some(format!("{} · {trouble}", tr.temporary)),
+            (true, None) => Some(tr.temporary.to_owned()),
+            (false, trouble) => trouble.clone(),
         };
         let mut row = ListRow::new(project.name.clone())
-            .trailing(trailing)
+            .trailing(project.env.label().to_owned())
+            .tooltip(project.env.label().to_owned())
             .trailing_after_title()
             .title_size(15.0)
             .meta_size(12.0)
@@ -221,11 +241,23 @@ fn projects(mut list: Column, ws: &Workspace, inner: &Inner, matches: Option<&Ma
             row = row
                 .dot(scheme.attention_color(attention))
                 .value(project_attention_name(tr, attention, waiting));
+        } else if let Some(subtitle) = &subtitle {
+            // Screen readers hear the trouble with the project's name, and
+            // the machine it is on, which sets it apart from a local one.
+            row = row.value(match address {
+                Some(address) => format!("{address} · {subtitle}"),
+                None => subtitle.clone(),
+            });
+        } else if let Some(address) = address {
+            row = row.value(address.to_owned());
+        }
+        if let Some(subtitle) = subtitle {
+            row = row.subtitle(subtitle).subtitle_wrap(true);
+            if trouble.is_some() {
+                row = row.subtitle_color(scheme.lanes[3]);
+            }
         }
         list = list.child(row);
-        if let Some(error) = inner.errors.get(&id) {
-            list = list.child(note(scheme, truncate(error, 60)));
-        }
         list = worktree_rows(list, ws, inner, project, active, matches);
     }
     if matches.is_some() {
@@ -233,6 +265,14 @@ fn projects(mut list: Column, ws: &Workspace, inner: &Inner, matches: Option<&Ma
     }
     for input in &inner.pending_projects {
         list = list.child(note(scheme, (tr.adding)(input)));
+    }
+    // Locations whose machine was offline or did not let this one in yet:
+    // they open once it does, and a click tries at once.
+    if !inner.state.waiting.is_empty() {
+        let reach = inner.settings_ui.machines.reach.get();
+        for waiting in &inner.state.waiting {
+            list = list.child(waiting_row(ws, inner, waiting, reach.get(&waiting.address)));
+        }
     }
     // Under the last project, the way to the next one.
     let open = ws.clone();
@@ -461,15 +501,27 @@ fn worktree_rows(
     }
     let current = project.current_worktree();
     let snapshot = inner.snapshots.get(&project.id);
-    let fallback = [Worktree {
-        path: project.root.clone(),
-        branch: None,
+    // Before the first poll got through, as while a remote machine is
+    // offline, the saved worktrees with the branches they had last.
+    let saved = |path: &std::path::Path| Worktree {
+        path: path.to_path_buf(),
+        branch: project
+            .worktree(path)
+            .and_then(|config| config.branch.clone()),
         head: None,
-        is_main: true,
+        is_main: path == project.root,
         locked: false,
         prunable: false,
         bare: false,
-    }];
+    };
+    let fallback: Vec<Worktree> = std::iter::once(project.root.as_path())
+        .chain(
+            (project.worktrees.iter())
+                .filter(|config| config.path != project.root && config.branch.is_some())
+                .map(|config| config.path.as_path()),
+        )
+        .map(saved)
+        .collect();
     let (worktrees, statuses): (&[Worktree], &[Option<Status>]) = match snapshot {
         Some(snapshot) => (&snapshot.worktrees, &snapshot.status),
         None => (&fallback, &[]),
@@ -633,6 +685,94 @@ fn worktree_rows(
 
 /// The context menu of a project row: the project's settings, and a
 /// fetch from every remote when it has any.
+/// The folder a waiting location names, for its row.
+pub(crate) fn waiting_name(tr: &Strings, waiting: &crate::state::WaitingOpen) -> String {
+    let path = waiting
+        .input
+        .split_once("://")
+        .map_or(waiting.input.as_str(), |(_, rest)| {
+            rest.split_once('/').map_or("", |(_, path)| path)
+        });
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(if waiting.global {
+            tr.global_session
+        } else {
+            "~"
+        })
+        .to_owned()
+}
+
+/// Why a location waits, in a few words: the last check of its machine,
+/// else the error of the failed open. A machine no longer trusted says so.
+pub(crate) fn waiting_reason(
+    inner: &Inner,
+    waiting: &crate::state::WaitingOpen,
+    reach: Option<&crate::machines::Reach>,
+) -> String {
+    use crate::machines::{Reach, Trouble};
+    let tr = inner.tr;
+    let machines = &inner.settings_ui.machines;
+    let host = cmdterm_remote::jump::split(&waiting.address).1;
+    if machines.known_loaded && !machines.known.iter().any(|known| known == host) {
+        return Trouble::Untrusted.short(tr);
+    }
+    match reach {
+        Some(Reach::Checking) => tr.machine_checking.to_owned(),
+        Some(Reach::Trouble(trouble)) => trouble.short(tr),
+        _ => Trouble::of(&waiting.error)
+            .map_or_else(|| truncate(&waiting.error, 60), |trouble| trouble.short(tr)),
+    }
+}
+
+/// A location that waits for its machine: its name, the machine, and the
+/// trouble in a few words, from the last check or the failed open.
+fn waiting_row(
+    ws: &Workspace,
+    inner: &Inner,
+    waiting: &crate::state::WaitingOpen,
+    reach: Option<&crate::machines::Reach>,
+) -> ListRow {
+    let tr = inner.tr;
+    let scheme = inner.scheme;
+    let name = waiting_name(tr, waiting);
+    let trouble = waiting_reason(inner, waiting, reach);
+    let address = waiting.address.clone();
+    let retry = ws.clone();
+    let again = ws.clone();
+    let remove = ws.clone();
+    let (input, retry_address) = (waiting.input.clone(), address.clone());
+    let again_address = address.clone();
+    ListRow::new(name)
+        .trailing(address.clone())
+        .trailing_after_title()
+        .title_size(15.0)
+        .meta_size(12.0)
+        .width(rail_inner())
+        .subtitle(trouble.clone())
+        .subtitle_wrap(true)
+        .subtitle_color(scheme.lanes[3])
+        .value(format!("{address} · {trouble}"))
+        .tooltip((tr.waiting_hint)(&waiting.input))
+        .on_click(move || {
+            retry.retry_open(&retry_address);
+        })
+        .context_menu(
+            ContextMenu::new()
+                .text_size(13.0)
+                .row_height(28.0)
+                .item(ContextMenuItem::new(tr.try_again).on_select(move || {
+                    again.retry_open(&again_address);
+                }))
+                .item(
+                    ContextMenuItem::new(tr.waiting_remove)
+                        .on_select(move || remove.drop_waiting(&input)),
+                ),
+        )
+}
+
 fn project_menu(ws: &Workspace, inner: &Inner, project: &Project) -> ContextMenu {
     let tr = inner.tr;
     let id = project.id;
@@ -922,7 +1062,12 @@ pub fn branch_name(worktree: &Worktree) -> String {
         Some(branch) => branch.clone(),
         None => match &worktree.head {
             Some(head) => format!("({})", &head[..head.len().min(8)]),
-            None => "(detached)".to_owned(),
+            // Not read yet, as while a remote machine is offline: the
+            // folder's name says which worktree it is.
+            None => worktree.path.file_name().map_or_else(
+                || worktree.path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
         },
     }
 }
@@ -1093,7 +1238,8 @@ mod tests {
         assert_eq!(branch_name(&worktree), "main");
         worktree.branch = None;
         assert_eq!(branch_name(&worktree), "(01234567)");
+        // Not read yet, as while its machine is offline: the folder's name.
         worktree.head = None;
-        assert_eq!(branch_name(&worktree), "(detached)");
+        assert_eq!(branch_name(&worktree), "r");
     }
 }
