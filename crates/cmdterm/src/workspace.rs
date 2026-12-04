@@ -1515,6 +1515,10 @@ impl Workspace {
             let mut inner = self.0.borrow_mut();
             if let Some(project) = inner.state.project(id).cloned() {
                 inner.project_env.forget_project(&project);
+                if project.env.is_local() {
+                    let tmp = crate::runtime::agent_tmp_path(&inner.runtimes.dirs, &project);
+                    let _ = std::fs::remove_dir_all(tmp);
+                }
             }
             inner.state.remove_project(id);
             inner.runtimes.forget_project(id);
@@ -5456,7 +5460,9 @@ impl Inner {
 
     /// What a terminal in `env` for `worktree` gets of the control socket:
     /// its token, the variables, and the socket to forward. Every terminal
-    /// gets `SCRIPTSCHNELL_TERM` and [`crate::term::identity::VARS`], and
+    /// gets `SCRIPTSCHNELL_TERM` and [`crate::term::identity::VARS`], one on
+    /// this machine outside a sandbox the project's
+    /// [`crate::runtime::agent_tmp_dir`] in [`crate::runtime::VAR_TMP`], and
     /// with `check_updates` the variables that keep the agents the bell
     /// updates in `env` from updating themselves
     /// ([`crate::notifications::Notifications::update_vars`]); the
@@ -5483,6 +5489,14 @@ impl Inner {
                 .iter()
                 .map(|(key, value)| (key.into(), value.into())),
         );
+        // A sandbox sets it itself, together with the right to write it.
+        if matches!(env, Environment::Local)
+            && let Some(project) =
+                (self.find_worktree(worktree)).and_then(|id| self.state.project(id))
+            && let Some(tmp) = crate::runtime::agent_tmp_dir(&self.runtimes.dirs, project)
+        {
+            vars.push((crate::runtime::VAR_TMP.into(), tmp.into_os_string()));
+        }
         // The bell updates these agents, so they do not update themselves.
         if self.settings.check_updates {
             vars.extend(

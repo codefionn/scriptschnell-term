@@ -704,6 +704,30 @@ pub struct SandboxDirs<'a> {
     pub agents: Option<&'a crate::agent_sync::AgentSync>,
 }
 
+/// The variable that names [`agent_tmp_dir`] in a project's terminals.
+pub const VAR_TMP: &str = "SCRIPTSCHNELL_TERM_TMP";
+
+/// Where [`agent_tmp_dir`] keeps `project`'s files: `agent-tmp/` in the
+/// app's cache directory, in a directory named by the project's
+/// [`crate::workspace::project_storage_id`], a hash of its machine and root
+/// that stays the same across restarts.
+pub fn agent_tmp_path(app: &cmdterm_env::AppDirs, project: &Project) -> PathBuf {
+    let id = crate::workspace::project_storage_id(&project.name, &project.env, &project.root);
+    app.cache.join("agent-tmp").join(id)
+}
+
+/// A temporary directory for the agents of a local project that outlives
+/// its terminals and the app: unlike `/tmp`, which every sandbox gets
+/// empty, its files are still there in the next sandbox. All worktrees of
+/// the project share it, and sandboxes may write it. Created when missing;
+/// `None` when it cannot be. Terminals find it in [`VAR_TMP`]. It goes
+/// when the project is forgotten.
+pub fn agent_tmp_dir(app: &cmdterm_env::AppDirs, project: &Project) -> Option<PathBuf> {
+    let dir = agent_tmp_path(app, project);
+    std::fs::create_dir_all(&dir).ok()?;
+    cmdterm_env::canonicalize(&dir).ok()
+}
+
 /// Entries of the state directory that a sandbox does not show from the
 /// host, because their program must write them: ble.sh refuses to load when
 /// `blesh` is read-only.
@@ -757,7 +781,8 @@ fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf,
 /// `shell_dir/fish`, neovim's state directory by `shell_dir/nvim` and the
 /// state directory (`$XDG_STATE_HOME`) by `shell_dir/state`, through which
 /// the host's entries show read-only, and `HISTFILE` (bash, zsh) points to
-/// `shell_dir/history`.
+/// `shell_dir/history`. It also gets the project's [`agent_tmp_dir`],
+/// writable, in [`VAR_TMP`].
 ///
 /// The app's directories are hidden, except the references and shipped
 /// extensions in [`crate::bundle::READABLE`] of the data directory, the
@@ -1081,6 +1106,14 @@ pub fn sandbox_env(
                 "HISTFILE".into(),
                 shell_dir.join("history").to_string_lossy().into_owned(),
             ));
+        }
+        // The app's cache directory is hidden, but this one inside it
+        // shows through, being deeper.
+        if let Some(tmp) = agent_tmp_dir(app_dirs, project) {
+            policy
+                .vars
+                .push((VAR_TMP.into(), tmp.to_string_lossy().into_owned()));
+            policy.writable.push(tmp);
         }
         // bwrap needs both ends of a redirect; the host directory is
         // created, the sandbox path must already exist.
@@ -3345,6 +3378,59 @@ mod tests {
         ));
         let vm = Environment::Vm(cmdterm_env::VmTarget { name: "x".into() });
         assert!(!copies_onto_itself(&vm, &file, to));
+    }
+
+    #[test]
+    fn a_local_sandbox_writes_its_projects_agent_tmp_which_outlives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = cmdterm_env::canonicalize(dir.path()).unwrap();
+        let app = cmdterm_env::AppDirs::under(&base.join("config"));
+        let project = |root: &str| -> Project {
+            std::fs::create_dir_all(base.join(root)).unwrap();
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "name": "p", "root": base.join(root), "vcs": "git",
+            }))
+            .unwrap()
+        };
+        let tmp_of = |project: &Project| {
+            let env = sandbox_env(
+                &SandboxSettings::default(),
+                &SandboxRules::default(),
+                project,
+                &project.root,
+                &SandboxDirs {
+                    shell: &base.join("shell"),
+                    files: &base.join("files"),
+                    app: &app,
+                    agents: None,
+                },
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let Environment::Sandbox(target) = env else {
+                panic!("not a sandbox");
+            };
+            let policy = target.policy;
+            let (_, tmp) = (policy.vars.iter())
+                .find(|(name, _)| name == VAR_TMP)
+                .expect("the variable is set")
+                .clone();
+            let tmp = PathBuf::from(tmp);
+            assert!(policy.writable.contains(&tmp), "{tmp:?} is writable");
+            tmp
+        };
+        let first = project("repo");
+        let tmp = tmp_of(&first);
+        assert!(tmp.is_dir());
+        assert!(tmp.starts_with(cmdterm_env::canonicalize(&app.cache).unwrap()));
+        std::fs::write(tmp.join("notes"), "kept").unwrap();
+        assert_eq!(tmp_of(&first), tmp, "the next sandbox gets the same one");
+        assert!(tmp.join("notes").is_file());
+        assert_ne!(tmp_of(&project("other")), tmp, "one per project");
+        assert_eq!(agent_tmp_dir(&app, &first), Some(tmp));
     }
 
     #[test]

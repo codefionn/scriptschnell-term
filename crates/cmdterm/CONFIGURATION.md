@@ -1368,6 +1368,13 @@ Every terminal the app starts gets these, also on other machines:
   session on a remote machine or a local VM keeps its token and socket path when it
   attaches to the session again after a restart, so the shell that kept running still
   reaches the socket. `state.json` saves both with the session's name.
+- `SCRIPTSCHNELL_TERM_TMP`: a temporary directory for agents that keeps its files across
+  terminals, sandboxes and restarts, unlike `/tmp`, which each sandbox gets empty. One per
+  project, shared by its worktrees: `agent-tmp/<id>` in the app's cache directory, where
+  `<id>` is the project's name with a hash of its machine and root, the id
+  `term.project_store` uses. Sandboxes may write it. Only set for local projects, on the
+  host and in sandboxes, not in devcontainers or on other machines. Nothing cleans it up
+  until you forget the project, which deletes it.
 - `TERM_PROGRAM=scriptschnell-term` and `TERM_PROGRAM_VERSION`: the terminal's name and
   version, the same it answers an XTVERSION query (`CSI > q`) with.
 - `COLORTERM=truecolor`, `FORCE_HYPERLINK=1` and `CLAUDE_CODE_FORCE_STRIKETHROUGH=1`: the

@@ -8,6 +8,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Terminals of local projects get `SCRIPTSCHNELL_TERM_TMP`, a temporary directory
+  for agents that keeps its files across sandboxes and restarts, unlike `/tmp`. Each
+  project has its own, named by a stable hash of its machine and root, in the app's
+  cache directory. Sandboxes may write it, and forgetting the project deletes it.
 - The command palette has "Add remote machine…", which opens Remote machines
   with the address field focused.
 - A remote machine whose projects show in the sidebar says how many it shares,

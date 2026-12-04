@@ -54,8 +54,11 @@ It prints JSON:
 
 - The file system is read-only except the worktree, the paths in `writable` and
   the agents' own state directories. Paths in `hidden`, such as `~/.ssh`, are empty or
-  missing. `/tmp` is private to the sandbox. On Windows, the restricted token cannot
-  limit reads, so hidden paths are readable there unless `windows_appcontainer` is on, and
+  missing. `/tmp` is private to the sandbox and empty in the next one. Keep files that
+  should outlive it, such as notes, downloads or build logs you return to, in
+  `$SCRIPTSCHNELL_TERM_TMP` when it is set: the project's own directory, writable,
+  which stays until the user forgets the project. Clean up what you no longer need.
+  On Windows, the restricted token cannot limit reads, so hidden paths are readable there unless `windows_appcontainer` is on, and
   then only inside directories the sandbox may read or write. Agent settings and hooks are
   read-only on Windows as well, and each project has its own temp dir.
 - The repository's configuration and hooks are read-only: `.git/config`,
