@@ -1660,9 +1660,12 @@ impl Control {
     /// use it where they cannot reach the terminal, such as Claude Code's
     /// hooks on Windows.
     fn user_var(&self, token: &str, name: &str, body: &[u8]) -> Response {
-        use crate::term::{AGENT_VAR, SESSION_VAR};
-        if name != AGENT_VAR && name != SESSION_VAR {
-            return Response::error(404, "only cmdterm_agent and cmdterm_session can be set");
+        use crate::term::{AGENT_VAR, SESSION_VAR, SUBAGENT_VAR};
+        if ![AGENT_VAR, SESSION_VAR, SUBAGENT_VAR].contains(&name) {
+            return Response::error(
+                404,
+                "only cmdterm_agent, cmdterm_session and cmdterm_subagent can be set",
+            );
         }
         let Ok(value) = std::str::from_utf8(body) else {
             return Response::error(400, "the value is not UTF-8");

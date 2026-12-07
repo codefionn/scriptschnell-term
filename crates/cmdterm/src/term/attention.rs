@@ -25,6 +25,13 @@
 //! The hooks also name the agent and its session in the `cmdterm_session`
 //! user variable when a session starts, and empty it when it ends. The app
 //! saves it with the panel and resumes that session on the next start.
+//!
+//! Subagents, such as Claude Code's background agents and the agents of its
+//! workflows, go on working after the main session ended its turn. The hooks
+//! report them in the `cmdterm_subagent` user variable, and the cell keeps
+//! the session busy until the last one stopped. Otherwise the app would
+//! take the session for idle: it would freeze it while hidden and type other
+//! agents' messages into it.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -38,6 +45,14 @@ pub const AGENT_VAR: &str = "cmdterm_agent";
 /// The user variable agent hooks set when a session starts, to `agent` or
 /// `agent:session-id`, and empty when it ends.
 pub const SESSION_VAR: &str = "cmdterm_session";
+/// The user variable agent hooks set when a subagent of the session starts
+/// (`start:ID`), runs a tool (`busy:ID`) or stops (`stop:ID`).
+pub const SUBAGENT_VAR: &str = "cmdterm_subagent";
+
+/// At most this many subagents are counted at once; more add nothing.
+const SUBAGENTS_MAX: usize = 256;
+/// Longer subagent ids are ignored.
+const SUBAGENT_ID_MAX: usize = 128;
 
 /// A bell this soon after the user's last input is the shell complaining
 /// about a key, not a program asking for attention.
@@ -89,6 +104,16 @@ impl Attention {
     }
 }
 
+/// The subagents of an agent session that started and have not stopped.
+#[derive(Default)]
+struct Subagents {
+    running: Vec<String>,
+    /// The agent finished its turn, or the user started typing, while
+    /// subagents ran: the session is busy until the last one stops, and
+    /// done after that.
+    held: bool,
+}
+
 /// The attention state of one session, shared between the reader thread
 /// and the UI.
 pub(crate) struct AttentionCell {
@@ -118,6 +143,8 @@ pub(crate) struct AttentionCell {
     /// The last session [`SESSION_VAR`] named that was not empty. The title
     /// belongs to it, so a different one clears the title.
     titled_session: Mutex<String>,
+    /// The subagents from [`SUBAGENT_VAR`]. Locked before `message`.
+    subagents: Mutex<Subagents>,
 }
 
 impl AttentionCell {
@@ -135,6 +162,7 @@ impl AttentionCell {
             agent_session: Mutex::new(String::new()),
             agent_session_revision: AtomicU64::new(0),
             titled_session: Mutex::new(String::new()),
+            subagents: Mutex::new(Subagents::default()),
         }
     }
 
@@ -206,6 +234,85 @@ impl AttentionCell {
 
     pub(crate) fn agent_state(&self) -> Attention {
         Attention::from_u8(self.agent_state.load(Ordering::Acquire))
+    }
+
+    /// The hooks reported `state` with `message`. The end of a turn while
+    /// subagents run leaves the session busy until the last one stopped.
+    fn report_agent(&self, state: Attention, message: &str) {
+        let Ok(mut subagents) = self.subagents.lock() else {
+            self.note_agent(state);
+            self.set(state, message);
+            return;
+        };
+        let state = match state {
+            Attention::None => {
+                subagents.running.clear();
+                subagents.held = false;
+                state
+            }
+            Attention::Done if !subagents.running.is_empty() => {
+                subagents.held = true;
+                Attention::Busy
+            }
+            Attention::Busy | Attention::Done => {
+                subagents.held = false;
+                state
+            }
+            // A subagent may ask too; the session stays held.
+            Attention::Input | Attention::Permission => state,
+        };
+        self.note_agent(state);
+        self.set(state, message);
+    }
+
+    /// The hooks reported a subagent in [`SUBAGENT_VAR`]. Ignored while no
+    /// agent session runs.
+    fn note_subagent(&self, value: &str) {
+        let Some((event, id)) = value.trim().split_once(':') else {
+            return;
+        };
+        if id.is_empty() || id.len() > SUBAGENT_ID_MAX || !self.agent.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut subagents) = self.subagents.lock() else {
+            return;
+        };
+        let known = subagents.running.iter().position(|running| running == id);
+        match event {
+            "start" | "busy" => {
+                if known.is_none() && subagents.running.len() < SUBAGENTS_MAX {
+                    subagents.running.push(id.to_owned());
+                }
+                let busy = match self.agent_state() {
+                    // A subagent works on after the turn ended, or its
+                    // start went unreported until its first tool call.
+                    Attention::Done | Attention::None => {
+                        subagents.held = true;
+                        true
+                    }
+                    // A tool call answered what the agent asked, as the
+                    // main session's own tool calls do.
+                    Attention::Input | Attention::Permission => event == "busy",
+                    Attention::Busy => false,
+                };
+                if busy {
+                    self.note_agent(Attention::Busy);
+                    self.set(Attention::Busy, "");
+                }
+            }
+            "stop" => {
+                if let Some(index) = known {
+                    subagents.running.swap_remove(index);
+                }
+                // No subagent is left to ask anything, and the turn ended.
+                if subagents.running.is_empty() && subagents.held {
+                    subagents.held = false;
+                    self.note_agent(Attention::Done);
+                    self.set(Attention::Done, "");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The program set its window title. Allocation-free while only the
@@ -321,9 +428,11 @@ impl AttentionCell {
             Event::UserVar { name, value } if name == AGENT_VAR => {
                 let (state, message) = value.split_once(':').unwrap_or((&value, ""));
                 if let Some(state) = Attention::parse(state) {
-                    self.note_agent(state);
-                    self.set(state, message.trim());
+                    self.report_agent(state, message.trim());
                 }
+            }
+            Event::UserVar { name, value } if name == SUBAGENT_VAR => {
+                self.note_subagent(&value);
             }
             Event::UserVar { name, value } if name == SESSION_VAR => {
                 self.note_session(value.trim());
@@ -502,6 +611,80 @@ mod tests {
             value: "done".into(),
         });
         assert_eq!(cell.get(), Attention::Busy);
+    }
+
+    fn var(name: &str, value: &str) -> Event {
+        Event::UserVar {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn subagents_keep_the_session_busy_after_its_turn() {
+        let cell = AttentionCell::new();
+        // Outside an agent session subagents count for nothing.
+        cell.apply(var(SUBAGENT_VAR, "start:a1"));
+        assert_eq!(cell.get(), Attention::None);
+        cell.apply(var(AGENT_VAR, "busy"));
+        cell.apply(var(SUBAGENT_VAR, "start:a1"));
+        cell.apply(var(SUBAGENT_VAR, "start:a2"));
+        cell.apply(var(AGENT_VAR, "done"));
+        assert_eq!(cell.get(), Attention::Busy);
+        assert_eq!(cell.agent_state(), Attention::Busy);
+        // A keystroke does not end the held turn.
+        cell.note_input();
+        assert_eq!(cell.agent_state(), Attention::Busy);
+        // A subagent asks, and its next tool call shows the answer.
+        cell.apply(var(AGENT_VAR, "permission:Bash"));
+        assert_eq!(cell.get(), Attention::Permission);
+        cell.apply(var(SUBAGENT_VAR, "busy:a1"));
+        assert_eq!(cell.get(), Attention::Busy);
+        cell.apply(var(SUBAGENT_VAR, "stop:a1"));
+        cell.apply(var(SUBAGENT_VAR, "stop:a1"));
+        assert_eq!(cell.get(), Attention::Busy);
+        cell.apply(var(SUBAGENT_VAR, "stop:a2"));
+        assert_eq!(cell.get(), Attention::Done);
+        assert_eq!(cell.agent_state(), Attention::Done);
+    }
+
+    #[test]
+    fn a_subagent_seen_only_in_its_tool_calls_counts_too() {
+        let cell = AttentionCell::new();
+        cell.apply(var(AGENT_VAR, "busy"));
+        cell.apply(var(AGENT_VAR, "done"));
+        assert_eq!(cell.get(), Attention::Done);
+        cell.apply(var(SUBAGENT_VAR, "busy:b1"));
+        assert_eq!(cell.get(), Attention::Busy);
+        cell.apply(var(SUBAGENT_VAR, "stop:b1"));
+        assert_eq!(cell.get(), Attention::Done);
+        // Unknown events and empty ids change nothing.
+        cell.apply(var(SUBAGENT_VAR, "start:"));
+        cell.apply(var(SUBAGENT_VAR, "later:b2"));
+        cell.apply(var(SUBAGENT_VAR, "b3"));
+        assert_eq!(cell.get(), Attention::Done);
+    }
+
+    #[test]
+    fn a_working_session_is_not_done_when_its_subagents_stop() {
+        let cell = AttentionCell::new();
+        cell.apply(var(AGENT_VAR, "busy"));
+        cell.apply(var(SUBAGENT_VAR, "start:a1"));
+        cell.apply(var(AGENT_VAR, "done"));
+        // The next turn started while the subagent ran.
+        cell.apply(var(AGENT_VAR, "busy"));
+        cell.apply(var(SUBAGENT_VAR, "stop:a1"));
+        assert_eq!(cell.get(), Attention::Busy);
+        cell.apply(var(AGENT_VAR, "done"));
+        assert_eq!(cell.get(), Attention::Done);
+        // The session's end forgets its subagents.
+        cell.apply(var(AGENT_VAR, "busy"));
+        cell.apply(var(SUBAGENT_VAR, "start:a2"));
+        cell.apply(var(AGENT_VAR, "clear"));
+        assert_eq!(cell.get(), Attention::None);
+        cell.apply(var(AGENT_VAR, "busy"));
+        cell.apply(var(AGENT_VAR, "done"));
+        assert_eq!(cell.get(), Attention::Done);
     }
 
     #[test]

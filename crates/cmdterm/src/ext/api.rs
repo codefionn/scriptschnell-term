@@ -1775,7 +1775,7 @@ fn valid_shell_word(word: &str) -> bool {
 /// Arguments for the `agent-state` helper inside a hook's shell command:
 /// a command it knows, then words and single-quoted text.
 pub(crate) fn valid_hook_args(args: &str) -> bool {
-    const STATES: [&str; 10] = [
+    const STATES: [&str; 11] = [
         "busy",
         "done",
         "input",
@@ -1786,6 +1786,7 @@ pub(crate) fn valid_hook_args(args: &str) -> bool {
         "stop",
         "end",
         "session",
+        "subagent",
     ];
     let first = args.split(' ').next().unwrap_or_default();
     args.len() <= 200

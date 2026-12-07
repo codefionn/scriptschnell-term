@@ -154,6 +154,11 @@ const HELPER: &str = r#"#!/bin/sh
 #   deliver EVENT [SHAPE]  busy, and print waiting messages as EVENT's context
 #   stop                   done, and keep the turn going while messages wait
 #   end                    clear, and leave the list
+#   subagent start|stop    a subagent, named by the "agent_id" field of the
+#                          hook JSON, started or stopped; the session counts
+#                          as busy until the last one stopped
+# A PostToolUse with an "agent_id" comes from a subagent and reports it in
+# cmdterm_subagent instead of the session's state.
 # SHAPE is how the agent reads context: Claude Code's hookSpecificOutput by
 # default, flat for a top-level additionalContext, text for plain text, agy
 # for Antigravity CLI's injectSteps JSON.
@@ -227,6 +232,17 @@ tell_agy_session() {
 }
 if [ "$state" = session ]; then
   tell cmdterm_session "$message${shape:+:$shape}"
+  exit 0
+fi
+# Subagents, such as Claude Code's background agents and workflows, work on
+# after the main session's turn ended.
+if [ "$state" = subagent ]; then
+  json=
+  [ -t 0 ] || json=$(cat)
+  id=$(field agent_id)
+  case $message in
+    start|stop) [ -z "$id" ] || tell cmdterm_subagent "$message:$id" ;;
+  esac
   exit 0
 fi
 # Antigravity CLI reports its attention state via OSC 7501 and runs hooks on
@@ -335,6 +351,16 @@ after() {
   esac
   exit 0
 }
+# A subagent's tool call says nothing about the main session's turn.
+if [ "$hook" = PostToolUse ] && [ -z "$shape" ]; then
+  json=
+  [ -t 0 ] || json=$(cat)
+  id=$(field agent_id)
+  if [ -n "$id" ]; then
+    tell cmdterm_subagent "busy:$id"
+    after
+  fi
+fi
 value=$state
 [ -n "$message" ] && value="$state:$message"
 if [ "$hook" = end ]; then
@@ -1225,6 +1251,9 @@ const CLAUDE_HOOKS: &[Hook] = &[
     // would turn a question into a permission prompt.
     ("PermissionRequest", None, "permission -"),
     ("Notification", Some("elicitation_dialog"), "input -"),
+    // Background agents and workflows outlive the turn that started them.
+    ("SubagentStart", None, "subagent start"),
+    ("SubagentStop", None, "subagent stop"),
     ("Stop", None, "stop"),
     ("SessionEnd", None, "end"),
 ];
@@ -5156,6 +5185,12 @@ cat "$out/second" "$out/second.err"
         assert_eq!(session.attention_message(), "Bash");
         assert_eq!(set("cmdterm_session", "claude:3f2a-11"), Some(0));
         assert_eq!(session.agent_session(), "claude:3f2a-11");
+        assert_eq!(set("cmdterm_agent", "busy"), Some(0));
+        assert_eq!(set("cmdterm_subagent", "start:a1"), Some(0));
+        assert_eq!(set("cmdterm_agent", "done"), Some(0));
+        assert_eq!(session.attention(), crate::term::Attention::Busy);
+        assert_eq!(set("cmdterm_subagent", "stop:a1"), Some(0));
+        assert_eq!(session.attention(), crate::term::Attention::Done);
         assert_eq!(set("PATH", "/tmp"), Some(1), "only the agent's variables");
     }
 
@@ -5176,6 +5211,36 @@ cat "$out/second" "$out/second.err"
         };
         wait("claude:3f2a-11");
         wait("");
+    }
+
+    /// Claude Code's background agents and workflows run on after the
+    /// turn that started them ended.
+    #[test]
+    fn hooks_keep_the_session_busy_while_subagents_run() {
+        // Each title marks how far the hooks got; it follows their user
+        // variables in the terminal's output.
+        let (_dir, session) = helper_terminal(
+            r#"unset SCRIPTSCHNELL_TERM_SOCKET SCRIPTSCHNELL_TERM_TOKEN
+            sh "$1" busy
+            printf '%s' '{"agent_id": "a1", "agent_type": "general-purpose"}' | sh "$1" subagent start
+            sh "$1" stop
+            printf '\033]2;turn ended\007'
+            printf '%s' '{"agent_id": "a1", "tool_name": "Bash"}' | sh "$1" deliver PostToolUse
+            printf '%s' '{"agent_id": "a1"}' | sh "$1" subagent stop
+            printf '\033]2;subagent stopped\007'
+            read -r line"#,
+        );
+        let wait = |title: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while session.agent_title() != title {
+                assert!(std::time::Instant::now() < deadline, "never {title:?}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait("turn ended");
+        assert_eq!(session.attention(), crate::term::Attention::Busy);
+        wait("subagent stopped");
+        assert_eq!(session.attention(), crate::term::Attention::Done);
     }
 
     #[test]

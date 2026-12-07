@@ -759,7 +759,11 @@ with `~/`. They hold letters, digits and `._-/+@`, and no `..`.
     the agent list, `deliver EVENT [SHAPE]` hands over other agents' messages, `stop`
     keeps the turn going while messages wait, and `end` leaves the list. SHAPE is how
     the agent reads hook output: Claude Code's `hookSpecificOutput` by default, `flat`
-    for a top-level `additionalContext`, `text` for plain text. `args` hold letters,
+    for a top-level `additionalContext`, `text` for plain text. `subagent start` and
+    `subagent stop` report a subagent by the `agent_id` field of the hook's JSON: the
+    terminal stays busy after the turn ends until the last subagent stopped. A
+    `deliver PostToolUse` hook whose JSON has an `agent_id` counts as that subagent's
+    tool call, not as the session's. `args` hold letters,
     digits, spaces, `_.-` and single-quoted text. `timeout_unit` is 1000 for an agent
     that reads hook timeouts in milliseconds.
   - `content` writes `file` whole, such as a plugin the agent loads. `{helper}`,

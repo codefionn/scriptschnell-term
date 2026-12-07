@@ -1449,8 +1449,11 @@ then opens the worktree that project shows.
 The agent hooks tell the terminal their state with OSC 1337 SetUserVar, written to the
 terminal. A hook that finds no terminal, as Claude Code's hooks on Windows, where Git's
 `sh` gets pipes and no console it knows as a terminal, sends the same value to
-`PUT /v1/uservars/cmdterm_agent` (or `cmdterm_session`) instead, with the value as the
-body. Other names get 404.
+`PUT /v1/uservars/cmdterm_agent` (or `cmdterm_session`, or `cmdterm_subagent`) instead,
+with the value as the body. Other names get 404. `cmdterm_subagent` is `start:ID`,
+`busy:ID` or `stop:ID` for a subagent, such as one of Claude Code's background agents
+or workflows: while one runs, the terminal counts as busy after the turn ended, so the
+app neither freezes the agent nor types messages into it.
 
 The dialog for these two asks has Deny and Allow, plus two answers that cover every later
 ask from the same project. "Allow in this session" holds until the app quits. "Always

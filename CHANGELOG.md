@@ -197,6 +197,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Claude Code no longer counts as idle while its background agents or a workflow
+  still run after its turn ended. Its terminal stays busy until the last subagent
+  stops, so the app no longer freezes it while hidden or types other agents'
+  messages into it. The app marks the Claude Code integration as outdated until you
+  update it, which installs the new `SubagentStart` and `SubagentStop` hooks.
 - Extensions no longer run their jobs against a remote machine that is offline,
   which filled the notifications with failed copies. They run once the machine
   connects. The `claude-code` extension no longer announces its copy every time a
