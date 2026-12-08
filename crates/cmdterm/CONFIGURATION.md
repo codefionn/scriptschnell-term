@@ -110,7 +110,8 @@ stays hidden there. Windows sandboxes cannot hide it, so there it is read-only.
 - `font_size`: terminal font size in logical pixels. `--font-size` overrides it for one run.
 - `font_family`: an installed monospace family. Leave it out for the bundled face.
 - `color_scheme`: `system` (follows the desktop's light or dark mode), `spruce`,
-  `spruce-light`, `gruvbox-dark`, `solarized-light` or `nord`.
+  `spruce-light`, `spruce-black` (Spruce on true black for OLED screens),
+  `gruvbox-dark`, `solarized-light` or `nord`.
 - `language`: `en`, `de`, or `system` for the system locale.
 - `worktree_titles`: what the sidebar names a worktree after. `agent`, the default, shows
   the window title the last agent session in its terminals gave itself, such as Claude

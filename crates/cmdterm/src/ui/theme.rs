@@ -233,10 +233,36 @@ pub const NORD: Scheme = Scheme {
     ]),
 };
 
+/// Spruce on true black for OLED screens: the terminal, the rail, the
+/// status bar and the dialogs are all #000000, so their pixels stay off.
+/// Only fields, hovered rows and the chosen row sit a step above black.
+pub const SPRUCE_BLACK: Scheme = Scheme {
+    id: "spruce-black",
+    name: "Spruce black",
+    dark: true,
+    page: hex(0x000000),
+    rail: hex(0x000000),
+    raised: hex(0x172025),
+    line: hex(0x26323a),
+    ink: hex(0xd7e0e2),
+    muted: hex(0xafbdc3),
+    lanes: SPRUCE.lanes,
+    selection: hex(0x2f3d4c),
+    // Lighter than the other dark schemes' backdrops: a dialog is as black
+    // as the page, so its frame and the dimmed app around it set it apart.
+    backdrop: Color::rgba(0x00, 0x00, 0x00, 0xb0),
+    // Spruce's palette, with black as the raised surface.
+    ansi: ansi([
+        0x172025, 0xd9777a, 0xa3c27a, 0xd6b26e, 0x8fa3d6, 0xb595c9, 0x76b9b8, 0xc5ced2, 0x7c8a90,
+        0xeba3a3, 0xbad692, 0xe8cb8c, 0xabbbe8, 0xcdb0dd, 0x98d2cf, 0xeef2f3,
+    ]),
+};
+
 /// Every scheme in the order the settings list them.
-pub const SCHEMES: [&Scheme; 5] = [
+pub const SCHEMES: [&Scheme; 6] = [
     &SPRUCE,
     &SPRUCE_LIGHT,
+    &SPRUCE_BLACK,
     &GRUVBOX_DARK,
     &SOLARIZED_LIGHT,
     &NORD,
@@ -778,11 +804,20 @@ mod tests {
 
     #[test]
     fn spruce_terminal_colors_read_on_its_page() {
-        let ansi = SPRUCE.ansi.expect("Spruce has its own palette");
-        for (index, color) in ansi.iter().enumerate().skip(1) {
-            let ratio = contrast(*color, SPRUCE.page);
-            assert!(ratio >= 4.5, "ANSI {index}: {ratio}");
+        for scheme in [&SPRUCE, &SPRUCE_BLACK] {
+            let ansi = scheme.ansi.expect("Spruce has its own palette");
+            for (index, color) in ansi.iter().enumerate().skip(1) {
+                let ratio = contrast(*color, scheme.page);
+                assert!(ratio >= 4.5, "{} ANSI {index}: {ratio}", scheme.id);
+            }
         }
+    }
+
+    #[test]
+    fn spruce_black_is_true_black() {
+        assert_eq!(rgb(SPRUCE_BLACK.page), (0, 0, 0));
+        assert_eq!(rgb(SPRUCE_BLACK.rail), (0, 0, 0));
+        assert_eq!(SPRUCE_BLACK.term_colors().background, (0, 0, 0));
     }
 
     #[test]
@@ -814,8 +849,10 @@ mod tests {
 
     #[test]
     fn muted_text_reads_on_the_chosen_row() {
-        let ratio = contrast(SPRUCE.muted, SPRUCE.selected());
-        assert!(ratio >= 4.5, "{ratio}");
+        for scheme in [&SPRUCE, &SPRUCE_BLACK] {
+            let ratio = contrast(scheme.muted, scheme.selected());
+            assert!(ratio >= 4.5, "{}: {ratio}", scheme.id);
+        }
     }
 
     #[test]

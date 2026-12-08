@@ -8,6 +8,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- The Spruce black color scheme (`spruce-black`) puts Spruce on true black for OLED
+  screens. The terminal, sidebar, status bar and dialogs are #000000; only fields and
+  hovered and chosen rows sit a step above black.
 - Terminals of local projects get `SCRIPTSCHNELL_TERM_TMP`, a temporary directory
   for agents that keeps its files across sandboxes and restarts, unlike `/tmp`. Each
   project has its own, named by a stable hash of its machine and root, in the app's
