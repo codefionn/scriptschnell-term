@@ -27,6 +27,10 @@ struct Setup {
 /// A server with `config`, and a client that trusts it. The client key is
 /// authorized with `options` as its `authorized_keys` prefix.
 fn setup(config: ServerConfig, options: &str) -> Setup {
+    // The bridge is set once per process, and every server's first command
+    // fixes it (`scope_exe`), so it goes in before any server runs. A test
+    // binary has none of its own.
+    cmdterm_env::set_proxy_bridge(PathBuf::from("/usr/bin/true"));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let server_paths = Paths::new(Some(root.join("server")));
@@ -168,7 +172,6 @@ fn direct_exec_carries_output_stderr_cwd_env_and_exit_code() {
 /// socket in place of the request.
 #[test]
 fn host_commands_get_signing_and_the_agent_they_ask_for() {
-    cmdterm_env::set_proxy_bridge(PathBuf::from("/usr/bin/true"));
     let s = setup(ServerConfig::default(), "");
     let out = s.exec(
         &["--direct", "--env", "CMDTERM_REMOTE_FORWARD=sign,agent"],
