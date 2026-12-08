@@ -1,0 +1,22 @@
+title = "Android"
+description = "Supports Android builds in sandboxed terminals: the Android SDK, ~/.android, Gradle's home and Kotlin/Native become writable, and Google's Maven, Maven Central, Gradle and JetBrains download hosts are allowed."
+server = true
+permissions = ["env", "sandbox"]
+
+[[settings]]
+key = "off"
+title = "Disabled parts"
+description = "Parts whose directories stay read-only and whose hosts are not allowed: sdk, android, gradle, kotlin."
+type = "list"
+
+[[settings]]
+key = "hosts"
+title = "Additional hosts"
+description = "Extra repositories builds download from, such as jitpack.io or a company Maven server."
+type = "hosts"
+
+[[settings]]
+key = "writable"
+title = "Additional writable paths"
+description = "Extra directories sandboxes may write to, such as an SDK that local.properties names. Paths may start with ~/."
+type = "list"

@@ -64,7 +64,7 @@ it shows how to find what the sandbox blocks and how to suggest a settings chang
 - `term.copy`, `term.run` and `term.trust` take a `done` function that gets
   `{ ok, code, stdout, stderr, error }`; chain multi-step setups through it.
   `term.run{ host = true }` runs on the machine under a devcontainer or sandbox.
-- The shipped extensions (`aspnet-devcerts`, `blocklist`, `cargo`, `claude-code`, `dotfiles`,
+- The shipped extensions (`android`, `aspnet-devcerts`, `blocklist`, `cargo`, `claude-code`, `dotfiles`,
   `forge-clis`, `git-credentials`, `knowledge`, `npm`, `nuget`, `pypi`, `toolchains`) live in `{docs}/extensions/` and are kept
   current by the app. Do not edit them there. Change a shipped extension's behavior
   through its settings (`extension_settings` in `settings.json`, see its `README.md`).

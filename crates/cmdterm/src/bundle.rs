@@ -94,7 +94,8 @@ macro_rules! extension {
 }
 
 /// The shipped extensions, by directory name.
-pub const EXTENSIONS: [&str; 20] = [
+pub const EXTENSIONS: [&str; 21] = [
+    "android",
     "aspnet-devcerts",
     "azure-devops",
     "bitbucket",
@@ -131,7 +132,8 @@ pub fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
             include_str!("ext/types/term.d.tl"),
         ),
     ];
-    const SHIPPED: [[(&str, &str); 3]; 20] = [
+    const SHIPPED: [[(&str, &str); 3]; 21] = [
+        extension!("android"),
         extension!("aspnet-devcerts"),
         extension!("azure-devops"),
         extension!("bitbucket"),

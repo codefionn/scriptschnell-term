@@ -8,6 +8,13 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- The shipped `android` extension, on by default, lets sandboxed terminals build
+  Android apps. The Android SDK, `~/.android`, Gradle's home and `~/.konan` become
+  writable, and Google's Maven, Maven Central, the Gradle plugin portal and JetBrains'
+  download hosts are allowed. Sandboxes cannot read `~/.android/adbkey`, and Gradle in
+  a sandbox keeps its daemons apart from the host's, so a build never runs in a daemon
+  outside the sandbox. `control expose-host 5037` gives a worktree's sandbox the
+  host's adb server and its devices.
 - Text the sidebar cuts short with an ellipsis shows whole in a tooltip: project,
   worktree and agent titles, an agent's message and the sidebar's notes. A list row
   shows it under the pointer and while it has keyboard focus. Long tooltips wrap.

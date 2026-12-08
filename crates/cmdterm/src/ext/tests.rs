@@ -1854,6 +1854,7 @@ fn shipped_extensions_declare_what_they_use() {
     assert_eq!(
         names,
         [
+            "android",
             "aspnet-devcerts",
             "azure-devops",
             "bitbucket",
@@ -1908,6 +1909,7 @@ fn aspnet_host(cache: &std::path::Path) -> ExtensionHost {
             .to_vec(),
     )]);
     let off: Vec<String> = [
+        "android",
         "blocklist",
         "cargo",
         "claude-code",
@@ -2213,6 +2215,67 @@ fn toolchains_opens_tool_homes_and_follows_their_variables() {
         assert!(rules.hosts.iter().any(|h| h == host_name), "{host_name}");
     }
     assert!(!rules.hosts.iter().any(|h| h == "proxy.golang.org"));
+}
+
+#[test]
+fn android_opens_sdk_and_gradle_homes_and_keeps_daemons_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ext = dir.path().join("android");
+    std::fs::create_dir(&ext).unwrap();
+    std::fs::write(
+        ext.join("manifest.toml"),
+        include_str!("../../../../extensions/android/manifest.toml"),
+    )
+    .unwrap();
+    let stub = "local os_getenv = function(name) \
+        if name == 'ANDROID_HOME' then return '/opt/android-sdk' end \
+        if name == 'GRADLE_OPTS' then return '-Xmx2g' end \
+        if name == 'HOME' then return '/home/u' end \
+        return nil end\n";
+    let source = include_str!("../../../../extensions/android/init.lua")
+        .replace("os.getenv(", "os_getenv(");
+    std::fs::write(ext.join("init.lua"), stub.to_owned() + &source).unwrap();
+
+    use crate::ext::SettingValue;
+    let mut own = std::collections::BTreeMap::new();
+    own.insert("off".to_owned(), SettingValue::List(vec!["kotlin".into()]));
+    own.insert(
+        "hosts".to_owned(),
+        SettingValue::List(vec!["jitpack.io".into()]),
+    );
+    let mut values = crate::ext::SettingValues::new();
+    values.insert("android".to_owned(), own);
+    let mut granted = std::collections::BTreeMap::new();
+    granted.insert(
+        "android".to_owned(),
+        vec!["env".to_owned(), "sandbox".to_owned()],
+    );
+    let mut host = ExtensionHost::new();
+    let errors = host.load_dir_except(dir.path(), &[], &granted, &values);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(drain(&mut host).is_empty());
+
+    let rules = host.sandbox_rules();
+    for path in ["/opt/android-sdk", "~/.android", "~/.gradle"] {
+        assert!(
+            rules.writable.iter().any(|p| p == path),
+            "{path}: {:?}",
+            rules.writable
+        );
+    }
+    assert!(!rules.writable.iter().any(|p| p == "~/Android/Sdk"));
+    assert!(!rules.writable.iter().any(|p| p == "~/.konan"));
+    assert_eq!(rules.hidden, ["~/.android/adbkey", "~/.gradle/daemon"]);
+    let (name, opts) = &rules.vars[0];
+    assert_eq!(name, "GRADLE_OPTS");
+    assert!(
+        opts.starts_with("-Xmx2g -Dorg.gradle.daemon.registry.base="),
+        "{opts}"
+    );
+    for host_name in ["dl.google.com", "maven.google.com", "repo1.maven.org", "jitpack.io"] {
+        assert!(rules.hosts.iter().any(|h| h == host_name), "{host_name}");
+    }
+    assert!(!rules.hosts.iter().any(|h| h == "download.jetbrains.com"));
 }
 
 #[test]

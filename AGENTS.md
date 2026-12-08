@@ -37,7 +37,8 @@ crates were consolidated:
 `blocklist` for blocked hosts in sandboxes, and `npm`, `cargo`, `nuget`, `pypi`,
 `git-credentials` for registry logins in sandboxes, `forge-clis` for the logins of
 `fj`, `tea`, `glab` and `gh` in sandboxes, `toolchains` for rustup, nvm, npx,
-dotnet tools and other toolchain managers in sandboxes, `aspnet-devcerts`, off by
+dotnet tools and other toolchain managers in sandboxes, `android` for the Android
+SDK and Gradle in sandboxes, `aspnet-devcerts`, off by
 default, for this machine's ASP.NET Core dev certificate in devcontainers,
 `github`, `gitlab`, `bitbucket`, `forgejo`, `gitea` and `azure-devops` for the Agents tab's merge checks and change request discussions);
 tests in `crates/cmdterm/src/ext` load them. `scriptschnell-term-remote image alpine|ubuntu` builds a VM image without root

@@ -29,10 +29,10 @@ extensions and skips your `extensions/` entirely.
 
 ### Shipped extensions
 
-Every start writes the shipped extensions into the data directory: `aspnet-devcerts`, `azure-devops`, `bitbucket`, `blocklist`, `cargo`,
+Every start writes the shipped extensions into the data directory: `android`, `aspnet-devcerts`, `azure-devops`, `bitbucket`, `blocklist`, `cargo`,
 `claude-code`, `coder`, `dotfiles`, `forge-clis`, `forgejo`, `git-credentials`, `gitea`, `github`, `gitlab`, `knowledge`, `kubernetes`, `npm`, `nuget`, `pypi` and `toolchains`, each with a `README.md`
 that says what it does. `aspnet-devcerts`, `coder` and `kubernetes` are off until you turn them on.
-`blocklist`, `cargo`, `forge-clis`, `git-credentials`, `npm`, `nuget`, `pypi` and
+`android`, `blocklist`, `cargo`, `forge-clis`, `git-credentials`, `npm`, `nuget`, `pypi` and
 `toolchains` are made for servers (`server = true`) and can be turned on for remote
 machines; the forge extensions' guards reach servers without that. They have the permissions their shipped `manifest.toml` declares without a grant,
 so they load right away; Revoke on their page takes that away, and a manifest you widened
