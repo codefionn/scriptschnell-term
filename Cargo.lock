@@ -149,6 +149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -4721,7 +4722,7 @@ dependencies = [
 [[package]]
 name = "schnellui"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#2e17c30ad741c9bafe87727c3ffedbc710100913"
+source = "git+https://github.com/codefionn/schnellui#e98ba332a3c4573a1dd2cf510110c1edebd7ffd0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -4761,7 +4762,7 @@ dependencies = [
 [[package]]
 name = "schnellui-icons-md"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#2e17c30ad741c9bafe87727c3ffedbc710100913"
+source = "git+https://github.com/codefionn/schnellui#e98ba332a3c4573a1dd2cf510110c1edebd7ffd0"
 dependencies = [
  "md-icons",
  "schnellui",
@@ -4770,7 +4771,7 @@ dependencies = [
 [[package]]
 name = "schnellui-macro"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#2e17c30ad741c9bafe87727c3ffedbc710100913"
+source = "git+https://github.com/codefionn/schnellui#e98ba332a3c4573a1dd2cf510110c1edebd7ffd0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4781,7 +4782,7 @@ dependencies = [
 [[package]]
 name = "schnellui-view-parser"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#2e17c30ad741c9bafe87727c3ffedbc710100913"
+source = "git+https://github.com/codefionn/schnellui#e98ba332a3c4573a1dd2cf510110c1edebd7ffd0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5365,7 +5366,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

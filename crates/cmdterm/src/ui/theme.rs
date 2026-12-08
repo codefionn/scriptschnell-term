@@ -11,7 +11,7 @@ use crate::state::SYSTEM_SCHEME;
 use crate::term::{Attention, TermColors};
 use schnellui::scene::Color;
 use schnellui::widgets::{
-    ComponentInteractions, InteractionStates, InteractionStyle, Shape, Theme,
+    ComponentInteractions, InteractionStates, InteractionStyle, Shape, SpotlightStyle, Theme,
 };
 
 use crate::workspace::Inner;
@@ -517,6 +517,9 @@ impl Scheme {
                 frame: 1.0,
                 shadow: 0.0,
             },
+            // Spotlights derive their dim, ring and callout from the tokens
+            // above.
+            spotlight: SpotlightStyle::AUTO,
         }
     }
 

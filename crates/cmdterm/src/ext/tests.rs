@@ -2232,8 +2232,8 @@ fn android_opens_sdk_and_gradle_homes_and_keeps_daemons_apart() {
         if name == 'GRADLE_OPTS' then return '-Xmx2g' end \
         if name == 'HOME' then return '/home/u' end \
         return nil end\n";
-    let source = include_str!("../../../../extensions/android/init.lua")
-        .replace("os.getenv(", "os_getenv(");
+    let source =
+        include_str!("../../../../extensions/android/init.lua").replace("os.getenv(", "os_getenv(");
     std::fs::write(ext.join("init.lua"), stub.to_owned() + &source).unwrap();
 
     use crate::ext::SettingValue;
@@ -2272,7 +2272,12 @@ fn android_opens_sdk_and_gradle_homes_and_keeps_daemons_apart() {
         opts.starts_with("-Xmx2g -Dorg.gradle.daemon.registry.base="),
         "{opts}"
     );
-    for host_name in ["dl.google.com", "maven.google.com", "repo1.maven.org", "jitpack.io"] {
+    for host_name in [
+        "dl.google.com",
+        "maven.google.com",
+        "repo1.maven.org",
+        "jitpack.io",
+    ] {
         assert!(rules.hosts.iter().any(|h| h == host_name), "{host_name}");
     }
     assert!(!rules.hosts.iter().any(|h| h == "download.jetbrains.com"));
