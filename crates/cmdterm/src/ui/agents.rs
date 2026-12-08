@@ -13,8 +13,8 @@ use schnellui::widgets::{
 };
 use schnellui_icons_md::{MdIcon, outlined};
 
+use super::Fill;
 use super::theme::Scheme;
-use super::{Fill, truncate};
 use crate::ext::BranchState;
 use crate::forges::{AgentGroup, AgentRow};
 use crate::i18n::Strings;
@@ -29,10 +29,6 @@ const PAD: f32 = 12.0;
 const INDENT: f32 = 12.0;
 /// Height of the tab strip, its bottom rule included.
 pub const TABS_HEIGHT: f32 = 33.0;
-/// Characters of an agent's title in a row.
-const TITLE_CHARS: usize = 30;
-/// Characters of an agent's message under a waiting row.
-const MESSAGE_CHARS: usize = 40;
 /// Width of the discussion button beside a row.
 const DISCUSSION_WIDTH: f32 = 30.0;
 
@@ -212,7 +208,9 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
     } else {
         rail_inner() - INDENT
     };
-    let mut item = ListRow::new(truncate(&row.title, TITLE_CHARS))
+    // Titles and messages go in whole: the row cuts them to its width and
+    // shows them whole in its tooltip.
+    let mut item = ListRow::new(row.title.clone())
         .width(width)
         .meta_size(12.0)
         .selected(active)
@@ -230,7 +228,7 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
         let subtitle = if row.message.is_empty() {
             place
         } else {
-            truncate(&row.message, MESSAGE_CHARS)
+            row.message.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         item = item
             .dot(color)

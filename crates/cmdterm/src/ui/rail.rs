@@ -54,10 +54,6 @@ const ADD_WIDTH: f32 = 24.0;
 const ROW_TITLE_HEIGHT: f32 = 28.0;
 /// Height of the footer with the settings button, its top rule included.
 const FOOTER_HEIGHT: f32 = 41.0;
-/// Characters of an agent's message shown under a waiting worktree.
-const RAIL_MESSAGE_CHARS: usize = 40;
-/// Characters of an agent session's title in a worktree row.
-const RAIL_TITLE_CHARS: usize = 30;
 /// Accessible name of the rail's search field, which its key handler
 /// finds it by. Stays English.
 pub const RAIL_SEARCH_INPUT: &str = "Search worktrees";
@@ -290,7 +286,7 @@ fn projects(mut list: Column, ws: &Workspace, inner: &Inner, matches: Option<&Ma
             for request in &snapshot.change_requests {
                 let open = ws.clone();
                 let url = request.url.clone();
-                let title = format!("!{} {}", request.number, truncate(&request.title, 40));
+                let title = format!("!{} {}", request.number, request.title);
                 list = list.child(row(title).on_click(move || open.open_browser(&url)));
             }
         } else {
@@ -580,7 +576,9 @@ fn worktree_rows(
         let branch = branch_name(worktree);
         let agent =
             crate::search::agent_title(inner.settings.worktree_titles, project, &worktree.path);
-        let title = agent.map_or_else(|| branch.clone(), |t| truncate(t, RAIL_TITLE_CHARS));
+        // Whole: the row cuts a long title to its width and shows it whole
+        // in its tooltip.
+        let title = agent.map_or_else(|| branch.clone(), str::to_owned);
         let add = ws.clone();
         let source = worktree.path.clone();
         // The tooltip says what the name says, so the pointer and a screen
@@ -615,18 +613,19 @@ fn worktree_rows(
             // summary, and the agent's message, which says what it waits
             // for, the place of the path, until the user answers.
             let color = inner.scheme.attention_color(attention);
-            let description = tr.attention_description(attention);
+            let (label, description) =
+                attention_pill(tr, inner, project.id, &worktree.path, attention);
             let subtitle = if message.is_empty() {
-                description.to_owned()
+                description.clone()
             } else {
-                truncate(&message, RAIL_MESSAGE_CHARS)
+                one_line(&message)
             };
-            row.trailing(tr.attention_label(attention))
+            row.trailing(label)
                 .trailing_pill(color)
                 .subtitle(subtitle)
                 .subtitle_color(color)
                 .value(if message.is_empty() {
-                    description.to_owned()
+                    description
                 } else {
                     format!("{description} ({message})")
                 })
@@ -890,7 +889,7 @@ fn global_row(
     let (attention, message) = inner.worktree_attention(id, &project.root);
     let title =
         match crate::search::agent_title(inner.settings.worktree_titles, project, &project.root) {
-            Some(agent) => truncate(agent, RAIL_TITLE_CHARS),
+            Some(agent) => agent.to_owned(),
             None => crate::search::folder_name(&project.root),
         };
     let mut row = ListRow::new(title)
@@ -903,13 +902,14 @@ fn global_row(
         .on_click(move || activate.activate_worktree(id, &path));
     if attention.wants_user() {
         let color = inner.scheme.attention_color(attention);
+        let (label, description) = attention_pill(tr, inner, id, &project.root, attention);
         row = row
-            .trailing(tr.attention_label(attention))
+            .trailing(label)
             .trailing_pill(color)
             .value(if message.is_empty() {
-                tr.attention_description(attention).to_owned()
+                description
             } else {
-                truncate(&message, RAIL_MESSAGE_CHARS)
+                one_line(&message)
             });
     } else if attention == Attention::Busy {
         row = row.trailing(tr.attention_label(attention));
@@ -926,6 +926,46 @@ fn global_row(
         })
         .child(row),
     )
+}
+
+/// The pill and accessible value of a worktree whose most urgent agent
+/// waits for the user. With several agents of which only some finished, a
+/// finished one says how many: "1/3 done".
+fn attention_pill(
+    tr: &Strings,
+    inner: &Inner,
+    project: u64,
+    path: &std::path::Path,
+    attention: Attention,
+) -> (String, String) {
+    if attention == Attention::Done
+        && let Some(live) = inner.live_get(project, path)
+        && let Some((done, total)) = some_done(live.agents().iter().map(|agent| agent.attention))
+    {
+        return (
+            (tr.done_of)(done, total),
+            (tr.done_of_description)(done, total),
+        );
+    }
+    (
+        tr.attention_label(attention).to_owned(),
+        tr.attention_description(attention).to_owned(),
+    )
+}
+
+/// How many of several agents finished, and of how many, when some but not
+/// all did.
+fn some_done(agents: impl Iterator<Item = Attention>) -> Option<(usize, usize)> {
+    let (done, total) = agents.fold((0, 0), |(done, total), attention| {
+        (done + usize::from(attention == Attention::Done), total + 1)
+    });
+    (done > 0 && done < total).then_some((done, total))
+}
+
+/// `text` on one line, for a row's subtitle: an agent's message may hold
+/// several. The row cuts it to its width and shows it whole on hover.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Accessible value of a project row while one of its worktrees waits.
@@ -1164,6 +1204,21 @@ mod tests {
         assert_eq!(token_hint(ForgeKind::GitLab), "GITLAB_TOKEN");
         assert_eq!(token_hint(ForgeKind::AzureDevOps), "AZURE_DEVOPS_EXT_PAT");
         assert_eq!(token_hint(ForgeKind::Forgejo), "FORGEJO_TOKEN");
+    }
+
+    #[test]
+    fn a_worktree_counts_its_finished_agents_while_others_work() {
+        use Attention::{Busy, Done, Input};
+        assert_eq!(some_done([Done, Busy, Busy].into_iter()), Some((1, 3)));
+        assert_eq!(some_done([Done, Input, Done].into_iter()), Some((2, 3)));
+        assert_eq!(some_done([Done].into_iter()), None, "one agent says done");
+        assert_eq!(
+            some_done([Done, Done].into_iter()),
+            None,
+            "all done says done"
+        );
+        assert_eq!((EN.done_of)(1, 3), "1/3 done");
+        assert_eq!((DE.done_of)(1, 3), "1/3 fertig");
     }
 
     #[test]

@@ -488,6 +488,10 @@ pub struct Strings {
     pub approve: &'static str,
     pub busy_description: &'static str,
     pub done_description: &'static str,
+    /// The pill of a worktree where some of its agents finished, such as
+    /// "1/3 done", and its accessible value.
+    pub done_of: fn(usize, usize) -> String,
+    pub done_of_description: fn(usize, usize) -> String,
     pub input_description: &'static str,
     pub approve_description: &'static str,
 
@@ -2106,6 +2110,10 @@ pub static EN: Strings = Strings {
     approve: "approve",
     busy_description: "An agent is working",
     done_description: "An agent finished and is waiting for the next prompt",
+    done_of: |done, total| format!("{done}/{total} done"),
+    done_of_description: |done, total| {
+        format!("{done} of {total} agents finished and wait for the next prompt")
+    },
     input_description: "Waiting for input",
     approve_description: "An agent is waiting for approval",
 
@@ -3579,6 +3587,10 @@ pub static DE: Strings = Strings {
     approve: "Freigabe",
     busy_description: "Ein Agent arbeitet",
     done_description: "Ein Agent ist fertig und wartet auf den nächsten Prompt",
+    done_of: |done, total| format!("{done}/{total} fertig"),
+    done_of_description: |done, total| {
+        format!("{done} von {total} Agenten sind fertig und warten auf den nächsten Prompt")
+    },
     input_description: "Wartet auf Eingabe",
     approve_description: "Ein Agent wartet auf Freigabe",
 

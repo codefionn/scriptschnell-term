@@ -412,6 +412,12 @@ impl AttentionCell {
                 };
                 self.set(classify_notification(&text), &text);
             }
+            // An agent session reports its state through its hooks or OSC
+            // 7501, and those win: Claude Code also ends and restarts its
+            // progress bar many times a turn, and each end read as idle
+            // made the worktree and its agent row blink between working
+            // and finished.
+            Event::Progress(_) if self.agent.load(Ordering::Acquire) => {}
             Event::Progress(progress) => match progress {
                 // A paused bar is no progress, as before.
                 Progress::None | Progress::Paused(_) => {
@@ -1044,11 +1050,46 @@ mod tests {
         }
         assert_eq!(cell.get(), Attention::Busy);
         assert_eq!(cell.agent_title(), "Fix it");
+        // The agent's hooks own its state: its progress bar ending says
+        // nothing about the turn.
+        term.advance(b"\x1b]9;4;0\x07");
+        for event in term.drain_events() {
+            cell.apply(event);
+        }
+        assert_eq!(cell.get(), Attention::Busy);
+        term.advance(b"\x1b]1337;SetUserVar=cmdterm_agent=\x07\x1b]9;4;3\x07");
+        for event in term.drain_events() {
+            cell.apply(event);
+        }
+        assert_eq!(
+            cell.get(),
+            Attention::Busy,
+            "progress counts again after the session"
+        );
         term.advance(b"\x1b]9;4;0\x07");
         for event in term.drain_events() {
             cell.apply(event);
         }
         assert_eq!(cell.get(), Attention::None);
+    }
+
+    /// Claude Code ends and restarts its OSC 9;4 progress bar within a
+    /// turn. Its rows blinked between working and finished.
+    #[test]
+    fn an_agents_progress_bar_does_not_flip_its_state() {
+        let cell = AttentionCell::new();
+        cell.apply(var(AGENT_VAR, "busy"));
+        for _ in 0..3 {
+            cell.apply(Event::Progress(Progress::None));
+            assert_eq!(cell.get(), Attention::Busy);
+            cell.apply(Event::Progress(Progress::Indeterminate));
+            assert_eq!(cell.get(), Attention::Busy);
+        }
+        cell.apply(var(AGENT_VAR, "done"));
+        let revision = cell.revision();
+        cell.apply(Event::Progress(Progress::Indeterminate));
+        assert_eq!(cell.get(), Attention::Done);
+        assert_eq!(cell.revision(), revision, "no change to redraw");
     }
 
     #[test]

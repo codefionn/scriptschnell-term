@@ -8,6 +8,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Text the sidebar cuts short with an ellipsis shows whole in a tooltip: project,
+  worktree and agent titles, an agent's message and the sidebar's notes. A list row
+  shows it under the pointer and while it has keyboard focus. Long tooltips wrap.
 - The Spruce black color scheme (`spruce-black`) puts Spruce on true black for OLED
   screens. The terminal, sidebar, status bar and dialogs are #000000; only fields and
   hovered and chosen rows sit a step above black.
@@ -154,6 +157,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- A worktree with several agents of which some finished says how many in its pill,
+  such as "1/3 done", instead of "done".
+- Agent titles and messages in the sidebar are cut to the row's width instead of to
+  a fixed number of characters.
 - Errors from remote machines say what fixes them, in English and German, without
   the operating system's error text. A machine that is not trusted yet opens Remote
   machines and checks its key. A machine that refuses your key keeps the location you
@@ -207,6 +214,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Worktrees and agents in the sidebar no longer flicker between working and finished
+  while Claude Code works. Its progress bar ended and restarted many times a turn, and
+  each end counted as idle; while an agent reports its state through its hooks, the
+  progress bar no longer changes it.
 - Claude Code no longer counts as idle while its background agents or a workflow
   still run after its turn ended. Its terminal stays busy until the last subagent
   stops, so the app no longer freezes it while hidden or types other agents'
