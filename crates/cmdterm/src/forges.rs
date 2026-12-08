@@ -48,7 +48,7 @@ use crate::ext::{
     HttpRequest, HttpResponse,
 };
 use crate::i18n::Strings;
-use crate::state::{AgentRecord, AgentSession};
+use crate::state::{AgentRecord, AgentSession, AgentWork};
 use crate::term::Attention;
 use crate::workspace::{Inner, LiveWorktree, Workspace};
 
@@ -82,7 +82,11 @@ pub enum AgentGroup {
     Finished,
     /// The agent is working.
     Working,
-    /// The branch's change request is merged.
+    /// The agent is not working and left nothing to merge: no commit and
+    /// no uncommitted change that the main branch lacks.
+    Empty,
+    /// The branch's change request is merged, or the agent's commits were
+    /// merged or pushed into the main branch.
     Merged,
     /// An agent session that ended before the worktree's last one, or any
     /// that ended in a main worktree.
@@ -114,6 +118,12 @@ pub struct AgentRow {
     /// When an earlier session was seen last, in seconds since the Unix
     /// epoch; 0 for the other rows.
     pub seen: u64,
+    /// The row stands for an agent session that ended before the
+    /// worktree's last one, or one that ended in a main worktree.
+    pub earlier: bool,
+    /// The session's record remembers that its commits reached the main
+    /// branch, see [`AgentRecord::merged`].
+    pub merged: bool,
     /// The forge and account the branch's remote belongs to, with the
     /// remote's host, path and URL.
     remote: Option<RemoteKey>,
@@ -624,6 +634,78 @@ impl Inner {
         })
     }
 
+    /// Brings what project `project`'s agent sessions did up to date from
+    /// its last poll and its change requests: the commit the worktree of a
+    /// running session is at and whether it had uncommitted changes, and
+    /// for every session that made commits, whether they reached the main
+    /// branch. A session's commits count as landed when its worktree's
+    /// commit is on the main branch, merged or pushed there, or when the
+    /// branch's change request is merged. Returns whether a record changed.
+    pub(crate) fn track_agent_work(&mut self, project: u64) -> bool {
+        struct Seen {
+            path: PathBuf,
+            head: Option<String>,
+            changed: bool,
+            landed: bool,
+            merged: bool,
+            running: Vec<AgentSession>,
+        }
+        let Some(snapshot) = self.snapshots.get(&project) else {
+            return false;
+        };
+        let remote = self.remote_key(project);
+        let seen: Vec<Seen> = (snapshot.worktrees.iter())
+            .filter(|w| !w.bare && !w.prunable)
+            .map(|worktree| {
+                let (changed, landed) = snapshot.work(&worktree.path);
+                let merged = (worktree.branch.as_deref())
+                    .zip(remote.as_ref())
+                    .and_then(|(branch, key)| self.branch_change(project, key, branch))
+                    .is_some_and(|c| c.state == BranchState::Merged);
+                Seen {
+                    path: worktree.path.clone(),
+                    head: worktree.head.clone(),
+                    changed,
+                    landed: landed == Some(true),
+                    merged,
+                    running: (self.live_get(project, &worktree.path))
+                        .map(LiveWorktree::agent_sessions)
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+        let Some(state) = self.state.project_mut(project) else {
+            return false;
+        };
+        let mut changed = false;
+        for seen in seen {
+            let Some(config) = state.worktrees.iter_mut().find(|c| c.path == seen.path) else {
+                continue;
+            };
+            for record in &mut config.agent_sessions {
+                let running = seen.running.iter().any(|a| record.is(a));
+                let before = (record.work.clone(), record.merged);
+                if running && let Some(work) = &mut record.work {
+                    if work.start.is_none() {
+                        work.start.clone_from(&seen.head);
+                    }
+                    work.head.clone_from(&seen.head);
+                    work.changed |= seen.changed;
+                }
+                if !record.merged {
+                    let work = record.work.as_ref();
+                    record.merged = (seen.merged && work.is_none_or(|w| !w.is_empty()))
+                        || (seen.landed && work.is_some_and(AgentWork::committed));
+                }
+                changed |= (&record.work, record.merged) != (&before.0, before.1);
+            }
+        }
+        if changed {
+            self.dirty.sidebar = true;
+        }
+        changed
+    }
+
     /// One row per agent, in project order: every agent running in a
     /// terminal, and for each worktree but the main one without a live
     /// agent, its last agent session when it has a saved agent title or
@@ -665,34 +747,51 @@ impl Inner {
                     let merged = change
                         .as_ref()
                         .is_some_and(|c| c.state == BranchState::Merged);
-                    let group = |attention: Attention| {
-                        if merged {
+                    let open = change
+                        .as_ref()
+                        .is_some_and(|c| c.state == BranchState::Open);
+                    let (changed, landed) = snapshot.map_or((false, None), |s| s.work(path));
+                    // Commits or changes the main branch does not have yet.
+                    let pending = changed || landed == Some(false);
+                    let group = |attention: Attention, record: Option<&AgentRecord>| {
+                        if merged || (!pending && record.is_some_and(|r| r.merged)) {
                             AgentGroup::Merged
                         } else if attention == Attention::Busy {
                             AgentGroup::Working
+                        } else if !pending && !open && record.is_some_and(AgentRecord::is_empty) {
+                            AgentGroup::Empty
                         } else {
                             AgentGroup::Finished
                         }
                     };
+                    let record_of = |session: &AgentSession| {
+                        config?.agent_sessions.iter().find(|r| r.is(session))
+                    };
                     let discussions = remote.as_ref().is_some_and(|key| {
                         forges.iter().any(|f| f.id == key.forge && f.discussions)
                     });
-                    let row = |title: String, attention: Attention, message: String| AgentRow {
-                        project: project.id,
-                        project_name: project.name.clone(),
-                        path: path.clone(),
-                        title,
-                        branch: branch.map(str::to_owned),
-                        attention,
-                        message,
-                        group: group(attention),
-                        change: change.clone(),
-                        discussions,
-                        resume: None,
-                        panel: None,
-                        seen: 0,
-                        remote: remote.clone(),
-                    };
+                    let row =
+                        |title: String,
+                         attention: Attention,
+                         message: String,
+                         record: Option<&AgentRecord>| AgentRow {
+                            project: project.id,
+                            project_name: project.name.clone(),
+                            path: path.clone(),
+                            title,
+                            branch: branch.map(str::to_owned),
+                            attention,
+                            message,
+                            group: group(attention, record),
+                            change: change.clone(),
+                            discussions,
+                            resume: None,
+                            panel: None,
+                            seen: 0,
+                            earlier: false,
+                            merged: record.is_some_and(|r| r.merged),
+                            remote: remote.clone(),
+                        };
                     let single = agents.len() == 1;
                     for agent in &agents {
                         // A lone agent may go by the worktree's saved title;
@@ -704,18 +803,19 @@ impl Inner {
                         } else {
                             agent.label.clone()
                         };
+                        let record = agent.session.as_ref().and_then(record_of);
                         rows.push(AgentRow {
                             panel: Some(agent.panel),
-                            ..row(title, agent.attention, agent.message.clone())
+                            ..row(title, agent.attention, agent.message.clone(), record)
                         });
                     }
                     if agents.is_empty() {
                         // Without a live agent the row stands for the last
                         // ended session, which a click resumes.
-                        let resume = ended.next().map(AgentRecord::resume);
+                        let last = ended.next();
                         rows.push(AgentRow {
-                            resume: resume.filter(|_| !merged),
-                            ..row(fallback(), Attention::None, String::new())
+                            resume: last.map(AgentRecord::resume).filter(|_| !merged),
+                            ..row(fallback(), Attention::None, String::new(), last)
                         });
                     }
                 }
@@ -736,12 +836,18 @@ impl Inner {
                         branch: branch.map(str::to_owned),
                         attention: Attention::None,
                         message: String::new(),
-                        group: AgentGroup::Earlier,
+                        group: if record.is_empty() {
+                            AgentGroup::Empty
+                        } else {
+                            AgentGroup::Earlier
+                        },
                         change: None,
                         discussions: false,
                         resume: Some(record.resume()),
                         panel: None,
                         seen: record.seen,
+                        earlier: true,
+                        merged: record.merged,
                         remote: None,
                     });
                 }
@@ -1212,7 +1318,16 @@ impl Workspace {
         if !changed.is_empty() {
             inner.dirty.sidebar = true;
             inner.forges.stale = true;
+            // A merged change request lands its agents' commits.
+            let ids: Vec<u64> = inner.state.projects.iter().map(|p| p.id).collect();
+            let mut tracked = false;
+            for id in ids {
+                tracked |= inner.track_agent_work(id);
+            }
             drop(inner);
+            if tracked {
+                self.save();
+            }
             self.ask_waiting_discussions();
             self.ask_watched_discussions(|_, (account, path), key, inner| {
                 let Some((project, worktree)) = parse_key(key) else {

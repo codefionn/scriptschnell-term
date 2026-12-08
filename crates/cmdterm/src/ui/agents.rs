@@ -1,8 +1,9 @@
 //! The rail's Projects and Agents tabs, and the Agents tab's list: one row
 //! per agent, running or ended, from `Inner::agent_rows` (`forges.rs`).
 //! Finished agents whose branch is not merged stay expanded on top, most
-//! urgent first; working and merged ones, and the earlier sessions, last
-//! first, sit in groups that start collapsed. A click on a running agent
+//! urgent first; working ones, empty sessions that left nothing to merge,
+//! merged ones and the earlier sessions, last first, sit in groups that
+//! start collapsed. A click on a running agent
 //! shows its worktree with the agent's tab and pane focused; on an ended
 //! session it resumes the session.
 
@@ -144,6 +145,7 @@ pub fn agents(mut list: Column, ws: &Workspace, inner: &Inner) -> Column {
     }
     for (index, group, title) in [
         (0, AgentGroup::Working, tr.agents_working),
+        (3, AgentGroup::Empty, tr.agents_empty),
         (1, AgentGroup::Merged, tr.agents_merged),
         (2, AgentGroup::Earlier, tr.agents_earlier),
     ] {
@@ -193,7 +195,7 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
     };
     // Only a row for the shown worktree is marked, and of its agents the
     // one in the focused pane.
-    let active = row.group != AgentGroup::Earlier
+    let active = !row.earlier
         && inner
             .state
             .active()
@@ -220,7 +222,9 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
             (None, Some(panel)) => open.focus_agent(id, &path, panel),
             (None, None) => open.activate_worktree(id, &path),
         });
-    let change = change_label(tr, row);
+    // An earlier session has no change request of its own, but its record
+    // knows whether its commits landed.
+    let change = change_label(tr, row).or_else(|| row.merged.then(|| tr.change_merged.to_owned()));
     if row.attention.wants_user() && row.group != AgentGroup::Merged {
         let color = scheme.attention_color(row.attention);
         let subtitle = if row.message.is_empty() {

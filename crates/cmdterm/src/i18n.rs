@@ -750,6 +750,8 @@ pub struct Strings {
     pub agents_working: fn(usize) -> String,
     pub agents_merged: fn(usize) -> String,
     pub agents_earlier: fn(usize) -> String,
+    /// The Agents tab's group of sessions that left nothing to merge.
+    pub agents_empty: fn(usize) -> String,
     pub agents_none: &'static str,
     pub agents_none_finished: &'static str,
     /// Under [`Strings::agents_none`]: what fills the list.
@@ -2388,6 +2390,7 @@ pub static EN: Strings = Strings {
     agents_working: |count| format!("Working ({count})"),
     agents_merged: |count| format!("Merged ({count})"),
     agents_earlier: |count| format!("Earlier sessions ({count})"),
+    agents_empty: |count| format!("Empty sessions ({count})"),
     agents_none: "No agent sessions yet",
     agents_none_finished: "No finished agents",
     agents_none_hint: "Agents started in a worktree appear here along with their current status.",
@@ -3883,6 +3886,7 @@ pub static DE: Strings = Strings {
     agents_working: |count| format!("Aktiv ({count})"),
     agents_merged: |count| format!("Gemergt ({count})"),
     agents_earlier: |count| format!("Frühere Sitzungen ({count})"),
+    agents_empty: |count| format!("Leere Sitzungen ({count})"),
     agents_none: "Noch keine Agent-Sitzungen",
     agents_none_finished: "Kein Agent ist fertig",
     agents_none_hint: "Agenten, die du in einem Worktree startest, erscheinen hier mit ihrem aktuellen Status.",

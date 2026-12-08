@@ -5855,6 +5855,129 @@ fn the_agents_tab_keeps_finished_agents_open_and_merged_ones_collapsed() {
     );
 }
 
+/// A session that left nothing to merge waits in the collapsed group of
+/// empty sessions instead of among the finished ones. A session whose
+/// commits were merged into the main branch keeps that in its record, so
+/// it still shows as merged among the earlier sessions.
+#[test]
+fn empty_sessions_wait_apart_and_merged_sessions_stay_merged() {
+    use crate::forges::AgentGroup;
+    use crate::state::{AgentRecord, AgentWork};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let mut paths = Vec::new();
+    for branch in ["idle-work", "done-work"] {
+        let path = dir.path().join(branch);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                path.to_str().unwrap(),
+            ],
+        );
+        paths.push(cmdterm_env::canonicalize(&path).unwrap());
+    }
+    std::fs::write(paths[1].join("feature"), "x\n").unwrap();
+    git(&paths[1], &["add", "feature"]);
+    git(&paths[1], &["commit", "-qm", "feature"]);
+    let head = |path: &Path| {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let (base, done) = (head(&repo), head(&paths[1]));
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    wait_until(|| {
+        ws.poll();
+        let inner = ws.borrow();
+        (inner.snapshots.values()).any(|s| s.worktrees.len() == 3 && s.landed.len() == 3)
+    });
+    let record = |session: &str, title: &str, start: &str, head: &str, seen: u64| AgentRecord {
+        agent: "claude".into(),
+        session: session.into(),
+        title: Some(title.into()),
+        seen,
+        work: Some(AgentWork {
+            start: Some(start.into()),
+            head: Some(head.into()),
+            changed: false,
+        }),
+        merged: false,
+    };
+    let id = ws.borrow().state.projects[0].id;
+    {
+        let mut inner = ws.borrow_mut();
+        let project = inner.state.project_mut(id).unwrap();
+        project.worktree_mut(&paths[0]).agent_sessions =
+            vec![record("i1", "Look around", &base, &base, 1)];
+        project.worktree_mut(&paths[1]).agent_sessions = vec![
+            record("d1", "Write the feature", &base, &done, 2),
+            record("d2", "Answer a question", &done, &done, 3),
+        ];
+    }
+    let groups = |ws: &Workspace| {
+        let mut rows: Vec<_> = (ws.borrow().agent_rows().into_iter())
+            .map(|r| (r.title, r.group, r.merged))
+            .collect();
+        rows.sort_by_key(|(_, group, _)| *group);
+        rows
+    };
+    // The idle worktree's session is empty; the other worktree has commits
+    // the main branch lacks, so its last session is finished.
+    assert_eq!(
+        groups(&ws),
+        [
+            ("Answer a question".to_owned(), AgentGroup::Finished, false),
+            ("Look around".to_owned(), AgentGroup::Empty, false),
+            ("Write the feature".to_owned(), AgentGroup::Earlier, false),
+        ]
+    );
+    ws.set_rail_tab(crate::workspace::RailTab::Agents);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let json = app.a11y_json();
+    assert!(json.contains("Agents (1)"), "{json}");
+    assert!(json.contains("Empty sessions (1)"), "{json}");
+    assert!(!json.contains("Look around"), "{json}");
+
+    // Merged into main, the commits land, and the record keeps it.
+    git(&repo, &["merge", "-q", "--ff-only", "done-work"]);
+    wait_until(|| {
+        ws.poll();
+        groups(&ws).iter().any(|(_, _, merged)| *merged)
+    });
+    assert_eq!(
+        groups(&ws),
+        [
+            ("Answer a question".to_owned(), AgentGroup::Empty, false),
+            ("Look around".to_owned(), AgentGroup::Empty, false),
+            ("Write the feature".to_owned(), AgentGroup::Earlier, true),
+        ]
+    );
+    let sessions = ws.borrow().state.projects[0]
+        .worktree(&paths[1])
+        .unwrap()
+        .agent_sessions
+        .clone();
+    assert!(sessions[0].merged && !sessions[1].merged);
+    ws.toggle_agent_group(2);
+    app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let json = app.a11y_json();
+    assert!(json.contains("No finished agents"), "{json}");
+    assert!(json.contains("Empty sessions (2)"), "{json}");
+    assert!(json.contains("Write the feature"), "{json}");
+    assert!(json.contains("merged"), "{json}");
+}
+
 #[test]
 fn change_request_pages_of_worktrees_without_agents_stop_waiting() {
     let dir = tempfile::tempdir().unwrap();

@@ -297,9 +297,52 @@ pub struct AgentRecord {
     /// seconds since the Unix epoch.
     #[serde(default)]
     pub seen: u64,
+    /// What the session did to its worktree, as the polls while it ran saw
+    /// it. `None` for a session recorded before the app kept this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<AgentWork>,
+    /// Whether the session's commits reached the main branch: its change
+    /// request was merged, or they were merged or pushed into the main
+    /// branch. Kept once seen, so it holds after the branch moved on or
+    /// went away.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub merged: bool,
+}
+
+/// The commits an agent session's worktree was at while the session ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWork {
+    /// The checked-out commit the first poll after the session started
+    /// found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    /// The checked-out commit the last poll while the session ran found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// A poll while the session ran found uncommitted changes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub changed: bool,
+}
+
+impl AgentWork {
+    /// Whether the worktree moved off the commit the session started at.
+    pub fn committed(&self) -> bool {
+        self.start.is_some() && self.head.is_some() && self.start != self.head
+    }
+
+    /// Whether the session left nothing behind: no commit and no
+    /// uncommitted change. False until a poll saw the session.
+    pub fn is_empty(&self) -> bool {
+        self.start.is_some() && self.start == self.head && !self.changed
+    }
 }
 
 impl AgentRecord {
+    /// Whether the session left nothing to merge, see [`AgentWork::is_empty`].
+    pub fn is_empty(&self) -> bool {
+        !self.merged && self.work.as_ref().is_some_and(AgentWork::is_empty)
+    }
+
     /// The session to open in a terminal to resume this one.
     pub fn resume(&self) -> AgentSession {
         AgentSession {
@@ -551,6 +594,8 @@ impl WorktreeConfig {
             session: id.to_owned(),
             title: title.map(str::to_owned),
             seen: now,
+            work: Some(AgentWork::default()),
+            merged: false,
         });
         let extra = self.agent_sessions.len().saturating_sub(MAX_AGENT_SESSIONS);
         self.agent_sessions.drain(..extra);
@@ -2343,6 +2388,41 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let back: WorktreeConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.agent_sessions, config.agent_sessions);
+    }
+
+    #[test]
+    fn agent_records_keep_their_work_and_whether_it_was_merged() {
+        let work = |start: &str, head: &str, changed: bool| AgentWork {
+            start: Some(start.into()),
+            head: Some(head.into()),
+            changed,
+        };
+        assert!(work("a", "a", false).is_empty());
+        assert!(!work("a", "a", false).committed());
+        assert!(!work("a", "a", true).is_empty());
+        assert!(work("a", "b", false).committed());
+        assert!(!work("a", "b", false).is_empty());
+        // Not seen by a poll yet: neither.
+        assert!(!AgentWork::default().is_empty());
+        assert!(!AgentWork::default().committed());
+
+        let mut config = WorktreeConfig::new("/w".into());
+        let session = AgentSession {
+            agent: "claude".into(),
+            session: Some("a".into()),
+            working: false,
+        };
+        config.note_agent_session(&session, None, 1);
+        assert_eq!(config.agent_sessions[0].work, Some(AgentWork::default()));
+        config.agent_sessions[0].work = Some(work("a", "b", false));
+        config.agent_sessions[0].merged = true;
+        let json = serde_json::to_string(&config).unwrap();
+        let back: WorktreeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.agent_sessions, config.agent_sessions);
+        // Records from before the app kept this read as unknown.
+        let old: AgentRecord =
+            serde_json::from_str(r#"{"agent":"claude","session":"x","seen":3}"#).unwrap();
+        assert_eq!((old.work, old.merged), (None, false));
     }
 
     #[test]

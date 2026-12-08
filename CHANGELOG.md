@@ -144,6 +144,13 @@ All notable changes to scriptschnell-term are in this file. The format is
   authority file, and the GPU (`/dev/dri`, `/dev/nvidia*`); on macOS, Seatbelt lets
   the sandbox reach the window server; on Windows, the launcher runs commands on your
   desktop. Off by default, and never for projects on other machines.
+- The Agents tab keeps agent sessions that left nothing to merge, with no commit
+  and no uncommitted change, in a collapsed "Empty sessions" group instead of under
+  "Finished, not merged". This covers ended earlier sessions too.
+- Each agent session remembers whether its commits reached the main branch, merged
+  through its change request, merged into `main` or pushed there (`merged` and
+  `work` in its `agent_sessions` record in `state.json`). Earlier sessions say
+  "merged" once they did, also after the branch moved on or went away.
 
 ### Changed
 

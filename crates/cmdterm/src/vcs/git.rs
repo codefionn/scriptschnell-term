@@ -791,6 +791,29 @@ pub(crate) fn default_base(repo: &Repository, worktree: &Path) -> Result<Option<
     Ok(pick_base(&out))
 }
 
+/// The refs of [`BASES`] that exist, with the commits they point at.
+pub(crate) fn main_refs(repo: &Repository) -> Result<Vec<(String, String)>, VcsError> {
+    let out = git(repo, &repo.root)?
+        .args(["for-each-ref", "--format=%(refname)%00%(objectname)"])
+        .args(BASES)
+        .stdout()?;
+    Ok(lines(&out)
+        .map(|line| {
+            let (name, id) = split_once(line, 0);
+            (string_from_bytes(name), string_from_bytes(id))
+        })
+        .collect())
+}
+
+/// Whether commit `id` is reachable from one of `refs`.
+pub(crate) fn on_refs(repo: &Repository, id: &str, refs: &[&str]) -> Result<bool, VcsError> {
+    let out = git(repo, &repo.root)?
+        .args(["for-each-ref", "--format=%(refname)", "--contains", id])
+        .args(refs)
+        .stdout()?;
+    Ok(!out.trim_ascii().is_empty())
+}
+
 /// The preferred base from `for-each-ref` records of `refname NUL symref`.
 fn pick_base(out: &[u8]) -> Option<String> {
     let found: Vec<(&[u8], &[u8])> = lines(out).map(|line| split_once(line, 0)).collect();

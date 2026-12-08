@@ -191,6 +191,8 @@ pub struct LiveAgent {
     pub title: String,
     /// The terminal's tab label.
     pub label: String,
+    /// The agent's session, once the agent named it.
+    pub session: Option<crate::state::AgentSession>,
 }
 
 /// The running panels of one worktree. They keep running while another
@@ -251,15 +253,30 @@ impl LiveWorktree {
             .filter_map(|(id, panel)| match panel {
                 LivePanel::Terminal(terminal) => {
                     let attention = terminal.session.attention();
-                    let session = terminal.agent_session.borrow().is_some();
-                    (attention != Attention::None || session).then(|| LiveAgent {
+                    let session = terminal.agent_session.borrow().clone();
+                    (attention != Attention::None || session.is_some()).then(|| LiveAgent {
                         panel: *id,
                         attention,
                         message: terminal.session.attention_message(),
                         title: terminal.agent_title(),
                         label: terminal.title(),
+                        session: session.filter(|s| s.session.is_some()),
                     })
                 }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The agent sessions with an id that run in this worktree's terminals.
+    pub fn agent_sessions(&self) -> Vec<crate::state::AgentSession> {
+        (self.panels.iter())
+            .filter_map(|(_, panel)| match panel {
+                LivePanel::Terminal(terminal) => terminal
+                    .agent_session
+                    .borrow()
+                    .clone()
+                    .filter(|a| a.session.is_some()),
                 _ => None,
             })
             .collect()
@@ -931,7 +948,10 @@ pub struct Inner {
     pub rail_tab: RailTab,
     /// Whether the Agents tab shows its working worktrees, its merged ones
     /// and its earlier sessions.
-    pub agents_expanded: [bool; 3],
+    pub agents_expanded: [bool; 4],
+    /// Busy terminals per project at the last attention change, see
+    /// `Workspace::refresh_agent_projects`.
+    busy_agents: HashMap<u64, usize>,
     /// Forge accounts and what forges reported about agent branches.
     pub forges: crate::forges::Forges,
     /// Per-project environment variables, backed by the system keyring when
@@ -1136,7 +1156,8 @@ impl Workspace {
             rail_auto_hidden: false,
             tab_window: std::cell::Cell::new(None),
             rail_tab: RailTab::Projects,
-            agents_expanded: [false; 3],
+            agents_expanded: [false; 4],
+            busy_agents: HashMap::new(),
             forges,
             project_env,
             thaw_signal: Arc::new(AtomicBool::new(false)),
@@ -3523,6 +3544,7 @@ impl Workspace {
                     // Tasks for the project wait for its worktrees.
                     inner.tasks.look_again();
                 }
+                let tracked = inner.track_agent_work(project);
                 inner.dirty.sidebar = true;
                 // Agents read the worktrees' branches with their change requests.
                 inner.forges.changed();
@@ -3533,7 +3555,7 @@ impl Workspace {
                 if recorded {
                     self.save();
                     self.reread_project(project);
-                } else if branches_changed {
+                } else if branches_changed || tracked {
                     self.save();
                 }
                 // Extensions may wait for this project's machine to answer.
@@ -3683,6 +3705,37 @@ impl Workspace {
             drop(inner);
             self.record_agent_titles();
             self.record_agent_sessions();
+            self.refresh_agent_projects();
+        }
+    }
+
+    /// Asks the worker again for the projects but the shown one, which it
+    /// does not poll on its own, when an agent there started or ended a
+    /// turn, so what the agent committed reaches its session's record.
+    fn refresh_agent_projects(&self) {
+        let ids: Vec<u64> = {
+            let mut inner = self.0.borrow_mut();
+            let inner = &mut *inner;
+            let mut ids = Vec::new();
+            for (id, worktrees) in &inner.live {
+                let busy = (worktrees.values())
+                    .flat_map(|live| &live.panels)
+                    .filter(|(_, panel)| {
+                        matches!(panel, LivePanel::Terminal(t) if t.session.attention() == Attention::Busy)
+                    })
+                    .count();
+                let before = inner.busy_agents.insert(*id, busy).unwrap_or(0);
+                if before != busy && inner.state.active_project != Some(*id) {
+                    ids.push(*id);
+                }
+            }
+            inner
+                .busy_agents
+                .retain(|id, _| inner.live.contains_key(id));
+            ids
+        };
+        for id in ids {
+            self.reread_project(id);
         }
     }
 
@@ -3843,6 +3896,7 @@ impl Workspace {
             let now = crate::tasks::unix_now();
             let mut inner = self.0.borrow_mut();
             let mut listed = false;
+            let mut projects = Vec::new();
             for (project, path, agent, title) in found {
                 let config = inner
                     .state
@@ -3851,6 +3905,13 @@ impl Workspace {
                 if let Some(config) = config {
                     listed |= config.note_agent_session(&agent, title.as_deref(), now);
                 }
+                if !projects.contains(&project) {
+                    projects.push(project);
+                }
+            }
+            // A new session starts at the commit its worktree is at now.
+            for project in projects {
+                listed |= inner.track_agent_work(project);
             }
             if listed {
                 inner.dirty.sidebar = true;
@@ -4289,8 +4350,8 @@ impl Workspace {
         }
     }
 
-    /// Expands or collapses the working (0) or merged (1) worktrees or the
-    /// earlier sessions (2) of the Agents tab.
+    /// Expands or collapses the working (0) or merged (1) worktrees, the
+    /// earlier sessions (2) or the empty sessions (3) of the Agents tab.
     pub fn toggle_agent_group(&self, group: usize) {
         let mut inner = self.0.borrow_mut();
         if let Some(open) = inner.agents_expanded.get_mut(group) {

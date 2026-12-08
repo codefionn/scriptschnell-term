@@ -66,6 +66,13 @@ pub struct Status {
     pub conflicted: u32,
 }
 
+impl Status {
+    /// Whether the working copy differs from its checked-out commit.
+    pub fn has_changes(&self) -> bool {
+        self.staged + self.modified + self.untracked + self.conflicted > 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
     pub name: String,
@@ -582,6 +589,26 @@ impl Repository {
             VcsKind::Git => git::default_base(self, worktree),
             VcsKind::Mercurial => Ok(Some("default".to_owned())),
             VcsKind::Jujutsu => jj::default_base(&self.env, worktree),
+        }
+    }
+
+    /// The main branch's refs that exist, as full ref names with the
+    /// commits they point at: `origin`'s and the local `main`, `master`
+    /// and `trunk`. Only git has them; Mercurial and Jujutsu answer none.
+    pub fn main_refs(&self) -> Result<Vec<(String, String)>, VcsError> {
+        match self.kind {
+            VcsKind::Git => git::main_refs(self),
+            VcsKind::Mercurial | VcsKind::Jujutsu => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether commit `id` is reachable from one of `refs`, full ref names
+    /// from [`Self::main_refs`].
+    pub fn on_refs(&self, id: &str, refs: &[&str]) -> Result<bool, VcsError> {
+        check_revision(id)?;
+        match self.kind {
+            VcsKind::Git => git::on_refs(self, id, refs),
+            VcsKind::Mercurial | VcsKind::Jujutsu => Ok(false),
         }
     }
 

@@ -141,6 +141,26 @@ pub struct Snapshot {
     /// Worktrees whose `.git` no longer leads to the repository's metadata,
     /// see [`Repository::replaced_dot_git`].
     pub replaced: Vec<PathBuf>,
+    /// Per worktree, parallel to `worktrees`: whether its checked-out
+    /// commit is on the main branch, `origin`'s or a local one other than
+    /// the branch the worktree has checked out, since a commit on that one
+    /// is not landed until it is pushed. `None` where no such branch
+    /// exists, and outside git.
+    pub landed: Vec<Option<bool>>,
+}
+
+impl Snapshot {
+    /// Whether worktree `path` has uncommitted changes, and whether its
+    /// checked-out commit is on the main branch, see [`Snapshot::landed`].
+    pub fn work(&self, path: &Path) -> (bool, Option<bool>) {
+        let Some(i) = self.worktrees.iter().position(|w| w.path == path) else {
+            return (false, None);
+        };
+        let changed = (self.status.get(i))
+            .and_then(Option::as_ref)
+            .is_some_and(Status::has_changes);
+        (changed, self.landed.get(i).copied().flatten())
+    }
 }
 
 pub enum Reply {
@@ -219,6 +239,15 @@ struct Watched {
     known: Option<KnownRepo>,
 }
 
+/// What [`landed`] found for a project, kept while its main branch's refs
+/// stay where they are.
+#[derive(Default)]
+struct LandedCache {
+    refs: Vec<(String, String)>,
+    /// By checked-out commit and branch.
+    found: HashMap<(String, Option<String>), bool>,
+}
+
 #[derive(Default)]
 struct ForgeCache {
     fetched: Option<Instant>,
@@ -233,6 +262,7 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
     let mut watched: Option<Watched> = None;
     let mut last: HashMap<u64, Snapshot> = HashMap::new();
     let mut forge_cache: HashMap<u64, ForgeCache> = HashMap::new();
+    let mut landed_cache: HashMap<u64, LandedCache> = HashMap::new();
     let mut next_poll = Instant::now() + POLL;
     let send = |reply: Reply| {
         if replies.send(reply).is_ok() {
@@ -503,7 +533,8 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
             continue;
         };
         let forge = forge_cache.entry(project).or_default();
-        match snapshot(&env, &root, jj, known.as_ref(), forge) {
+        let landed = landed_cache.entry(project).or_default();
+        match snapshot(&env, &root, jj, known.as_ref(), forge, landed) {
             Ok(snapshot) => {
                 if last.get(&project) != Some(&snapshot) {
                     last.insert(project, snapshot.clone());
@@ -546,10 +577,12 @@ fn snapshot(
     jj: bool,
     known: Option<&KnownRepo>,
     forge: &mut ForgeCache,
+    landed_cache: &mut LandedCache,
 ) -> Result<Snapshot, String> {
     let repo = crate::vcs::open(env, root, jj, known).map_err(|error| error.to_string())?;
     let worktrees = repo.worktrees().map_err(|error| error.to_string())?;
     let replaced = repo.replaced_dot_git();
+    let landed = landed(&repo, &worktrees, landed_cache);
     let status = worktrees
         .iter()
         .map(|worktree| {
@@ -637,5 +670,49 @@ fn snapshot(
         remote_url,
         remotes: remote_names,
         replaced,
+        landed,
     })
+}
+
+/// [`Snapshot::landed`] for `worktrees`. One `for-each-ref` per poll, and
+/// one more per worktree whose commit or the main branch moved.
+fn landed(repo: &Repository, worktrees: &[Worktree], cache: &mut LandedCache) -> Vec<Option<bool>> {
+    let Ok(refs) = repo.main_refs() else {
+        return vec![None; worktrees.len()];
+    };
+    if cache.refs != refs {
+        cache.refs = refs;
+        cache.found.clear();
+    }
+    let found: Vec<Option<bool>> = worktrees
+        .iter()
+        .map(|worktree| {
+            if worktree.bare || worktree.prunable {
+                return None;
+            }
+            let head = worktree.head.as_deref()?;
+            let branch = worktree.branch.as_deref();
+            let targets: Vec<&str> = (cache.refs.iter())
+                .map(|(name, _)| name.as_str())
+                .filter(|name| branch.is_none_or(|b| name.strip_prefix("refs/heads/") != Some(b)))
+                .collect();
+            if targets.is_empty() {
+                return None;
+            }
+            let key = (head.to_owned(), worktree.branch.clone());
+            if let Some(&on) = cache.found.get(&key) {
+                return Some(on);
+            }
+            let on = repo.on_refs(head, &targets).ok()?;
+            cache.found.insert(key, on);
+            Some(on)
+        })
+        .collect();
+    // Only the worktrees' current commits stay.
+    cache.found.retain(|(head, branch), _| {
+        worktrees
+            .iter()
+            .any(|w| w.head.as_deref() == Some(head.as_str()) && w.branch == *branch)
+    });
+    found
 }
