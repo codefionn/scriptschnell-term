@@ -20,12 +20,14 @@ https://github.com/codefionn/scriptschnell-term/releases/
   download/v0.2.0/linux-x86_64-scriptschnell-term.AppImage
   download/v0.2.0/scriptschnell-term-0.2.0-windows-x86_64-setup.exe   for first installs
   download/v0.2.0/kubernetes.yaml      the operator's CRD and Deployment, image by digest
+  download/v0.2.0/oci-image.json(.asc) the OCI image's digest and registries, GPG-signed
 ```
 
 The `scriptschnell-term-remote` server also goes out as an OCI image for linux/amd64 and
-linux/arm64, signed with cosign, on the repositories the `GHCR_IMAGE`, `QUAY_IMAGE` and
+linux/arm64 on the repositories the `GHCR_IMAGE`, `QUAY_IMAGE` and
 `DOCKERHUB_IMAGE` repository variables name, tagged `<version>`, `<major>.<minor>` and
-`latest`. The app does not update from it.
+`latest`. `oci-image.json` names its digest and carries the release key's GPG signature.
+The app does not update from it.
 
 `https://releases.codefionn.eu/scriptschnell-term/` repeats these paths. The server pulls
 the latest GitHub release every few minutes and switches its `latest` only after every
@@ -99,7 +101,7 @@ A `v<version>` tag runs `.github/workflows/ci.yml`. It builds and tests everythi
 creates the GitHub release as an empty draft. The AppImage and the Windows programs stay
 unsigned in the run's `linux-x86_64-unsigned` and `windows-x86_64-unsigned` artifacts.
 The OCI image goes to all three registries under the tag `build-<version>` only, and the
-`oci-unsigned` artifact names its digest. The GPG key, the cosign key and the Certum
+`oci-unsigned` artifact names its digest. The GPG key and the Certum
 certificate live on security keys, so CI never holds them. Then, on a Linux machine with
 them:
 
@@ -109,10 +111,11 @@ packaging/windows/sign-release.sh v0.2.0
 ```
 
 The first script downloads the unsigned AppImage, signs it with GPG and uploads it to the
-draft, then runs `packaging/oci/sign-release.sh`, which signs the image's digest in every
-registry with cosign (`SKIP_OCI=1` leaves it out). The second downloads the unsigned programs, signs them, builds the installer from
+draft, then runs `packaging/oci/sign-release.sh`, which signs the oci-unsigned artifact's
+`image.json` with the same GPG key and uploads it as `oci-image.json` with
+`oci-image.json.asc` (`SKIP_OCI=1` leaves it out). The second downloads the unsigned programs, signs them, builds the installer from
 the signed programs with Inno Setup under Wine, signs the installer and uploads the three
-files to the draft. It refuses to start while the draft has no AppImage. It then starts
+files to the draft. It refuses to start while the draft has no AppImage or no `oci-image.json.asc`. It then starts
 `.github/workflows/release.yml`, which:
 
 1. checks on Windows that each Windows file has a valid Authenticode signature with a
@@ -124,8 +127,9 @@ files to the draft. It refuses to start while the draft has no AppImage. It then
    ci.yml built with only the signature added (for a program the PE checksum, the
    certificate table entry and the certificate table at the end; for the AppImage its
    `.sha256_sig` and `.sig_key` sections),
-4. checks with `cosign verify` that the image's digest has a good signature from
-   `packaging/oci/cosign.pub` at the tag in every registry, and only then tags it
+4. checks that the draft's `oci-image.json` is the `image.json` ci.yml wrote and that
+   its signature verifies against `packaging/linux/appimage-signing-key.asc` at the tag,
+   and only then tags the digest it names
    `<version>`, `<major>.<minor>` and `latest` (a prerelease gets only `<version>`)
    with `skopeo copy --preserve-digests`,
 5. signs the Linux and Windows manifests over the signed files and publishes the release
@@ -173,21 +177,27 @@ scripts build `scriptschnell-term-release` with cargo unless
 
 ### Signing the image
 
-`packaging/oci/sign-release.sh v0.2.0` needs `gh`, `cosign`, `jq` and a login with push
-access to each registry (`cosign login` or `docker login`), because cosign stores each
-signature in the registry next to the image and records it in the public Rekor log.
+`packaging/oci/sign-release.sh v0.2.0` needs `gh`, `gpg` and `jq`, and no registry
+login. The image's digest is the SHA-256 of its index, which names every manifest and
+layer by hash, so a signature over the digest covers the whole image. The script signs
+the oci-unsigned artifact's `image.json` (version, digest and the three repositories)
+byte for byte with the AppImage's key, `OCI_SIGNING_KEY` to name another one, checks
+the result with `packaging/oci/verify-image.sh` and uploads `oci-image.json` and the
+detached signature `oci-image.json.asc` to the draft.
 
-The key sits in the PIV slot of a security key by default (`cosign sign --sk`). Set it up
-once and commit its public key:
+Nothing is stored in the registries, so `podman` or `docker` do not check the
+signature on pull. Check it once and pull by digest:
 
 ```sh
-cosign piv-tool generate-key --random-management-key=true
-cosign public-key --sk > packaging/oci/cosign.pub
+packaging/oci/verify-image.sh oci-image.json
 ```
 
-`COSIGN_KEY` signs with another key instead: a file from `cosign generate-key-pair`
-(commit only `cosign.pub`), a `pkcs11:` URI or a KMS URI. A new key needs its
-`cosign.pub` committed before the tag, since release.yml reads it from the tag.
+It prints `IMAGE@DIGEST` for each registry. `kubernetes.yaml` already pins the
+operator's image to the checked digest.
+
+A release whose tag has an older `release.yml` (v0.1.6 checks cosign signatures) can
+still be finished: set `SCRIPTSCHNELL_RELEASE_WORKFLOW_REF=main` for
+`packaging/windows/sign-release.sh`, which then runs `release.yml` from main on the tag.
 
 ### Signing the Windows files
 

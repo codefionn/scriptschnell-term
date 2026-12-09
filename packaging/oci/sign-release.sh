@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# Signs the scriptschnell-term-remote image of a draft release with cosign on
-# this machine, in every registry ci.yml pushed it to. packaging/linux/sign-release.sh
-# runs it after the AppImage; release.yml then checks the signatures against
-# cosign.pub next to this script and tags the signed digest.
+# Signs the scriptschnell-term-remote image of a draft release with GPG on
+# this machine. packaging/linux/sign-release.sh runs it after the AppImage;
+# release.yml then checks the signature against
+# packaging/linux/appimage-signing-key.asc and tags the signed digest.
 #
 #     packaging/oci/sign-release.sh v0.2.0
 #
-# It downloads the oci-unsigned artifact that ci.yml built for the tag, which
-# names the image's digest and its repository on ghcr.io, quay.io and
-# docker.io, signs IMAGE@DIGEST in each and checks each signature.
+# It downloads the oci-unsigned artifact that ci.yml built for the tag. Its
+# image.json names the version, the image's digest and its repositories on
+# ghcr.io, quay.io and docker.io. gpg signs that file byte for byte, and the
+# script uploads it to the draft as oci-image.json, next to the detached,
+# armored signature oci-image.json.asc. The digest is the SHA-256 of the
+# image index, which names every manifest and layer by hash, so the
+# signature covers the whole image on both platforms.
 #
-# The key: COSIGN_KEY is passed to `cosign sign --key` (a key file, a
-# pkcs11: URI or a KMS URI). Without it cosign signs with the key in the PIV
-# slot of a security key (--sk), asking for its PIN and a touch.
-# cosign.pub must hold its public key: `cosign public-key --sk > cosign.pub`,
-# or the .pub file of `cosign generate-key-pair`. cosign records each
-# signature in the public Rekor log, as `cosign verify` expects;
-# COSIGN_SIGN_ARGS adds arguments to `cosign sign`.
+# OCI_SIGNING_KEY names the key gpg signs with, by default the release key
+# BC070532FE313455FAFDDFA4D826169BC45EC7A9 that signs the AppImage too.
+# gpg picks its signing subkey; on a security key it waits for the PIN and a
+# touch. The script checks the result with verify-image.sh, against
+# OCI_SIGNING_KEYFILE when it is set.
 #
-# Needs gh (logged in, with write access to the repository), cosign, jq and
-# a login with push access to each registry (`cosign login` or
-# `docker login`), since signatures are stored next to the image.
+# Needs gh (logged in, with write access to the repository), gpg and jq.
 # SCRIPTSCHNELL_RELEASE_REPO names owner/name, by default this checkout's
 # repository. crates/cmdterm-update/README.md ("Signing the image") has more.
 
@@ -37,12 +37,12 @@ case "$tag" in
   *) fail "usage: sign-release.sh v<version>" ;;
 esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-public="$here/cosign.pub"
+key="${OCI_SIGNING_KEY:-BC070532FE313455FAFDDFA4D826169BC45EC7A9}"
+keyfile="${OCI_SIGNING_KEYFILE:-$here/../linux/appimage-signing-key.asc}"
 
-for program in gh cosign jq; do
+for program in gh gpg jq; do
   command -v "$program" >/dev/null || fail "$program is not installed"
 done
-[ -s "$public" ] || fail "$public is missing: add the public key of the signing key first"
 
 repo="${SCRIPTSCHNELL_RELEASE_REPO:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 draft="$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" ||
@@ -56,30 +56,22 @@ sha="$(gh api "repos/$repo/commits/$tag" --jq .sha)"
 run="$(gh run list --repo "$repo" --workflow ci.yml --event push --branch "$tag" --commit "$sha" \
   --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
 [ -n "$run" ] || fail "no successful ci.yml run for $tag"
-gh run download "$run" --repo "$repo" --name oci-unsigned --dir "$work"
+gh run download "$run" --repo "$repo" --name oci-unsigned --dir "$work/unsigned"
 
-version="$(jq -r .version "$work/image.json")"
-digest="$(jq -r .digest "$work/image.json")"
+version="$(jq -r .version "$work/unsigned/image.json")"
+digest="$(jq -r .digest "$work/unsigned/image.json")"
 [ "v$version" = "$tag" ] || fail "oci-unsigned is for $version, not $tag"
 case "$digest" in
   sha256:[0-9a-f]*) ;;
   *) fail "oci-unsigned names no digest" ;;
 esac
 
-if [ -n "${COSIGN_KEY:-}" ]; then
-  key_args=(--key "$COSIGN_KEY")
-else
-  key_args=(--sk)
-fi
-# shellcheck disable=SC2206
-extra=(${COSIGN_SIGN_ARGS:-})
+mkdir "$work/upload"
+cp "$work/unsigned/image.json" "$work/upload/oci-image.json"
+echo "signing the image $digest with $key" >&2
+gpg --local-user "$key" --armor --detach-sign \
+  --output "$work/upload/oci-image.json.asc" "$work/upload/oci-image.json"
+"$here/verify-image.sh" "$work/upload/oci-image.json" "$work/upload/oci-image.json.asc" "$keyfile" >/dev/null
 
-while read -r image; do
-  echo "signing $image@$digest" >&2
-  cosign sign --yes "${key_args[@]}" "${extra[@]}" \
-    --annotations "org.opencontainers.image.version=$version" "$image@$digest"
-  cosign verify --key "$public" "$image@$digest" >/dev/null ||
-    fail "$image@$digest does not verify against $public"
-  echo "$image@$digest: good signature" >&2
-done < <(jq -r '.images[]' "$work/image.json")
-echo "signed $digest in every registry" >&2
+gh release upload "$tag" --repo "$repo" --clobber "$work/upload"/*
+echo "uploaded oci-image.json and oci-image.json.asc to $tag"

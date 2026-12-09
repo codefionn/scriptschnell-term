@@ -4,10 +4,10 @@
 # the scriptschnell-term-remote OCI image for linux/amd64 and linux/arm64,
 # pushed unsigned to ghcr.io, quay.io and docker.io under the tag
 # `build-<version>` only, its digest in the `oci-unsigned` artifact, and
-# creates an empty draft GitHub release. The GPG key, the cosign key and the
-# Certum certificate live on security keys, so the files are signed on a
-# local machine: packaging/linux/sign-release.sh signs the AppImage with GPG
-# and uploads it, and signs the image's digest in every registry with cosign
+# creates an empty draft GitHub release. The GPG key and the Certum
+# certificate live on security keys, so the files are signed on a local
+# machine: packaging/linux/sign-release.sh signs the AppImage with GPG and
+# uploads it, and uploads the image's digest in a GPG-signed oci-image.json
 # (packaging/oci/sign-release.sh), then packaging/windows/sign-release.sh signs the
 # Windows programs with Certum, builds the installer from them and starts
 # release.yml, which checks every signature, signs the update manifests and
@@ -334,8 +334,9 @@ jobs:
 
   # Pushes the image to every registry under `build-<version>` only, so
   # nobody pulls it as a release before it is signed: packaging/oci/sign-release.sh
-  # signs the digest in oci-unsigned with cosign, and release.yml checks the
-  # signatures before it tags the digest <version>, <major>.<minor> and latest.
+  # signs oci-unsigned's image.json, which names the digest, with GPG, and
+  # release.yml checks the signature before it tags the digest <version>,
+  # <major>.<minor> and latest.
   oci:
     needs: [version, appimage, remote-arm64, bridges]
     runs-on: ubuntu-24.04

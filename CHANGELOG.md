@@ -108,8 +108,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 - Releases publish `scriptschnell-term-remote` as an OCI image for linux/amd64 and
   linux/arm64 on ghcr.io, quay.io and docker.io. It runs `serve` as an unprivileged
   user with keys and `server.json` under `/home/cmdterm`, and carries git, curl for
-  the agents' control helper, and bubblewrap. Each release's digest is signed with
-  cosign, and `cosign verify --key packaging/oci/cosign.pub` checks it.
+  the agents' control helper, and bubblewrap. Each release attaches the image's digest in
+  `oci-image.json`, signed with the release's GPG key, and
+  `packaging/oci/verify-image.sh` checks it.
 - `scriptschnell-term-remote operator` runs remote machines in Kubernetes: for every
   `RemoteMachine` resource it keeps a server pod, a volume for its home directory, a
   Service and a host key, and shows the key's fingerprint and the address in the

@@ -1,16 +1,21 @@
 # Finishes a release that ci.yml left as a draft. packaging/linux/sign-release.sh
-# uploads the AppImage signed with GPG and signs the OCI image with cosign in
-# every registry, then packaging/windows/sign-release.sh
+# uploads the AppImage signed with GPG and the OCI image's digest in a
+# GPG-signed oci-image.json, then packaging/windows/sign-release.sh
 # uploads the Windows programs and the installer, signed with Certum, and
 # starts this workflow. It checks every Authenticode signature, its
 # certificate and its timestamp, checks the AppImage's GPG signature against
 # packaging/linux/appimage-signing-key.asc, checks that each signed file is
-# the one ci.yml built with only a signature added, checks the image's cosign
-# signatures against packaging/oci/cosign.pub and tags its digest, signs the
+# the one ci.yml built with only a signature added, checks that
+# oci-image.json is the one ci.yml wrote and that its signature verifies
+# against the same key, tags the image's digest, signs the
 # Linux and Windows update manifests and publishes the release with
 # kubernetes.yaml, the operator's manifests pinned to the image's digest.
 #
 #     gh workflow run release.yml --ref v0.2.0 -f tag=v0.2.0
+#
+# --ref main runs this workflow from main on an older tag, whose own copy may
+# check what that release no longer has. Every file it checks out still
+# comes from the tag.
 #
 # --- Repository variables (Settings > Secrets and variables > Variables) ----
 #   WINDOWS_SIGNING_THUMBPRINTS SHA-1 thumbprints of the accepted code signing
@@ -120,8 +125,28 @@ jobs:
           path: release
           if-no-files-found: error
 
-  # The image becomes a release only with a good signature in every
-  # registry, from the key in packaging/oci/cosign.pub of the tag.
+      # Only write access sees the draft's assets, so the oci job gets the
+      # signed image.json from here.
+      - name: Download the image's signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir oci-signed \
+            --pattern oci-image.json --pattern oci-image.json.asc || true
+          if [ ! -s oci-signed/oci-image.json ] || [ ! -s oci-signed/oci-image.json.asc ]; then
+            echo "::error::the draft has no signed oci-image.json: run packaging/oci/sign-release.sh $TAG"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oci-signed
+          path: oci-signed
+          if-no-files-found: error
+
+  # The image becomes a release only when the draft's oci-image.json is the
+  # image.json ci.yml wrote and its GPG signature verifies against
+  # packaging/linux/appimage-signing-key.asc of the tag.
   oci:
     needs: signatures
     runs-on: ubuntu-24.04
@@ -139,8 +164,6 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           persist-credentials: false
-
-      - uses: sigstore/cosign-installer@v4
 
       - name: Download the image's digest
         id: image
@@ -161,20 +184,45 @@ jobs:
           fi
           echo "digest=$(jq -r .digest oci/image.json)" >> "$GITHUB_OUTPUT"
 
-      - name: Check the signatures
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: oci-signed
+          path: oci-signed
+
+      # The same check as packaging/oci/verify-image.sh, which older tags lack.
+      - name: Check the signature
         run: |
           set -euo pipefail
-          if [ ! -s packaging/oci/cosign.pub ]; then
-            echo "::error::$TAG has no packaging/oci/cosign.pub"
+          if ! cmp -s oci/image.json oci-signed/oci-image.json; then
+            echo "::error::the draft's oci-image.json is not the image.json of ci.yml: run packaging/oci/sign-release.sh $TAG"
             exit 1
           fi
-          for image in $(jq -r '.images[]' oci/image.json); do
-            cosign verify --key packaging/oci/cosign.pub "$image@$DIGEST" > /dev/null ||
-              { echo "::error::$image@$DIGEST has no good signature: run packaging/oci/sign-release.sh $TAG"; exit 1; }
-            echo "$image@$DIGEST: good signature"
-          done
+          keyfile=packaging/linux/appimage-signing-key.asc
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          expected="$(gpg --batch --quiet --with-colons --show-keys "$keyfile" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          if [ -z "$expected" ]; then
+            echo "::error::$keyfile holds no public key"
+            exit 1
+          fi
+          gpg --batch --quiet --import "$keyfile"
+          if ! gpg --batch --status-fd 3 --verify oci-signed/oci-image.json.asc oci-signed/oci-image.json \
+            3>"$RUNNER_TEMP/status"; then
+            echo "::error::oci-image.json.asc does not verify against $keyfile: run packaging/oci/sign-release.sh $TAG"
+            exit 1
+          fi
+          # GOODSIG only for a key that has not expired or been revoked;
+          # VALIDSIG ends with the primary key's fingerprint.
+          if ! grep -q '^\[GNUPG:\] GOODSIG ' "$RUNNER_TEMP/status"; then
+            echo "::error::the signature of oci-image.json is not good: $(grep '^\[GNUPG:\]' "$RUNNER_TEMP/status" | tr '\n' ' ')"
+            exit 1
+          fi
+          signer="$(awk '$2 == "VALIDSIG" { print $NF }' "$RUNNER_TEMP/status")"
+          if [ "$signer" != "$expected" ]; then
+            echo "::error::oci-image.json is signed by ${signer:-(nobody)}, not $expected"
+            exit 1
+          fi
+          echo "oci-image.json: good signature from $expected"
 
       - uses: docker/login-action@v4
         with:

@@ -504,12 +504,14 @@ aarch64 in `/usr/local/bin` (`scriptschnell-term-proxy-bridge-x86_64`,
 host's architecture to SSH hosts, and containers and pods on nodes of either
 architecture can take theirs from there, also by mounting the image.
 
-Signatures: cosign signs every release's digest on a local machine
-(`packaging/oci/sign-release.sh`), and the release workflow tags only a digest
-whose signature checks out. To check an image yourself:
+Signatures: every release has `oci-image.json`, which names the image's
+digest, and its GPG signature `oci-image.json.asc` from the release key that
+signs the AppImage (`packaging/oci/sign-release.sh` on a local machine). The
+release workflow tags only that digest. To check an image yourself, download
+both files from the release and pull by the digest it prints:
 
 ```sh
-cosign verify --key packaging/oci/cosign.pub ghcr.io/codefionn/scriptschnell-term-remote:0.2.0
+packaging/oci/verify-image.sh oci-image.json
 ```
 
 ## Kubernetes

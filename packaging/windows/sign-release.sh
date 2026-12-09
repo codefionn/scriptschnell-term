@@ -2,7 +2,8 @@
 # Signs the Windows files of a draft release with a Certum code signing
 # certificate on Linux, then starts release.yml, which checks them and the
 # AppImage, signs the update manifests and publishes the release. Run
-# packaging/linux/sign-release.sh first: the AppImage must be on the draft.
+# packaging/linux/sign-release.sh first: the AppImage and the signed
+# oci-image.json must be on the draft.
 #
 #     packaging/windows/sign-release.sh v0.2.0
 #
@@ -25,6 +26,8 @@
 #   CERTUM_TIMESTAMP_URL  the RFC 3161 server, http://time.certum.pl by default
 #   ISCC                  ISCC.exe, by default Inno Setup 6 in $WINEPREFIX or ~/.wine
 #   SCRIPTSCHNELL_RELEASE_REPO  owner/name, by default this checkout's repository
+#   SCRIPTSCHNELL_RELEASE_WORKFLOW_REF  the ref release.yml runs from, by default
+#                         the tag; main finishes a tag whose release.yml is outdated
 #
 # crates/cmdterm-update/README.md ("Signing the Windows files") sets these up.
 
@@ -60,9 +63,11 @@ repo="${SCRIPTSCHNELL_RELEASE_REPO:-$(gh repo view --json nameWithOwner --jq .na
 draft="$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" ||
   fail "$repo has no release $tag yet: wait for ci.yml"
 [ "$draft" = true ] || fail "$tag of $repo is published already"
-gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' |
-  grep -qx linux-x86_64-scriptschnell-term.AppImage ||
+assets="$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')"
+grep -qx linux-x86_64-scriptschnell-term.AppImage <<<"$assets" ||
   fail "the draft has no signed AppImage: run packaging/linux/sign-release.sh $tag first"
+grep -qx oci-image.json.asc <<<"$assets" ||
+  fail "the draft has no signed image: run packaging/oci/sign-release.sh $tag first"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -114,6 +119,6 @@ done
 mv "$setup" "$work/upload/"
 gh release upload "$tag" --repo "$repo" --clobber "$work/upload"/*
 
-gh workflow run release.yml --repo "$repo" --ref "$tag" -f tag="$tag"
+gh workflow run release.yml --repo "$repo" --ref "${SCRIPTSCHNELL_RELEASE_WORKFLOW_REF:-$tag}" -f tag="$tag"
 echo "release.yml now checks and publishes $tag:"
 echo "  gh run list --repo $repo --workflow release.yml --limit 1"
