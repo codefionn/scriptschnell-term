@@ -6,6 +6,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-09
+
 ### Added
 
 - The shipped `android` extension, on by default, lets sandboxed terminals build
@@ -696,7 +698,8 @@ Initial release.
 - Self-updates from GitHub releases and the codefionn.eu mirror, with signed release
   manifests.
 
-[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.6
 [0.1.5]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.5
 [0.1.4]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.4
 [0.1.3]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.3
