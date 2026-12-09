@@ -145,8 +145,10 @@ mod tests {
         ]));
         assert_eq!(paths.sockets, [PathBuf::from("/run/user/1000/wayland-1")]);
         assert!(paths.files.is_empty());
-        let paths = display_paths(&vars(&[("WAYLAND_DISPLAY", "/srv/wl.sock")]));
-        assert_eq!(paths.sockets, [PathBuf::from("/srv/wl.sock")]);
+        // Absolute on Windows too, where `/srv/wl.sock` has no drive.
+        let socket = std::env::temp_dir().join("wl.sock");
+        let paths = display_paths(&vars(&[("WAYLAND_DISPLAY", &socket.to_string_lossy())]));
+        assert_eq!(paths.sockets, [socket]);
         // A relative name without a runtime directory names no socket.
         let paths = display_paths(&vars(&[("WAYLAND_DISPLAY", "wayland-0")]));
         assert!(paths.sockets.is_empty());

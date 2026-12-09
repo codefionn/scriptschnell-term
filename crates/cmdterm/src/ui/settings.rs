@@ -5984,7 +5984,13 @@ mod tests {
             .find_widget(Role::Button, Some(EN.add_writable))
             .unwrap();
         app.dispatch_click(add);
-        ws.set_machine_text(crate::machines::MachineText::ProjectPath, "/etc/creds");
+        // A local project takes paths absolute on this platform.
+        let creds = if cfg!(windows) {
+            "C:/creds"
+        } else {
+            "/etc/creds"
+        };
+        ws.set_machine_text(crate::machines::MachineText::ProjectPath, creds);
         ws.add_project_sandbox_path(false);
         // A relative path applies nowhere, so it is refused and stays typed.
         ws.set_machine_text(crate::machines::MachineText::ProjectPath, "relative/dir");
@@ -6003,7 +6009,7 @@ mod tests {
         };
         let sandbox = saved();
         assert_eq!(sandbox.writable, ["~/shared"]);
-        assert_eq!(sandbox.readable, ["/etc/creds"]);
+        assert_eq!(sandbox.readable, [creds]);
         assert_eq!(sandbox.gui, None);
         assert!(
             app.find_widget(Role::ComboBox, Some(EN.sandbox_gui))

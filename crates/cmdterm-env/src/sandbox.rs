@@ -2269,7 +2269,8 @@ mod tests {
         let lowered = SandboxTarget::new(Environment::Local, policy).lower(&command, true);
         let launch = SandboxLaunch::parse(lowered.args.iter().cloned()).unwrap();
         assert!(launch.gui);
-        assert_eq!(launch.program, "cargo");
+        let cargo = crate::shells::local_program("cargo".as_ref(), None);
+        assert_eq!(launch.program, cargo);
     }
 
     #[test]
