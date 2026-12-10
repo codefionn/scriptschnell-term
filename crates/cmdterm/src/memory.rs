@@ -1,5 +1,6 @@
 //! Memory pressure on this machine, which shortens how long idle agents in
-//! hidden terminals keep running before they freeze.
+//! hidden terminals keep running before they freeze, and the estimate of
+//! when memory runs out that warns working agents ([`Trend`]).
 //!
 //! The freeze thread samples `/proc/meminfo` and `/proc/pressure/memory`
 //! every few seconds and stores a [`Pressure`] level in an atomic the frame
@@ -8,6 +9,8 @@
 //! memory. Without these files, as off Linux, the level stays normal.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -121,6 +124,166 @@ impl Monitor {
         }
         let per_second = (first - last) as f64 / elapsed;
         Some(Duration::from_secs_f64(last as f64 / per_second))
+    }
+}
+
+/// What a memory budget holds and may hold, in bytes: this machine's
+/// memory and swap, or a terminal's scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub used: u64,
+    pub limit: u64,
+}
+
+/// How soon a budget runs out, by [`Trend::push`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scarcity {
+    #[default]
+    Plenty,
+    /// Little is left, or it runs out within minutes at the current rate.
+    Low,
+    /// Almost nothing is left, or it runs out within a minute.
+    Critical,
+}
+
+/// The estimate of a budget at its last reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Estimate {
+    pub scarcity: Scarcity,
+    /// What is left, in bytes.
+    pub left: u64,
+    pub limit: u64,
+    /// When it runs out if use keeps growing as fast as over the window.
+    pub to_full: Option<Duration>,
+}
+
+/// The last minute of one budget's use, to estimate when it runs out.
+#[derive(Default)]
+pub struct Trend {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Trend {
+    /// Adds a reading and estimates the budget. A missing reading clears
+    /// the trend and counts as plenty.
+    pub fn push(&mut self, now: Instant, usage: Option<Usage>) -> Estimate {
+        let Some(usage) = usage.filter(|usage| usage.limit > 0) else {
+            self.samples.clear();
+            return Estimate::default();
+        };
+        if self.samples.len() == WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, usage.used));
+        let left = usage.limit.saturating_sub(usage.used);
+        let to_full = self.to_full(left);
+        Estimate {
+            scarcity: scarcity(left as f64 / usage.limit as f64, to_full),
+            left,
+            limit: usage.limit,
+            to_full,
+        }
+    }
+
+    /// When `left` runs out at the rate use grew over the window. `None`
+    /// while it does not grow or the window is too short to tell.
+    fn to_full(&self, left: u64) -> Option<Duration> {
+        let (&(first_at, first), &(last_at, last)) = (self.samples.front()?, self.samples.back()?);
+        let elapsed = last_at.saturating_duration_since(first_at).as_secs_f64();
+        if self.samples.len() < 3 || elapsed <= 0.0 || last <= first {
+            return None;
+        }
+        let per_second = (last - first) as f64 / elapsed;
+        Some(Duration::from_secs_f64(left as f64 / per_second))
+    }
+}
+
+/// How scarce a budget is with `free` of it left (0 to 1), running out
+/// in `to_full` at the current rate.
+fn scarcity(free: f64, to_full: Option<Duration>) -> Scarcity {
+    let within = |secs: u64| to_full.is_some_and(|left| left <= Duration::from_secs(secs));
+    if free < 0.05 || (free < 0.15 && within(60)) {
+        Scarcity::Critical
+    } else if free < 0.10 || (free < 0.25 && within(5 * 60)) {
+        Scarcity::Low
+    } else {
+        Scarcity::Plenty
+    }
+}
+
+/// This machine's memory and swap as one budget, from `/proc/meminfo`:
+/// what programs hold of the memory (all but `MemAvailable`) plus the
+/// swap in use. A machine without swap has its memory alone.
+pub fn machine_usage(meminfo: &str) -> Option<Usage> {
+    let field = |name: &str| {
+        meminfo.lines().find_map(|line| {
+            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+            Some(rest.split_ascii_whitespace().next()?.parse::<u64>().ok()? * 1024)
+        })
+    };
+    let (total, available) = (field("MemTotal")?, field("MemAvailable")?);
+    let (swap, swap_free) = (
+        field("SwapTotal").unwrap_or(0),
+        field("SwapFree").unwrap_or(0),
+    );
+    Some(Usage {
+        used: total.saturating_sub(available) + swap.saturating_sub(swap_free),
+        limit: total + swap,
+    })
+}
+
+/// This machine's memory in bytes, read once. `None` off Linux.
+pub fn total_memory() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo(&text).map(|reading| reading.total)
+    })
+}
+
+/// The directory of the cgroup process `pid` runs in, when it is a
+/// terminal's scope, from `/proc/PID/cgroup` (cgroup v2).
+pub fn scope_of(pid: u32) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let name = path.rsplit('/').next()?;
+    (name.starts_with("scriptschnell-term-") && name.ends_with(".scope"))
+        .then(|| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+}
+
+/// The budget of the cgroup in `dir`: what its processes hold that the
+/// kernel cannot drop (anonymous memory, tmpfs files and swap) against its
+/// memory and swap limits. `None` without a memory limit.
+pub fn scope_usage(dir: &Path) -> Option<Usage> {
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let stat = read("memory.stat")?;
+    let swap = read("memory.swap.current").unwrap_or_default();
+    let max = read("memory.max")?;
+    let swap_max = read("memory.swap.max").unwrap_or_default();
+    cgroup_usage(&stat, &swap, &max, &swap_max)
+}
+
+/// [`scope_usage`] from the files' contents. A swap limit of `max` adds
+/// nothing: the machine's budget covers that swap.
+pub fn cgroup_usage(stat: &str, swap: &str, max: &str, swap_max: &str) -> Option<Usage> {
+    let number = |text: &str| text.trim().parse::<u64>().ok();
+    let max = number(max)?;
+    let field = |name: &str| {
+        stat.lines().find_map(|line| {
+            let mut words = line.split_ascii_whitespace();
+            (words.next()? == name).then(|| words.next()?.parse::<u64>().ok())?
+        })
+    };
+    let held = field("anon").unwrap_or(0) + field("shmem").unwrap_or(0);
+    match number(swap_max) {
+        Some(swap_max) => Some(Usage {
+            used: held + number(swap).unwrap_or(0),
+            limit: max + swap_max,
+        }),
+        None => Some(Usage {
+            used: held,
+            limit: max,
+        }),
     }
 }
 
@@ -279,6 +442,90 @@ mod tests {
             classify(reading(GIB / 2), None, stall(0.0, 0.0)),
             Pressure::Critical
         );
+    }
+
+    #[test]
+    fn machine_usage_counts_memory_and_swap() {
+        let meminfo =
+            "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 500 kB\nSwapFree: 300 kB\n";
+        assert_eq!(
+            machine_usage(meminfo),
+            Some(Usage {
+                used: 800 * 1024,
+                limit: 1500 * 1024,
+            })
+        );
+        assert_eq!(
+            machine_usage("MemTotal: 1000 kB\nMemAvailable: 400 kB\n"),
+            Some(Usage {
+                used: 600 * 1024,
+                limit: 1000 * 1024,
+            })
+        );
+        assert_eq!(machine_usage("MemTotal: 1000 kB\n"), None);
+    }
+
+    #[test]
+    fn scope_usage_counts_what_the_kernel_cannot_drop() {
+        let stat = "anon 600\nfile 9000\nshmem 100\n";
+        assert_eq!(
+            cgroup_usage(stat, "50\n", "1000\n", "250\n"),
+            Some(Usage {
+                used: 750,
+                limit: 1250,
+            })
+        );
+        // Unlimited swap: the memory limit alone.
+        assert_eq!(
+            cgroup_usage(stat, "50\n", "1000\n", "max\n"),
+            Some(Usage {
+                used: 700,
+                limit: 1000,
+            })
+        );
+        // No memory limit: nothing to run out of here.
+        assert_eq!(cgroup_usage(stat, "0", "max\n", "max\n"), None);
+    }
+
+    #[test]
+    fn a_budget_running_out_soon_is_low_then_critical() {
+        let usage = |used| {
+            Some(Usage {
+                used,
+                limit: 16 * GIB,
+            })
+        };
+        let start = Instant::now();
+        // Steady at half: plenty.
+        let mut trend = Trend::default();
+        for i in 0..WINDOW as u32 {
+            let estimate = trend.push(start + SAMPLE_EVERY * i, usage(8 * GIB));
+            assert_eq!(estimate.scarcity, Scarcity::Plenty);
+        }
+        // 3 GiB left and steady: plenty; growing to full in minutes: low.
+        let mut trend = Trend::default();
+        let mut estimate = Estimate::default();
+        for i in 0..WINDOW as u64 {
+            let at = start + SAMPLE_EVERY * i as u32;
+            estimate = trend.push(at, usage(12 * GIB + i * 100 * (1 << 20)));
+        }
+        assert_eq!(estimate.scarcity, Scarcity::Low);
+        assert!(estimate.to_full.is_some());
+        // Growing fast enough to run out within the minute: critical.
+        let mut trend = Trend::default();
+        for i in 0..WINDOW as u64 {
+            let at = start + SAMPLE_EVERY * i as u32;
+            estimate = trend.push(at, usage(12 * GIB + i * 200 * (1 << 20)));
+        }
+        assert_eq!(estimate.scarcity, Scarcity::Critical);
+        // Nearly full without a trend: critical; a lost reading resets.
+        assert_eq!(
+            Trend::default()
+                .push(start, usage(16 * GIB - GIB / 2))
+                .scarcity,
+            Scarcity::Critical
+        );
+        assert_eq!(trend.push(start, None), Estimate::default());
     }
 
     #[test]

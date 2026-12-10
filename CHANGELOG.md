@@ -6,6 +6,16 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Added
+
+- The Sandboxing settings page has a Memory per terminal slider
+  (`sandbox.memory_percent`, 10 to 100%, 80% by default): the share of the machine's
+  memory each sandboxed terminal may hold before the kernel ends its largest process.
+- Agents that work on a turn get a message in their inbox when memory runs short. The app
+  reads the machine's memory and swap and every sandboxed terminal's scope every five
+  seconds and estimates from the last minute when each runs out. A short machine warns
+  every working agent; a short sandbox terminal warns the working agents of that sandbox.
+
 ### Changed
 
 - Every terminal's systemd scope holds at most 80% of the memory and a quarter of the

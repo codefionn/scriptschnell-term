@@ -89,6 +89,7 @@ use crate::agents::Agent;
 
 mod bus;
 mod changes;
+mod memory;
 #[cfg(windows)]
 mod windows;
 
@@ -525,6 +526,12 @@ impl Control {
         input: crate::term::SessionInput,
     ) {
         self.lock().bus.attach(token, status, input);
+    }
+
+    /// Notes the process `token`'s terminal started on this machine, whose
+    /// scope's memory [`memory::watch`] reads.
+    pub fn set_pid(&self, token: &str, pid: Option<u32>) {
+        self.lock().bus.set_pid(token, pid);
     }
 
     /// Takes `token`'s agent off the agent list, as `DELETE /v1/agents/self`.
@@ -2429,6 +2436,11 @@ impl Registration {
         self.control.attach(&self.token, status, input);
     }
 
+    /// Notes the process the terminal started, see [`Control::set_pid`].
+    pub fn set_pid(&self, pid: Option<u32>) {
+        self.control.set_pid(&self.token, pid);
+    }
+
     /// Takes this terminal's agent off the agent list.
     pub fn leave(&self) {
         self.control.leave(&self.token);
@@ -2478,6 +2490,10 @@ pub fn start(
         extensions_dir.to_path_buf(),
         Box::new(wake),
     ));
+    // Tests feed the memory watch themselves.
+    if !cfg!(test) {
+        memory::spawn(Arc::downgrade(&control));
+    }
     let shared = control.clone();
     std::thread::Builder::new()
         .name("control".into())

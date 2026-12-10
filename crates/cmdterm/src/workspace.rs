@@ -5943,7 +5943,19 @@ impl Inner {
                         let id = remote_session
                             .clone()
                             .unwrap_or_else(|| crate::control::random_hex(16));
-                        crate::cpu::CpuControl::start(env, &self.settings.cpu_mode, &id, attached)
+                        // A sandbox's terminal holds the share of the memory
+                        // the sandbox settings give it.
+                        let memory = match env {
+                            Environment::Sandbox(_) => self.settings.sandbox.memory_percent,
+                            _ => cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT,
+                        };
+                        crate::cpu::CpuControl::start(
+                            env,
+                            &self.settings.cpu_mode,
+                            &id,
+                            attached,
+                            memory,
+                        )
                     }
                     _ => None,
                 };
@@ -6058,6 +6070,7 @@ impl Inner {
                     Ok(session) => {
                         if let Some(registration) = &registration {
                             registration.attach(session.status(), session.input());
+                            registration.set_pid(session.child_pid());
                         }
                         // An agent stopped in the middle of a turn goes on.
                         let carry_on = agent

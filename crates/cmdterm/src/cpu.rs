@@ -165,19 +165,22 @@ struct Placement {
 impl CpuControl {
     /// The limit a new terminal in `env` starts with under `modes`, and
     /// the control that changes it later. `id` names its scope; `attached`
-    /// says the scope may exist already with another weight. `None` where
-    /// limits do not apply, such as on Windows.
+    /// says the scope may exist already with another weight; `memory` is
+    /// the percent of the machine's memory the scope may hold. `None`
+    /// where limits do not apply, such as on Windows.
     pub fn start(
         env: &Environment,
         modes: &CpuModes,
         id: &str,
         attached: bool,
+        memory: u8,
     ) -> Option<(CpuLimit, Self)> {
         if !cpu::applies(env) {
             return None;
         }
         let place = Place::of(env);
-        let limit = CpuLimit::new(id, modes.share(modes.of(place)), DEFAULT_WEIGHT);
+        let limit =
+            CpuLimit::new(id, modes.share(modes.of(place)), DEFAULT_WEIGHT).with_memory(memory);
         let control = Self {
             env: env.clone(),
             place,

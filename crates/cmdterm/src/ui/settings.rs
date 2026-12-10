@@ -6313,6 +6313,43 @@ mod tests {
         );
     }
 
+    /// The Sandboxing page's slider sets the memory each sandboxed terminal
+    /// may hold, in steps of five percent, and saves it.
+    #[test]
+    fn the_sandbox_memory_slider_saves_its_percent() {
+        use schnellui::UiKey;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        ws.open_settings();
+        ws.show_settings_section(SettingsSection::Sandboxing);
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        let slider = app
+            .find_widget(Role::Slider, Some(EN.sandbox_memory))
+            .expect("memory slider");
+        assert_eq!(
+            app.scene().a11y(slider).unwrap().value.as_deref(),
+            Some("80")
+        );
+        app.focus(Some(slider));
+        assert!(app.dispatch_key(UiKey::Right {
+            shift: false,
+            ctrl: false,
+        }));
+        assert_eq!(ws.borrow().settings.sandbox.memory_percent, 85);
+        let saved = SettingsStore::new(root.join("cfg/settings.json"))
+            .load()
+            .unwrap();
+        assert_eq!(saved.sandbox.memory_percent, 85);
+        // The note names the new percent once the page shows again.
+        let app = crate::build_app(&ws, VIEWPORT);
+        assert!(app.a11y_json().contains("up to 85%"));
+    }
+
     #[test]
     fn sandboxing_lists_files_and_hosts_as_sub_pages() {
         let dir = tempfile::tempdir().unwrap();

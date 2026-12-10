@@ -11,7 +11,7 @@ use schnellui::layout::EdgeInsets;
 use schnellui::scene::ComponentRef;
 use schnellui::widgets::{
     Align, Button, ButtonAppearance, Column, Dropdown, DropdownOption, Justify, Pad, PasswordInput,
-    Row, Scroll, Switch, Text, TextInput, ThemeProvider, View, WrapMode,
+    Row, Scroll, Slider, Switch, Text, TextInput, ThemeProvider, View, WrapMode,
 };
 
 use super::settings::{
@@ -266,6 +266,36 @@ fn switch_row(
         .child(Named(
             title.into(),
             ThemeProvider::new(switch_theme, Switch::new(on).on_toggle(toggle)),
+        ))
+}
+
+/// A row with a title and a note over `slider`, which spans the row.
+fn slider_row(scheme: &Scheme, title: &'static str, subtitle: String, slider: Slider) -> Column {
+    let title_theme = match super::settings::found_color(title) {
+        Some(color) => schnellui::widgets::Theme {
+            text: color,
+            ..scheme.theme()
+        },
+        None => scheme.theme(),
+    };
+    Column::new()
+        .width(switch_row_width())
+        .gap(2.0)
+        .child(ThemeProvider::new(
+            title_theme,
+            if super::settings::found_color(title).is_some() {
+                Text::new(title).size(13.0).bold()
+            } else {
+                Text::new(title).size(13.0)
+            },
+        ))
+        .child(ThemeProvider::new(
+            scheme.muted_theme(),
+            Text::new(subtitle).size(12.5).wrap(WrapMode::Word),
+        ))
+        .child(ThemeProvider::new(
+            scheme.switch_theme(),
+            slider.fill().name(title),
         ))
 }
 
@@ -1704,6 +1734,24 @@ pub fn sandbox_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         tr.sandbox_gui_note.to_owned(),
         sandbox.gui,
         move |on| gui.set_sandbox_gui(on),
+    ));
+
+    // How much memory a sandboxed terminal may hold.
+    let gib = crate::memory::total_memory().map(|total| {
+        total as f64 * f64::from(sandbox.memory_percent) / 100.0 / (1u64 << 30) as f64
+    });
+    let memory = ws.clone();
+    column = column.child(slider_row(
+        scheme,
+        tr.sandbox_memory,
+        (tr.sandbox_memory_note)(sandbox.memory_percent, gib),
+        Slider::new(
+            f32::from(sandbox.memory_percent),
+            f32::from(crate::machines::SANDBOX_MEMORY_MIN),
+            100.0,
+        )
+        .step(5.0)
+        .on_change(move |value| memory.set_sandbox_memory_percent(value.round() as u8)),
     ));
 
     // How sandboxes reach container engines.

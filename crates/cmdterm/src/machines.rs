@@ -359,6 +359,10 @@ pub fn remote_address(env: &cmdterm_env::Environment) -> Option<&str> {
 /// How often the machines that waiting locations need are checked.
 const WAITING_CHECK: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The least percent of the machine's memory the sandbox settings let a
+/// sandboxed terminal hold.
+pub const SANDBOX_MEMORY_MIN: u8 = 10;
+
 /// A location to open again once its machine is trusted.
 #[derive(Clone, Debug)]
 pub struct Reopen {
@@ -1935,6 +1939,22 @@ impl Workspace {
         };
         if changed {
             self.stop_sidecars(false);
+        }
+        self.save_settings();
+    }
+
+    /// Sets the percent of the machine's memory each sandboxed terminal may
+    /// hold, for terminals started from now on. Saves only when the value
+    /// changed, so dragging the slider does not write on every move.
+    pub fn set_sandbox_memory_percent(&self, percent: u8) {
+        let percent = percent.clamp(SANDBOX_MEMORY_MIN, 100);
+        {
+            let mut inner = self.borrow_mut();
+            if inner.settings.sandbox.memory_percent == percent {
+                return;
+            }
+            inner.settings.sandbox.memory_percent = percent;
+            inner.dirty.settings = true;
         }
         self.save_settings();
     }

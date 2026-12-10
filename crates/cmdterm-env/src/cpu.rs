@@ -18,8 +18,9 @@
 //! (`AllowedCPUs`), so the app can keep terminals the user does not watch
 //! on the efficiency cores and a specific performance core free.
 //!
-//! A scope also holds at most 80% of the memory and a quarter of the swap
-//! (`MemoryMax`, `MemorySwapMax`), and outlives the processes an OOM
+//! A scope also holds at most a share of the memory, 80% unless the
+//! terminal asks for another ([`CpuLimit::memory`]), and a quarter of the
+//! swap (`MemoryMax`, `MemorySwapMax`), and outlives the processes an OOM
 //! killer ends in it (`OOMPolicy=continue`, systemd 253 and later). Then a
 //! build an agent started that eats the memory is what the kernel kills,
 //! inside the scope, instead of systemd-oomd killing the whole scope with
@@ -50,6 +51,10 @@ pub const SLICE_VAR: &str = "SCRIPTSCHNELL_TERM_CPU_SLICE";
 /// The weight of a scope that nothing lowered: systemd's default.
 pub const DEFAULT_WEIGHT: u32 = 100;
 
+/// The share of the machine's memory a terminal's scope may hold, in
+/// percent, unless the terminal asks for another ([`CpuLimit::memory`]).
+pub const DEFAULT_MEMORY_PERCENT: u8 = 80;
+
 /// The program of a scriptschnell-term-remote channel that changes CPU limits on the
 /// server instead of running anything, with the arguments [`answer`]
 /// takes. Older servers fail to start it, which leaves their limits alone.
@@ -67,13 +72,13 @@ q=; [ "$a" -lt "$n" ] && q=$((a * 100))%
 }
 
 /// Starts `"$@"` limited. Arguments: the scope's unit name, the
-/// [`Share`]'s cores to keep free and percent, the starting weight, `--`,
-/// then the command. Without a command it starts `$SHELL`. systemd 254
+/// [`Share`]'s cores to keep free and percent, the starting weight, the
+/// percent of the memory the scope may hold, `--`, then the command. Without a command it starts `$SHELL`. systemd 254
 /// and later expand `${NAME}` in the command of `systemd-run`, which would
 /// change a shell script passed to `sh -c`, so the script turns that off
 /// where `systemd-run` knows `--expand-environment`.
 pub const SCRIPT: &str = concat!(
-    r#"u=$1 r=$2 p=$3 w=$4; shift 5
+    r#"u=$1 r=$2 p=$3 w=$4 mp=$5; shift 6
 [ "$#" -gt 0 ] || set -- "${SHELL:-/bin/sh}"
 "#,
     share_sh!(),
@@ -84,7 +89,7 @@ pub const SCRIPT: &str = concat!(
   o=; s=$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')
   [ "${s:-0}" -ge 253 ] && o=--property=OOMPolicy=continue
   m=; while read -r k v _; do case $k in
-    MemTotal:) m="$m --property=MemoryMax=$((v * 4 / 5))K" ;;
+    MemTotal:) m="$m --property=MemoryMax=$((v * mp / 100))K" ;;
     SwapTotal:) m="$m --property=MemorySwapMax=$((v / 4))K" ;;
   esac; done </proc/meminfo
   exec systemd-run --user --scope --quiet --collect --slice=app-scriptschnell_term.slice \
@@ -328,6 +333,8 @@ pub struct CpuLimit {
     pub share: Share,
     /// The scope's CPU and IO weight at start, 1 to 10000.
     pub weight: u32,
+    /// The percent of the machine's memory the scope may hold, 1 to 100.
+    pub memory: u8,
 }
 
 impl CpuLimit {
@@ -349,11 +356,18 @@ impl CpuLimit {
             unit: format!("scriptschnell-term-{id}"),
             share,
             weight,
+            memory: DEFAULT_MEMORY_PERCENT,
         }
     }
 
+    /// The same limit with `percent` of the machine's memory for the scope.
+    pub fn with_memory(mut self, percent: u8) -> Self {
+        self.memory = percent.clamp(1, 100);
+        self
+    }
+
     /// Arguments to `sh` that run the command after them limited.
-    pub fn sh_args(&self) -> [OsString; 8] {
+    pub fn sh_args(&self) -> [OsString; 9] {
         [
             "-c".into(),
             SCRIPT.into(),
@@ -362,16 +376,18 @@ impl CpuLimit {
             self.share.reserve.to_string().into(),
             self.share.percent.to_string().into(),
             self.weight.clamp(1, 10_000).to_string().into(),
+            self.memory.clamp(1, 100).to_string().into(),
             "--".into(),
         ]
     }
 
-    /// The limit as one word, `unit:reserve:percent:weight`, for a
+    /// The limit as one word, `unit:reserve:percent:weight:memory`, for a
     /// scriptschnell-term-remote server to apply to the terminal it starts.
+    /// Older servers read the first four parts.
     pub fn to_spec(&self) -> String {
         format!(
-            "{}:{}:{}:{}",
-            self.unit, self.share.reserve, self.share.percent, self.weight
+            "{}:{}:{}:{}:{}",
+            self.unit, self.share.reserve, self.share.percent, self.weight, self.memory
         )
     }
 
@@ -381,11 +397,17 @@ impl CpuLimit {
         let unit = parts.next().filter(|unit| !unit.is_empty())?;
         let mut number = || parts.next()?.parse::<u32>().ok();
         let (reserve, percent, weight) = (number()?, number()?, number()?);
+        // Older clients send no memory part.
+        let memory = match parts.next() {
+            Some(part) => part.parse::<u8>().ok()?,
+            None => DEFAULT_MEMORY_PERCENT,
+        };
         let limit = Self::new(
             unit.strip_prefix("scriptschnell-term-")?,
             Share { reserve, percent },
             weight,
-        );
+        )
+        .with_memory(memory);
         (limit.unit == unit).then_some(limit)
     }
 
@@ -641,7 +663,7 @@ mod tests {
         assert_eq!(limit.unit, "scriptschnell-term-a1_b_c_d");
         let args = limit.sh_args();
         assert_eq!(args[3], "scriptschnell-term-a1_b_c_d");
-        assert_eq!(args[4..], ["2", "50", "11", "--"]);
+        assert_eq!(args[4..], ["2", "50", "11", "80", "--"]);
     }
 
     #[test]
@@ -654,8 +676,16 @@ mod tests {
             },
             11,
         );
-        assert_eq!(limit.to_spec(), "scriptschnell-term-s1:1:50:11");
-        assert_eq!(CpuLimit::from_spec(&limit.to_spec()), Some(limit));
+        assert_eq!(limit.to_spec(), "scriptschnell-term-s1:1:50:11:80");
+        // A client from before the memory part gets the default.
+        assert_eq!(
+            CpuLimit::from_spec("scriptschnell-term-s1:1:50:11"),
+            Some(limit.clone())
+        );
+        assert_eq!(CpuLimit::from_spec(&limit.to_spec()), Some(limit.clone()));
+        let half = limit.with_memory(50);
+        assert_eq!(CpuLimit::from_spec(&half.to_spec()), Some(half));
+        assert_eq!(CpuLimit::from_spec("scriptschnell-term-s1:1:50:11:x"), None);
         assert_eq!(CpuLimit::from_spec("other:1:50:11"), None);
         assert_eq!(CpuLimit::from_spec("scriptschnell-term-s1:1:x:11"), None);
         let topology = Topology::parse("online 0-19\nefficiency 12-19\n");
@@ -876,7 +906,11 @@ mod tests {
                 &format!("[ \"$1\" = --version ] && echo '{version}'\nexit 0"),
             );
             let output = std::process::Command::new("sh")
-                .args(CpuLimit::new("test", Share::ALL, 100).sh_args())
+                .args(
+                    CpuLimit::new("test", Share::ALL, 100)
+                        .with_memory(50)
+                        .sh_args(),
+                )
                 .args(["true"])
                 .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
@@ -887,7 +921,17 @@ mod tests {
         };
         let new = run("systemd 262 (262.2-1-arch)");
         assert!(new.contains("\n--property=OOMPolicy=continue\n"), "{new}");
-        assert!(new.contains("\n--property=MemoryMax="), "{new}");
+        // Half of MemTotal, in KiB.
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap();
+        assert!(
+            new.contains(&format!("\n--property=MemoryMax={}K\n", total * 50 / 100)),
+            "{new}"
+        );
         assert!(new.contains("\n--property=MemorySwapMax="), "{new}");
         let old = run("systemd 252 (252.5-1)");
         assert!(!old.contains("OOMPolicy"), "{old}");

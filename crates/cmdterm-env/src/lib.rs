@@ -1581,7 +1581,7 @@ mod tests {
         let remote = shell.last().unwrap();
         assert!(remote.starts_with("exec sh -c "), "{remote}");
         assert!(
-            remote.ends_with(" scriptschnell-term-t1 0 100 100 -- \"${SHELL:-/bin/sh}\" -l"),
+            remote.ends_with(" scriptschnell-term-t1 0 100 100 80 -- \"${SHELL:-/bin/sh}\" -l"),
             "{remote}"
         );
         // A remote machine's server applies the limit to its login shell,
@@ -1596,7 +1596,7 @@ mod tests {
         assert!(
             shell
                 .windows(2)
-                .any(|w| w == ["--cpu", "scriptschnell-term-t1:0:100:100"])
+                .any(|w| w == ["--cpu", "scriptschnell-term-t1:0:100:100:80"])
         );
         let command = env
             .command("claude")
@@ -1605,7 +1605,7 @@ mod tests {
         let argv = strings(command.to_pty().get_argv());
         assert!(
             argv.windows(2)
-                .any(|w| w == ["--cpu", "scriptschnell-term-t1:0:100:100"])
+                .any(|w| w == ["--cpu", "scriptschnell-term-t1:0:100:100:80"])
         );
         assert_eq!(argv.last().unwrap(), "claude");
         // Without a limit nothing changes.

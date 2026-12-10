@@ -1586,6 +1586,10 @@ pub struct SandboxSettings {
     /// server, and the Windows launcher runs them on the user's desktop.
     /// Off by default. [`ProjectSandbox::gui`] overrides it per project.
     pub gui: bool,
+    /// The percent of the machine's memory each sandboxed terminal may
+    /// hold, 10 to 100; [`cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT`] by
+    /// default. Applies where the terminal gets a systemd scope.
+    pub memory_percent: u8,
     /// Experimental, Windows only. Runs sandboxed commands in an AppContainer
     /// (a profile per project) instead of under a write-restricted token.
     /// The AppContainer has no network capability: it reaches the filtering
@@ -1731,6 +1735,7 @@ impl Default for SandboxSettings {
             restrict_network: true,
             host_network: false,
             gui: false,
+            memory_percent: cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT,
             windows_appcontainer: false,
             intercept_tls: true,
             hosts_chosen: false,

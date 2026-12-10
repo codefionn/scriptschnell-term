@@ -1268,6 +1268,12 @@ pub struct Strings {
     pub sandbox_host_network_unscoped: &'static str,
     pub sandbox_gui: &'static str,
     pub sandbox_gui_note: &'static str,
+    /// The sandbox settings' slider for the memory each sandboxed terminal
+    /// may hold.
+    pub sandbox_memory: &'static str,
+    /// What that slider means: its percent and, where known, the GiB it is
+    /// on this machine.
+    pub sandbox_memory_note: fn(u8, Option<f64>) -> String,
     pub project_gui_note: &'static str,
     pub gui_allowed: &'static str,
     pub gui_not_allowed: &'static str,
@@ -2967,6 +2973,13 @@ pub static EN: Strings = Strings {
     sandbox_gui: "Windows",
     sandbox_gui_note: "Let programs in sandboxes open windows, such as a headed browser or windowed tests. Linux passes the Wayland and X11 sockets and the GPU, macOS the window server, and Windows runs them on your desktop. Those programs can then read the clipboard, and on X11 they can see and type into your other windows. Applies to newly started terminals.",
     project_gui_note: "Whether programs in this project's sandboxes may open windows. Applies to newly started terminals.",
+    sandbox_memory: "Memory per terminal",
+    sandbox_memory_note: |percent, gib| {
+        let size = gib.map_or_else(String::new, |gib| format!(" ({gib:.1} GiB)"));
+        format!(
+            "Each sandboxed terminal may hold up to {percent}% of this machine's memory{size} and a quarter of its swap. In a terminal that reaches it, the kernel ends the process that uses the most, such as a build, and the agent goes on. Applies to newly started terminals."
+        )
+    },
     gui_allowed: "Allowed",
     gui_not_allowed: "Not allowed",
     sandbox_allowed_hosts: "Allowed hosts",
@@ -4490,6 +4503,13 @@ pub static DE: Strings = Strings {
     sandbox_gui: "Fenster",
     sandbox_gui_note: "Erlaubt Programmen in Sandboxes, Fenster zu öffnen, etwa einem sichtbaren Browser oder Tests mit Fenster. Linux gibt ihnen die Wayland- und X11-Sockets und die GPU, macOS den Window Server, und Windows startet sie auf deinem Desktop. Diese Programme können dann die Zwischenablage lesen und unter X11 deine anderen Fenster sehen und Eingaben in sie senden. Gilt für neu gestartete Terminals.",
     project_gui_note: "Ob Programme in den Sandboxes dieses Projekts Fenster öffnen dürfen. Gilt für neu gestartete Terminals.",
+    sandbox_memory: "Arbeitsspeicher pro Terminal",
+    sandbox_memory_note: |percent, gib| {
+        let size = gib.map_or_else(String::new, |gib| format!(" ({gib:.1} GiB)"));
+        format!(
+            "Jedes Terminal in einer Sandbox darf bis zu {percent} % des Arbeitsspeichers dieses Rechners{size} und ein Viertel seines Swaps belegen. Erreicht ein Terminal die Grenze, beendet der Kernel dort den Prozess, der am meisten belegt, etwa einen Build, und der Agent arbeitet weiter. Gilt für neu gestartete Terminals."
+        )
+    },
     gui_allowed: "Erlaubt",
     gui_not_allowed: "Nicht erlaubt",
     sandbox_allowed_hosts: "Erlaubte Hosts",

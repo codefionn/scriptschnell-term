@@ -400,6 +400,11 @@ every project, a project can choose for itself on its Project page (`runtime` in
   opens a URL.
 - One project can add folders for its own sandboxes on the Project page of the settings
   (palette: Project settings). They land in `state.json`, see `sandbox` there.
+- `sandbox.memory_percent`: the percent of the machine's memory each terminal in a
+  sandbox may hold, 10 to 100, 80 by default. The slider is Memory per terminal on the
+  Sandboxing page, in steps of five. It becomes the terminal's `MemoryMax` where it runs in
+  a systemd scope (see CPU limits), so the kernel ends the process that holds the most in
+  a terminal that reaches it, and it applies to terminals started after the change.
 - `sandbox.gui`: programs in sandboxes on this machine may open windows, such as a
   headed browser, a GUI test runner or an app's own windowed tests. Off by default. The
   switch is Windows on the Sandboxing page, and a project can set it for its own
@@ -1003,11 +1008,26 @@ default is 100), and the default back when it shows. Unlike a nice level, a weig
 go back up without root. `control run` starts its own scopes in the same slice, so its
 `--cpu-quota` applies inside the mode's cap.
 
-A terminal's scope also holds at most 80% of the machine's memory (`MemoryMax`) and a
-quarter of its swap (`MemorySwapMax`). With systemd 253 or later it keeps running when an
-OOM killer ends one of its processes (`OOMPolicy=continue`). So when a build an agent
-started eats the memory, the kernel kills that build inside the scope, and the agent
-goes on; before, systemd-oomd killed the whole scope, agent included, once swap ran full.
+A terminal's scope also holds at most 80% of the machine's memory (`MemoryMax`), or
+`sandbox.memory_percent` for a terminal in a sandbox, and a quarter of its swap
+(`MemorySwapMax`). With systemd 253 or later it keeps running when an OOM killer ends one
+of its processes (`OOMPolicy=continue`). So when a build an agent started eats the memory,
+the kernel kills that build inside the scope, and the agent goes on; before, systemd-oomd
+killed the whole scope, agent included, once swap ran full.
+
+Every five seconds the app also reads this machine's memory and swap (`/proc/meminfo`)
+and the scope of every terminal in a sandbox on this machine: what its processes hold that
+the kernel cannot drop (`anon` and `shmem` in `memory.stat`, and `memory.swap.current`)
+against its limits. From the last minute it estimates when each runs out. When little is
+left (under 10%), or it runs out within five minutes and under 25% is left, the agents
+that work on a turn get a message in their inbox, which their hooks hand over with their
+next tool call: every working agent when the machine runs short, the working agents of a
+sandbox when one of its terminals does. The message says how much is left and how soon it
+runs out, and asks them to start no new builds, test runs or subagents in parallel and to
+run memory-hungry commands through `control run --max-ram`. Agents at their prompt get
+nothing. The same warning comes again after ten minutes at the earliest, a more urgent
+one (under 5% left, or gone within a minute) at once. Messages from the app name
+`scriptschnell-term` as their sender.
 
 Without systemd, Linux pins each new terminal to the mode's cores with `taskset` when it
 starts, so a switch reaches only terminals opened after it, and on this machine the

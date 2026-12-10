@@ -43,6 +43,14 @@ const PROMPT_GAP: Duration = Duration::from_secs(5);
 /// What the app types into an idle agent's terminal when a message arrives.
 pub(super) const PROMPT: &str = "Messages from other agents in scriptschnell-term wait for you. If they are not in your context yet, read them with `sh ~/.local/share/cmdterm/control inbox`, then act on them.";
 
+/// The sender of the messages the app writes itself.
+pub(super) const APP_SENDER: &str = "scriptschnell-term";
+
+/// Whether `terminal` runs in a sandbox on this machine.
+pub(super) fn local_sandbox(terminal: &Terminal) -> bool {
+    terminal.machine == "local" && terminal.kind == "sandbox"
+}
+
 /// One terminal that holds a token.
 pub(super) struct Peer {
     /// The id the app gave it.
@@ -52,6 +60,9 @@ pub(super) struct Peer {
     status: Option<SessionStatus>,
     /// Types into the terminal's session, once it started.
     input: Option<SessionInput>,
+    /// The process the terminal started on this machine, whose scope's
+    /// memory the app watches.
+    pid: Option<u32>,
     /// The last request with its token.
     seen: Instant,
     /// What the agent in it told about itself, once it joined.
@@ -245,6 +256,7 @@ impl Bus {
                 terminal,
                 status: None,
                 input: None,
+                pid: None,
                 seen: Instant::now(),
                 member: None,
             },
@@ -274,6 +286,62 @@ impl Bus {
             peer.status = Some(status);
             peer.input = Some(input);
         }
+    }
+
+    pub fn set_pid(&mut self, token: &str, pid: Option<u32>) {
+        if let Some(peer) = self.peers.get_mut(token) {
+            peer.pid = pid;
+        }
+    }
+
+    /// The worktree and process of every running terminal in a sandbox on
+    /// this machine, whose scope's memory the app watches.
+    pub fn sandbox_processes(&self) -> Vec<(PathBuf, u32)> {
+        (self.peers.values())
+            .filter(|peer| local_sandbox(&peer.terminal))
+            .filter(|peer| peer.status.as_ref().is_some_and(|status| !status.exited()))
+            .filter_map(|peer| Some((peer.terminal.worktree.clone(), peer.pid?)))
+            .collect()
+    }
+
+    /// Puts a message from the app into the inbox of every agent in a
+    /// terminal `reaches` accepts that works on a turn: busy, or asking
+    /// for a permission or an answer. Their hooks hand it over with their
+    /// next tool call; agents at their prompt get nothing. Returns their
+    /// ids.
+    pub fn tell_working(&mut self, reaches: impl Fn(&Terminal) -> bool, text: &str) -> Vec<String> {
+        let mut to = Vec::new();
+        for peer in self.peers.values_mut() {
+            let working = (peer.status.as_ref()).is_some_and(|status| {
+                matches!(
+                    status.attention(),
+                    Attention::Busy | Attention::Input | Attention::Permission
+                )
+            });
+            let Some(member) = peer.member.as_mut().filter(|_| working) else {
+                continue;
+            };
+            if !reaches(&peer.terminal) {
+                continue;
+            }
+            if member.inbox.len() >= MAX_INBOX {
+                member.inbox.pop_front();
+            }
+            member.inbox.push_back(Message {
+                from: APP_SENDER.to_owned(),
+                from_aux: String::new(),
+                agent: String::new(),
+                project: peer.terminal.project.clone(),
+                worktree: peer.terminal.worktree.clone(),
+                to: peer.id.clone(),
+                text: text.to_owned(),
+                untrusted: None,
+                sent: Instant::now(),
+            });
+            to.push(peer.id.clone());
+        }
+        to.sort_by_key(|id| peer_number(id));
+        to
     }
 
     pub fn touch(&mut self, token: &str) {
