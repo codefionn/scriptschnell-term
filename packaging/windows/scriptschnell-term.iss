@@ -51,6 +51,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#SourceDir}\scriptschnell-term.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\scriptschnell-term-sandbox.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\all-MiniLM-L6-v2.*"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 ; The launcher was called cmdterm-sandbox.exe before 0.1.3.

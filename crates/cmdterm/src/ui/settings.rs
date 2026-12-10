@@ -334,6 +334,8 @@ pub enum Picker {
     AgentControl,
     /// The CPU mode of terminals at a place.
     Cpu(crate::cpu::Place),
+    /// Where the estimates' embedding model runs.
+    EstimateDevice,
     Shell,
     /// The agent New agent tab starts.
     DefaultAgent,
@@ -4472,14 +4474,15 @@ fn agent_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             .child(label(scheme, title))
             .child(cpu_dropdown(ws, scheme, place, title));
     }
+    page = estimates_section(ws, scheme, page, row_width);
     // Room below the dropdowns, so the page scrolls them clear of its lower
     // edge. An open one gets room for its whole list, which opening it
     // scrolls into view.
-    let cpu_open = matches!(ws.borrow().settings_ui.picker, Some(Picker::Cpu(_)));
-    let room = if cpu_open {
-        crate::state::CpuMode::ALL.len() as f32 * DROPDOWN_ROW + GAP * 2.0
-    } else {
-        GAP * 2.0
+    let picker = ws.borrow().settings_ui.picker;
+    let room = match picker {
+        Some(Picker::Cpu(_)) => crate::state::CpuMode::ALL.len() as f32 * DROPDOWN_ROW + GAP * 2.0,
+        Some(Picker::EstimateDevice) => 3.0 * DROPDOWN_ROW + GAP * 2.0,
+        _ => GAP * 2.0,
     };
     let page = page.child(Fill::new(1.0, room, Color::TRANSPARENT));
     Scroll::new()
@@ -4556,6 +4559,89 @@ fn default_agent_dropdown(ws: &Workspace, scheme: &Scheme) -> Box<dyn View> {
     } else {
         Box::new(ThemeProvider::new(scheme.control_theme(), dropdown))
     }
+}
+
+/// The Resource estimates section of the Agents page: whether `control run`
+/// learns from runs, where its model runs, what the table holds, and the
+/// button that deletes it.
+fn estimates_section(ws: &Workspace, scheme: &Scheme, page: Column, row_width: f32) -> Column {
+    use crate::state::EstimateDevice;
+    let (settings, open, focus, tr) = {
+        let inner = ws.borrow();
+        (
+            inner.settings.estimates,
+            inner.settings_ui.picker == Some(Picker::EstimateDevice),
+            inner.regions.settings_focus,
+            inner.tr,
+        )
+    };
+    let estimates = ws.estimates();
+    let engine = match estimates.engine() {
+        crate::estimates::Engine::Idle => tr.estimates_engine_idle.to_owned(),
+        crate::estimates::Engine::Gpu(name) => (tr.estimates_engine_gpu)(&name),
+        crate::estimates::Engine::Cpu => tr.estimates_engine_cpu.to_owned(),
+        crate::estimates::Engine::CpuAfterGpu(why) => (tr.estimates_engine_cpu_after_gpu)(&why),
+        crate::estimates::Engine::Hashed => tr.estimates_engine_hashed.to_owned(),
+    };
+    let count = estimates.count();
+    let toggle = ws.clone();
+    let switch = Row::new()
+        .width(row_width)
+        .align(Align::Center)
+        .child(
+            list_row(tr.estimates_learn)
+                .subtitle(tr.estimates_learn_note)
+                .width(row_width - 44.0),
+        )
+        .child(Named(
+            tr.estimates_learn.into(),
+            ThemeProvider::new(
+                scheme.switch_theme(),
+                Switch::new(settings.enabled).on_toggle(move |on| toggle.set_estimates_enabled(on)),
+            ),
+        ));
+    let toggle = ws.clone();
+    let mut device = Dropdown::new(tr.estimates_device)
+        .min_width(SELECT_WIDTH)
+        .text_size(super::machines::INPUT_TEXT_SIZE)
+        .open(open)
+        .on_toggle(move || toggle.toggle_picker(Picker::EstimateDevice));
+    for (choice, title) in [
+        (EstimateDevice::Auto, tr.estimates_device_auto),
+        (EstimateDevice::Cpu, tr.estimates_device_cpu),
+        (EstimateDevice::Gpu, tr.estimates_device_gpu),
+    ] {
+        let pick = ws.clone();
+        device = device.option(
+            DropdownOption::new(title)
+                .selected(settings.device == choice)
+                .on_select(move || pick.pick_estimate_device(choice)),
+        );
+    }
+    let device: Box<dyn View> = if open {
+        Box::new(ThemeProvider::new(
+            scheme.control_theme(),
+            device.with_ref(focus),
+        ))
+    } else {
+        Box::new(ThemeProvider::new(scheme.control_theme(), device))
+    };
+    let clear = ws.clone();
+    let delete = Button::new(tr.estimates_delete)
+        .display(tr.estimates_delete)
+        .appearance(ButtonAppearance::Outline)
+        .text_size(13.0)
+        .width(super::text_button_width(tr.estimates_delete, 13.0))
+        .height(28.0)
+        .disabled(count == 0)
+        .on_click(move || clear.clear_estimates());
+    page.child(section_title(tr.estimates_heading))
+        .child(label(scheme, tr.estimates_note))
+        .child(switch)
+        .child(label(scheme, tr.estimates_device))
+        .child(device)
+        .child(label(scheme, (tr.estimates_status)(count, &engine)))
+        .child(delete)
 }
 
 /// The dropdown of the CPU mode at `place`, each mode named with what it
@@ -6348,6 +6434,52 @@ mod tests {
         // The note names the new percent once the page shows again.
         let app = crate::build_app(&ws, VIEWPORT);
         assert!(app.a11y_json().contains("up to 85%"));
+    }
+
+    #[test]
+    fn the_agents_page_turns_estimates_off_and_deletes_the_recorded_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        let estimates = ws.estimates();
+        estimates.record(crate::estimates::Run {
+            command: "make test".into(),
+            secs: 2.0,
+            ..Default::default()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while estimates.count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run went unrecorded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ws.open_settings();
+        ws.show_settings_section(SettingsSection::Agents);
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        assert!(app.a11y_json().contains("1 command recorded."));
+        let switch = app
+            .find_widget(Role::Switch, Some(EN.estimates_learn))
+            .expect("estimates switch");
+        app.dispatch_click(switch);
+        assert!(!ws.borrow().settings.estimates.enabled);
+        assert!(!estimates.enabled());
+        let saved = std::fs::read_to_string(root.join("cfg/settings.json")).unwrap();
+        assert!(saved.contains("\"enabled\": false"), "{saved}");
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        let delete = app
+            .find_widget(Role::Button, Some(EN.estimates_delete))
+            .expect("delete button");
+        app.dispatch_click(delete);
+        assert_eq!(estimates.count(), 0);
+        let app = crate::build_app(&ws, VIEWPORT);
+        assert!(app.a11y_json().contains("0 commands recorded."));
+        assert!((ws.borrow().notices.iter()).any(|n| n.text == EN.estimates_deleted));
     }
 
     #[test]

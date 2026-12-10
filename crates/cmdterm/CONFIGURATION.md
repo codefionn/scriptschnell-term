@@ -101,6 +101,7 @@ stays hidden there. Windows sandboxes cannot hide it, so there it is read-only.
   "agents_use_bash": true,
   "default_agent": "claude",
   "agent_control": "local",
+  "estimates": { "enabled": true, "device": "auto" },
   "debug_browser": { "browser": "auto", "headless": true, "agents": "local" }
 }
 ```
@@ -1024,7 +1025,8 @@ that work on a turn get a message in their inbox, which their hooks hand over wi
 next tool call: every working agent when the machine runs short, the working agents of a
 sandbox when one of its terminals does. The message says how much is left and how soon it
 runs out, and asks them to start no new builds, test runs or subagents in parallel and to
-run memory-hungry commands through `control run --max-ram`. Agents at their prompt get
+run builds and tests through `control run`, which starts each once its estimated memory is
+free. Agents at their prompt get
 nothing. The same warning comes again after ten minutes at the earliest, a more urgent
 one (under 5% left, or gone within a minute) at once. Messages from the app name
 `scriptschnell-term` as their sender.
@@ -1063,6 +1065,38 @@ as for its own, through systemd on Linux and job objects on Windows. Mode switch
 hidden agents reach it through the channel `cmdterm-remote:cpu`. A server from before
 CPU modes starts terminals unlimited. SSH hosts and custom environments run the script
 through `sh` on the host, so they need a POSIX shell there.
+
+### Resource estimates
+
+- `estimates.enabled`: `true` by default. `control run` records what each command used
+  and estimates the next commands from it, so runs of all agents start once what they
+  will likely need is free (see Agents working together). `false` records and
+  estimates nothing; then only mutexes, `--reserve-ram` and `--max-ram` make runs wait,
+  and estimates a command passes with `--estimate-ram` or `--estimate-cpus` still count.
+  The switch is Learn from runs and stagger them on the Agents page.
+- `estimates.device`: where the embedding model that compares commands runs: `auto`
+  (default) takes a hardware GPU when there is one, through wgpu, and the CPU otherwise;
+  `cpu` and `gpu` force one. A GPU that fails falls back to the CPU, which the Agents
+  page then says. The model loads with the first run and unloads after five idle
+  minutes.
+
+The table lives in `estimates.json` in the state directory (`~/.local/state/scriptschnell-term`
+on Linux): per command line, with its secrets removed, the project and the kind of
+environment, the number of runs, running averages of the peak memory, the cores kept
+busy (CPU time over wall time) and the wall time, the highest peak, and the command's
+embedding. It keeps the 2000 commands that ran last. Before a command line is stored or
+shown to other agents, the app replaces values that look like secrets with `<secret>`:
+`NAME=value` for names such as `*_TOKEN`, `*_KEY`, `*PASSWORD*` or `*SECRET*`, values of
+options such as `--token`, `--password` or `-u`, user information and secret parameters
+in URLs, `Bearer` and `Authorization:` values, known token formats (GitHub, GitLab,
+Slack, npm, PyPI, Hugging Face, AWS, Google, JSON web tokens, private keys) and long
+random strings. The Delete recorded runs button on the Agents page empties the table
+and deletes the file.
+
+The model is all-MiniLM-L6-v2 (Apache-2.0), which the AppImage and the Windows install
+bundle. Without it, as in a build from source, commands are compared by their words.
+`SCRIPTSCHNELL_TERM_MODEL_DIR` names a directory with its `model.safetensors` and
+`vocab.txt`, which `packaging/models/fetch-model.sh DIR` downloads.
 
 ### Default agent
 
@@ -1357,6 +1391,8 @@ stores that address. `?remote` opens the peer as a remote machine instead, and
 - `SCRIPTSCHNELL_TERM_CONFIG_DIR`: one directory for everything, as `--config-dir`.
 - `SCRIPTSCHNELL_TERM_SSH_PROGRAM`: run this program instead of `ssh`, such as a wrapper
   around `tsh ssh`.
+- `SCRIPTSCHNELL_TERM_MODEL_DIR`: the directory of the embedding model for resource
+  estimates, with `model.safetensors` and `vocab.txt` (see Resource estimates).
 - `GITLAB_TOKEN`, `AZURE_DEVOPS_EXT_PAT`, `FORGEJO_TOKEN`: show change requests and CI
   status of those forges in the rail.
 - `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`: the proxy for the app's own
@@ -1617,9 +1653,24 @@ the agent asks you something or waits for a permission. `control inbox` and `con
 read them without hooks. An inbox keeps the last 256 messages and goes away with the
 terminal or `control leave`.
 
-`control run --mutex NAME -- COMMAND` waits until lock `NAME` is free on the machine the
-terminal runs on, then runs the command and frees the lock when it ends, also when it is
-killed. While it waits it prints what holds the lock, and says so when a command from the
+`control run -- COMMAND` asks the app before it starts the command. The app estimates the
+memory and cores the command will use from past runs of similar commands (see Resource
+estimates) and lets it start once that fits beside the other runs on the machine the
+terminal runs on: on this machine, what is free (`MemAvailable`) minus 1 GiB and minus
+what the running ones may still grow by up to their estimates, elsewhere the machine's
+memory minus the estimates of the running ones; and no more cores than the machine has.
+A run always starts when no other runs, and one estimated under 256 MiB and half a core
+never waits for room. While it waits it says what it needs and which runs hold the
+room. When the command ends, the client reports its exit status and CPU time, the app
+adds the wall time and, for terminals on this machine, the peak memory of the command's
+processes, which it reads every second from `/proc`, and records the run. A command
+that runs inside another `control run` waits for nothing but its mutex. When the app
+does not answer, a run without a mutex starts anyway. `--estimate-ram SIZE` and
+`--estimate-cpus N` give the estimate instead of the app; they limit nothing.
+
+`control run --mutex NAME -- COMMAND` also waits until lock `NAME` is free on that
+machine, then runs the command and frees the lock when it ends, also when it is
+killed. The estimates apply with a mutex too. While it waits it prints what holds the lock, and says so when a command from the
 same terminal does, such as one that runs on in the background. A run whose shell was
 killed with SIGKILL leaves its `curl` behind; the app sends that request an empty line
 every 10 seconds, which ends the orphaned `curl` and frees the lock. `control unlock NAME`
@@ -1666,8 +1717,9 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `DELETE /agents/self` | Leave the list; the inbox goes with it |
 | `POST /messages` | Body `{"to": ID, "text": "..."}` or `{"scope": "worktree", "text": "..."}` (`project`, `all`; `worktree` or `project` may name another one), with `"untrusted": "..."` for relayed content. Returns `{"to": [ids]}`, 404 for an unknown agent, 409 for one that has not joined |
 | `GET /messages` | The inbox, marked read. `?peek=1` leaves it, `wait=SECONDS` (up to 7200) waits for the first message, `format=text`, `hook&event=EVENT` (hook JSON with the messages as `additionalContext`; `shape=flat` puts it at the top level, `shape=text` sends plain text) or `stop` (a Stop hook's block while messages wait). 410 when this terminal's agent has not joined |
-| `GET /locks` | Every lock with its machine, capacity, holders and those waiting; `?format=text` for lines |
-| `POST /locks/NAME` | Body `{"max_processes": 1, "ram": BYTES, "total_ram": BYTES, "keep_free": BYTES, "command": "..."}`, each optional: queue for the lock. The response streams `waiting N` with a `held by ID for AGE: COMMAND` line per holder it waits for (`ID (this terminal)` for the caller's own), then `granted`, and stays open while the lock is held, with an empty line every 10 seconds without other news; closing the connection frees it, and `released` ends it when the hold went away. 409 when the lock runs with another `max_processes`, 413 when `ram` exceeds what the machine has |
+| `GET /locks` | Every lock with its machine, capacity, holders and those waiting, each with its `estimate` and the memory its processes hold (`used`) where known; `?format=text` for lines |
+| `POST /runs/done` | Body `{"shell": PID, "status": N, "cpu": SECONDS}`: the held run of this terminal whose `control run` shell is `PID` ended. The app records it for the estimates unless the command did not start (126, 127); a status from 128 up counts only its memory. Returns `{"recorded": true}` |
+| `POST /locks/NAME` | Body `{"max_processes": 1, "ram": BYTES, "total_ram": BYTES, "keep_free": BYTES, "cpus": N, "shell": PID, "estimate_ram": BYTES, "estimate_cpus": N, "nested": false, "command": "..."}`, each optional: queue for the lock. `shell` is the PID of the client's shell, which the app finds the command's processes by. The response streams `waiting N` with a `held by ID for AGE: COMMAND` line per holder it waits for (`ID (this terminal)` for the caller's own), and a `needs about SIZE and N cores (SOURCE), ...` line first when the estimate is what waits, then `granted`, and stays open while the lock is held, with an empty line every 10 seconds without other news; closing the connection frees it, and `released` ends it when the hold went away. 409 when the lock runs with another `max_processes`, 413 when `ram` exceeds what the machine has |
 | `DELETE /locks/NAME` | Frees the holds the caller's terminal has on lock `NAME` of its machine; its waiting requests stay. Answers `{"lock": NAME, "freed": N}` |
 
 An agent is `"claude"`, `"codex"`, `"opencode"`, `"pi"`, `"copilot"`, `"qwen"`,

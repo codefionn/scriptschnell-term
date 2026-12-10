@@ -141,6 +141,32 @@ fn a_signed_newer_release_installs_and_moves_the_old_file_aside() {
 }
 
 #[test]
+fn a_file_installed_already_is_not_downloaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.exe"), b"old").unwrap();
+    std::fs::write(dir.path().join("model.bin"), b"weights").unwrap();
+    let release = manifest(
+        "0.2.0",
+        vec![
+            entry("app.exe", "test-platform-app.exe", b"new app"),
+            entry("model.bin", "test-platform-model.bin", b"weights"),
+        ],
+    );
+    // The source lacks the model: asking for it would fail the update.
+    let channel = channel(&release, &key(), &[("test-platform-app.exe", b"new app")]);
+    channel.install(&release, dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("app.exe")).unwrap(),
+        b"new app"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("model.bin")).unwrap(),
+        b"weights"
+    );
+    assert!(!dir.path().join("model.bin.update-old").exists());
+}
+
+#[test]
 fn a_file_that_does_not_match_its_hash_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.exe"), b"old").unwrap();

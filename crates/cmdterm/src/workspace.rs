@@ -1050,6 +1050,8 @@ impl Workspace {
                 Settings::default()
             }
         };
+        crate::estimates::Estimates::shared(&dirs.state)
+            .configure(settings.estimates.enabled, settings.estimates.device);
         let mut shaper = TextShaper::new();
         let metrics = measure(&mut shaper, &settings);
         let system_dark = Arc::new(AtomicBool::new(true));
@@ -3196,6 +3198,64 @@ impl Workspace {
         self.save_settings();
     }
 
+    /// Whether `control run` records what commands use and staggers them by
+    /// their estimates.
+    pub fn set_estimates_enabled(&self, on: bool) {
+        {
+            let mut inner = self.0.borrow_mut();
+            if inner.settings.estimates.enabled == on {
+                return;
+            }
+            inner.settings.estimates.enabled = on;
+            inner.dirty.settings = true;
+        }
+        self.save_settings();
+        self.apply_estimates();
+    }
+
+    /// Picks where the estimates' embedding model runs and closes the
+    /// dropdown. It loads there with the next run.
+    pub fn pick_estimate_device(&self, device: crate::state::EstimateDevice) {
+        self.close_picker();
+        {
+            let mut inner = self.0.borrow_mut();
+            if inner.settings.estimates.device == device {
+                return;
+            }
+            inner.settings.estimates.device = device;
+            inner.dirty.settings = true;
+        }
+        self.save_settings();
+        self.apply_estimates();
+    }
+
+    /// Deletes the table of past runs.
+    pub fn clear_estimates(&self) {
+        let cleared = self.estimates().clear();
+        let mut inner = self.0.borrow_mut();
+        let tr = inner.tr;
+        match cleared {
+            Ok(()) => inner.push_notice(tr.estimates_deleted.to_owned()),
+            Err(error) => inner.push_error(
+                "estimates",
+                (tr.estimates_delete_failed)(&error.to_string()),
+            ),
+        }
+        inner.dirty.settings = true;
+    }
+
+    /// The estimates of `control run` commands, which the control socket
+    /// shares.
+    pub(crate) fn estimates(&self) -> Arc<crate::estimates::Estimates> {
+        crate::estimates::Estimates::shared(&self.0.borrow().dirs.state)
+    }
+
+    fn apply_estimates(&self) {
+        let settings = self.0.borrow().settings.estimates;
+        self.estimates()
+            .configure(settings.enabled, settings.device);
+    }
+
     /// Replaces the settings with `settings`, as a suggestion an agent
     /// made and the user allowed, and applies what changed: language,
     /// font, color scheme, sandbox proxy, extensions and keymap. Agents
@@ -3215,6 +3275,7 @@ impl Workspace {
         self.apply_scheme();
         self.save_settings();
         self.apply_cpu_modes();
+        self.apply_estimates();
         self.reload_extensions();
     }
 

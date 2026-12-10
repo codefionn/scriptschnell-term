@@ -90,6 +90,7 @@ use crate::agents::Agent;
 mod bus;
 mod changes;
 mod memory;
+mod runs;
 #[cfg(windows)]
 mod windows;
 
@@ -468,11 +469,19 @@ pub struct Control {
     new_watches: AtomicBool,
     revision: AtomicU64,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// What `control run` commands use, learned from past runs.
+    estimates: std::sync::Arc<crate::estimates::Estimates>,
 }
 
 impl Control {
-    fn new(socket: PathBuf, extensions_dir: PathBuf, wake: Box<dyn Fn() + Send + Sync>) -> Self {
+    fn new(
+        socket: PathBuf,
+        extensions_dir: PathBuf,
+        state_dir: &Path,
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
+            estimates: crate::estimates::Estimates::shared(state_dir),
             socket,
             extensions_dir,
             state: Mutex::default(),
@@ -1054,6 +1063,7 @@ impl Control {
                     "extensions_dir": self.extensions_dir,
                 }),
             ),
+            ("POST", ["v1", "runs", "done"]) => self.run_done(token, &request.body),
             ("GET", ["v1", "sandbox"]) => {
                 let state = self.lock();
                 let mut report = match &state.environment {
@@ -1714,13 +1724,18 @@ impl Control {
     /// gives the lock back at once.
     fn hold(&self, token: &str, name: &str, body: &[u8], stream: &mut Stream) {
         use std::io::{Read, Write};
-        let request = match lock_request(name, body) {
+        let (mut request, given) = match lock_request(name, body) {
             Ok(request) => request,
             Err(message) => {
                 let _ = Response::error(400, &message).write(stream);
                 return;
             }
         };
+        request.client = runs::client_pid(stream);
+        let terminal = self.lock().terminals.get(token).cloned();
+        if let Some(terminal) = terminal {
+            request.demand = self.demand(&request, &given, &terminal);
+        }
         let queued = self.lock().bus.enqueue(token, request);
         let ticket = match queued {
             Ok(ticket) => ticket,
@@ -1950,7 +1965,7 @@ fn prompt_idle(inputs: Vec<crate::term::SessionInput>) {
 }
 
 /// The body of a lock request for lock `name`.
-fn lock_request(name: &str, body: &[u8]) -> Result<bus::LockRequest, String> {
+fn lock_request(name: &str, body: &[u8]) -> Result<(bus::LockRequest, runs::Given), String> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
@@ -1969,14 +1984,31 @@ fn lock_request(name: &str, body: &[u8]) -> Result<bus::LockRequest, String> {
             .as_u64()
             .ok_or_else(|| format!("\"{key}\" must be a whole number")),
     };
-    Ok(bus::LockRequest {
+    let optional = |key: &str| match &body[key] {
+        Value::Null => Ok(None),
+        value => value
+            .as_f64()
+            .filter(|v| *v >= 0.0)
+            .map(Some)
+            .ok_or_else(|| format!("\"{key}\" must be a number")),
+    };
+    let request = bus::LockRequest {
         name: name.to_owned(),
         capacity: usize::try_from(number("max_processes", 1)?).unwrap_or(usize::MAX),
         ram: number("ram", 0)?,
         total_ram: number("total_ram", 0)?,
         keep_free: number("keep_free", 1 << 30)?,
-        command: body["command"].as_str().unwrap_or_default().to_owned(),
-    })
+        command: crate::estimates::redact::redact(body["command"].as_str().unwrap_or_default()),
+        cpus: u32::try_from(number("cpus", 0)?).unwrap_or(u32::MAX),
+        shell: body["shell"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        ..bus::LockRequest::default()
+    };
+    let given = runs::Given {
+        ram: optional("estimate_ram")?.map(|v| v as u64),
+        cores: optional("estimate_cpus")?,
+        nested: body["nested"].as_bool().unwrap_or(false),
+    };
+    Ok((request, given))
 }
 
 /// Whether `value` reads as `settings.json`.
@@ -2488,6 +2520,7 @@ pub fn start(
     let control = Arc::new(Control::new(
         socket,
         extensions_dir.to_path_buf(),
+        state_dir,
         Box::new(wake),
     ));
     // Tests feed the memory watch themselves.

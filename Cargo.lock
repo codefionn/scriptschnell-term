@@ -1058,6 +1058,7 @@ dependencies = [
  "hayro",
  "image",
  "oximond",
+ "pollster",
  "pulldown-cmark",
  "resvg",
  "rustix 1.1.6",
@@ -1073,6 +1074,7 @@ dependencies = [
  "uds_windows",
  "unicode-width",
  "ureq",
+ "wgpu",
 ]
 
 [[package]]

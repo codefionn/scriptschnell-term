@@ -276,6 +276,10 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/bridges
 
+      # The embedding model `control run`'s estimates compare commands with.
+      - name: Fetch the estimates model
+        run: packaging/models/fetch-model.sh "$RUNNER_TEMP/model"
+
       - name: Pack the AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -283,7 +287,7 @@ jobs:
           set -euo pipefail
           out="$GITHUB_WORKSPACE/dist/linux-x86_64"
           mkdir -p "$out"
-          BRIDGES="$RUNNER_TEMP/bridges" APPIMAGETOOL="$RUNNER_TEMP/appimagetool" \
+          BRIDGES="$RUNNER_TEMP/bridges" APPIMAGETOOL="$RUNNER_TEMP/appimagetool" MODEL="$RUNNER_TEMP/model" \
             packaging/linux/build-appimage.sh \
             target/release "$VERSION" "$out/scriptschnell-term.AppImage"
 
@@ -477,6 +481,12 @@ jobs:
           out="$GITHUB_WORKSPACE/dist/windows-x86_64"
           mkdir -p "$out"
           cp target/release/scriptschnell-term.exe target/release/scriptschnell-term-sandbox.exe "$out/"
+          # The estimates' embedding model, flat beside the program. Only the
+          # programs get signed; release.yml checks that the rest stayed as is.
+          packaging/models/fetch-model.sh "$RUNNER_TEMP/model"
+          cp "$RUNNER_TEMP/model/model.safetensors" "$out/all-MiniLM-L6-v2.safetensors"
+          cp "$RUNNER_TEMP/model/vocab.txt" "$out/all-MiniLM-L6-v2.vocab.txt"
+          cp "$RUNNER_TEMP/model/LICENSE" "$out/all-MiniLM-L6-v2.LICENSE.txt"
 
       # The released installer is built by sign-release.sh from the signed
       # programs. This build only finds a broken installer script at tag time.

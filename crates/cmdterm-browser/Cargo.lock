@@ -1316,6 +1316,7 @@ dependencies = [
  "hayro",
  "image",
  "oximond",
+ "pollster",
  "pulldown-cmark",
  "resvg",
  "rustix 1.1.6",
@@ -1334,6 +1335,7 @@ dependencies = [
  "unicode-width",
  "ureq",
  "url",
+ "wgpu",
 ]
 
 [[package]]
@@ -1369,6 +1371,7 @@ dependencies = [
  "ml-dsa",
  "ml-kem",
  "nix",
+ "redb",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -6471,6 +6474,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
 dependencies = [
  "rustfft",
+]
+
+[[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

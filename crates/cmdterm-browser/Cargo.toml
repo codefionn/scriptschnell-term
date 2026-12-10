@@ -51,6 +51,7 @@ getrandom = "0.3.4"
 hayro = "0.8.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 oximond.workspace = true
+pollster = "1.0.3"
 pulldown-cmark = { version = "0.13.4", default-features = false }
 resvg = "0.48.1"
 rustls = { version = "0.23.45", optional = true }
@@ -64,10 +65,11 @@ toml = "1.1.8"
 toml_edit = "0.25.17"
 unicode-width = "0.2.2"
 ureq.workspace = true
+wgpu = "30.0.2"
 url = { version = "2.5.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.5", features = ["process", "stdio", "termios"] }
+rustix = { version = "1.1.5", features = ["net", "process", "stdio", "termios"] }
 signal-hook = "0.3.18"
 
 [target.'cfg(windows)'.dependencies]

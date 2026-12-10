@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 use super::{Control, bus};
 use crate::memory::{Estimate, Scarcity, Trend, Usage};
 
+/// How often the thread reads what the processes of `control run`
+/// commands hold, for their estimates and for letting waiting runs in.
+const RUNS_EVERY: Duration = Duration::from_secs(1);
+
 /// How long memory that stays short at the same level goes untold.
 const TELL_AGAIN: Duration = Duration::from_secs(10 * 60);
 
@@ -63,11 +67,17 @@ pub(super) fn spawn(control: Weak<Control>) {
         .name("cmdterm-memory-watch".into())
         .spawn(move || {
             let mut watch = Watch::default();
+            let mut tick = 0u32;
             loop {
-                std::thread::sleep(crate::memory::SAMPLE_EVERY);
+                std::thread::sleep(RUNS_EVERY);
                 let Some(control) = control.upgrade() else {
                     return;
                 };
+                control.sample_runs();
+                tick += 1;
+                if !tick.is_multiple_of((crate::memory::SAMPLE_EVERY.as_secs() as u32).max(1)) {
+                    continue;
+                }
                 let machine = std::fs::read_to_string("/proc/meminfo")
                     .ok()
                     .and_then(|text| crate::memory::machine_usage(&text));
@@ -145,7 +155,7 @@ impl Control {
 }
 
 /// What to do about it, the same for both warnings.
-const ADVICE: &str = "Start no new builds, test runs or subagents in parallel, let the running ones finish and stop the ones you do not need. Run commands that need much memory one at a time, through `sh ~/.local/share/cmdterm/control run --mutex NAME --max-ram SIZE -- COMMAND`.";
+const ADVICE: &str = "Start no new builds, test runs or subagents in parallel, let the running ones finish and stop the ones you do not need. Run builds and tests through `sh ~/.local/share/cmdterm/control run -- COMMAND`, which starts each once its estimated memory is free.";
 
 /// The warning about this machine's memory and swap.
 fn machine_text(estimate: &Estimate) -> String {
@@ -259,7 +269,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn working_agents_hear_when_memory_runs_short() {
-        let control = Control::new(PathBuf::new(), PathBuf::new(), Box::new(|| {}));
+        let control = Control::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            std::path::Path::new(""),
+            Box::new(|| {}),
+        );
         let agents = [
             ("/src/a", "sandbox", "busy", Attention::Busy),
             ("/src/a", "sandbox", "done", Attention::Done),

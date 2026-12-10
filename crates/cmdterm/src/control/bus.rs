@@ -183,7 +183,7 @@ pub(super) struct Join {
 }
 
 /// A request for a lock.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct LockRequest {
     pub name: String,
     /// Holders at once; 0 for no bound.
@@ -194,8 +194,60 @@ pub(super) struct LockRequest {
     pub total_ram: u64,
     /// Memory to leave to everything else.
     pub keep_free: u64,
-    /// What it runs, for the list.
+    /// What it runs, its secrets removed.
     pub command: String,
+    /// The machine's cores as the client counted them; 0 when unknown.
+    pub cpus: u32,
+    /// The shell of `control run`, as its PID namespace numbers it.
+    pub shell: Option<u32>,
+    /// The client's process on this machine, from the socket.
+    pub client: Option<u32>,
+    /// What the command will likely use.
+    pub demand: Demand,
+}
+
+/// What a run will likely use, from its caller or from past runs. It waits
+/// until that fits beside the other runs of its machine.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Demand {
+    pub ram: u64,
+    pub cores: f64,
+    /// Where the numbers come from, for the lines of waiting requests.
+    pub source: String,
+}
+
+impl Demand {
+    fn none(&self) -> bool {
+        self.ram == 0 && self.cores <= 0.0
+    }
+
+    /// Such as `3.2 GiB and 6 cores`.
+    fn describe(&self) -> String {
+        match (self.ram, self.cores) {
+            (0, c) => format!("{c:.0} cores"),
+            (r, c) if c <= 0.0 => bytes(r),
+            (r, c) => format!("{} and {c:.0} cores", bytes(r)),
+        }
+    }
+}
+
+/// A run that ended, as the estimates table takes it.
+pub(super) struct Finished {
+    pub command: String,
+    pub project: String,
+    pub kind: &'static str,
+    pub secs: f64,
+    /// The peak memory of its processes, where the app could watch them.
+    pub peak: Option<u64>,
+}
+
+/// A held run whose processes the app can watch: they run on this machine.
+pub(super) struct Watched {
+    pub n: u64,
+    pub client: u32,
+    pub shell: u32,
+    /// The shell's process ID here, once found.
+    pub found: Option<u32>,
 }
 
 struct Ticket {
@@ -205,8 +257,22 @@ struct Ticket {
     ram: u64,
     /// The memory the machine has for reservations, as this request saw it.
     budget: u64,
+    keep_free: u64,
     command: String,
     since: Instant,
+    cpus: u32,
+    shell: Option<u32>,
+    client: Option<u32>,
+    demand: Demand,
+    /// When it got the lock.
+    granted: Option<Instant>,
+    /// What its processes hold now and held at most, where watched.
+    used: Option<u64>,
+    peak: Option<u64>,
+    /// The shell's process ID on this machine.
+    found: Option<u32>,
+    /// Its run reported back.
+    done: bool,
 }
 
 struct Group {
@@ -230,6 +296,8 @@ pub(super) struct Bus {
     peers: HashMap<String, Peer>,
     /// By machine and lock name.
     groups: BTreeMap<(String, String), Group>,
+    /// What this machine has free (`MemAvailable`), as last read.
+    available: Option<u64>,
 }
 
 impl Bus {
@@ -625,8 +693,18 @@ impl Bus {
             holder: peer.id.clone(),
             ram: request.ram,
             budget,
-            command: request.command.chars().take(200).collect(),
+            keep_free: request.keep_free,
+            command: request.command,
             since: Instant::now(),
+            cpus: request.cpus,
+            shell: request.shell,
+            client: request.client,
+            demand: request.demand,
+            granted: None,
+            used: None,
+            peak: None,
+            found: None,
+            done: false,
         };
         let group = self.groups.entry(key).or_insert_with(|| Group {
             capacity: request.capacity,
@@ -674,36 +752,48 @@ impl Bus {
             return Vec::new();
         };
         let room = group.capacity == 0 || group.holders.len() < group.capacity;
+        let mut lines = Vec::new();
         let holders: Vec<&Ticket> = if room {
+            if let Some(me) = group.waiting.iter().find(|t| t.n == n)
+                && !me.demand.none()
+            {
+                lines.push((
+                    0,
+                    format!(
+                        "needs about {} ({}), more than is free beside these runs",
+                        me.demand.describe(),
+                        me.demand.source
+                    ),
+                ));
+            }
             (self.groups.iter())
                 .filter(|((other, _), _)| other == machine)
                 .flat_map(|(_, group)| &group.holders)
-                .filter(|t| t.ram > 0)
+                .filter(|t| t.ram > 0 || !t.demand.none())
                 .collect()
         } else {
             group.holders.iter().collect()
         };
-        holders
-            .into_iter()
-            .map(|t| {
-                let mine = if t.token == token {
-                    " (this terminal)"
-                } else {
-                    ""
-                };
-                let ram = match t.ram {
-                    0 => String::new(),
-                    n => format!(", reserving {}", bytes(n)),
-                };
-                let line = format!(
-                    "held by {}{mine} for {}{ram}: {}",
-                    t.holder,
-                    ago(t.since.elapsed().as_secs()),
-                    t.command
-                );
-                (t.n, line)
-            })
-            .collect()
+        lines.extend(holders.into_iter().map(|t| {
+            let mine = if t.token == token {
+                " (this terminal)"
+            } else {
+                ""
+            };
+            let ram = match (t.ram, t.demand.none()) {
+                (0, true) => String::new(),
+                (0, false) => format!(", estimated {}", t.demand.describe()),
+                (n, _) => format!(", reserving {}", bytes(n)),
+            };
+            let line = format!(
+                "held by {}{mine} for {}{ram}: {}",
+                t.holder,
+                ago(t.since.elapsed().as_secs()),
+                shorten(&t.command)
+            );
+            (t.n, line)
+        }));
+        lines
     }
 
     /// Frees the holds `token`'s terminal has on lock `name` of its
@@ -743,25 +833,34 @@ impl Bus {
     }
 
     /// Moves the first waiting request of each lock to its holders while
-    /// the lock has room and the machine's memory allows it.
-    fn admit(&mut self) {
+    /// the lock has room, the machine's memory allows its reservation, and
+    /// what it will likely use fits beside the other runs of the machine.
+    /// In a lock without a bound, requests that need nothing pass one that
+    /// waits for room.
+    pub fn admit(&mut self) {
         loop {
             let mut moved = false;
             let keys: Vec<(String, String)> = self.groups.keys().cloned().collect();
             for key in keys {
-                let reserved: u64 = (self.groups.iter())
-                    .filter(|((machine, _), _)| *machine == key.0)
-                    .flat_map(|(_, group)| &group.holders)
-                    .map(|t| t.ram)
-                    .sum();
+                let running = Running::of(&self.groups, &key.0);
+                let local = key.0 == "local";
+                let available = self.available.filter(|_| local);
                 let group = self.groups.get_mut(&key).expect("key from the map");
-                let Some(head) = group.waiting.front() else {
-                    continue;
-                };
                 let room = group.capacity == 0 || group.holders.len() < group.capacity;
-                let fits = head.ram == 0 || reserved.saturating_add(head.ram) <= head.budget;
-                if room && fits {
-                    let ticket = group.waiting.pop_front().expect("a head");
+                if !room {
+                    continue;
+                }
+                let pick = (group.waiting.iter().enumerate())
+                    .take_while(|(i, t)| *i == 0 || (group.capacity == 0 && t.ram == 0))
+                    .position(|(i, t)| {
+                        if i > 0 && !t.demand.none() {
+                            return false;
+                        }
+                        running.fits(t, available)
+                    });
+                if let Some(i) = pick {
+                    let mut ticket = group.waiting.remove(i).expect("a waiting request");
+                    ticket.granted = Some(Instant::now());
                     group.holders.push(ticket);
                     moved = true;
                 }
@@ -772,15 +871,91 @@ impl Bus {
         }
     }
 
+    /// Records what this machine has free and lets in the runs that fit now.
+    pub fn set_available(&mut self, available: Option<u64>) {
+        self.available = available;
+        self.admit();
+    }
+
+    /// Whether runs hold or wait for locks on this machine.
+    pub fn busy(&self) -> bool {
+        self.groups.keys().any(|(machine, _)| machine == "local")
+    }
+
+    /// The held runs whose processes run on this machine.
+    pub fn watched(&self) -> Vec<Watched> {
+        (self.groups.iter())
+            .filter(|((machine, _), _)| machine == "local")
+            .flat_map(|(_, group)| &group.holders)
+            .filter(|t| !t.done)
+            .filter_map(|t| {
+                Some(Watched {
+                    n: t.n,
+                    client: t.client?,
+                    shell: t.shell?,
+                    found: t.found,
+                })
+            })
+            .collect()
+    }
+
+    /// What run `n`'s processes hold now, and where its shell is.
+    pub fn set_used(&mut self, n: u64, found: Option<u32>, used: Option<u64>) {
+        let ticket = (self.groups.values_mut())
+            .flat_map(|group| &mut group.holders)
+            .find(|t| t.n == n);
+        if let Some(ticket) = ticket {
+            ticket.found = found.or(ticket.found);
+            ticket.used = used;
+            if let Some(used) = used {
+                ticket.peak = Some(ticket.peak.unwrap_or(0).max(used));
+            }
+        }
+    }
+
+    /// Marks the held run of `token`'s terminal with shell `shell` as done
+    /// and returns what it used. `None` for an unknown run, or one that
+    /// reported already.
+    pub fn finish(&mut self, token: &str, shell: u32) -> Option<Finished> {
+        let peer = self.peers.get(token)?;
+        let (project, kind) = (peer.terminal.project.clone(), peer.terminal.kind);
+        let ticket = (self.groups.values_mut())
+            .flat_map(|group| &mut group.holders)
+            .find(|t| t.token == token && t.shell == Some(shell) && !t.done)?;
+        ticket.done = true;
+        Some(Finished {
+            command: ticket.command.clone(),
+            project,
+            kind,
+            secs: ticket
+                .granted
+                .unwrap_or(ticket.since)
+                .elapsed()
+                .as_secs_f64(),
+            peak: ticket.peak,
+        })
+    }
+
     /// Every lock in use, as `GET /v1/locks` lists them.
     pub fn locks(&self) -> Vec<Value> {
         let ticket = |t: &Ticket| {
-            json!({
+            let mut entry = json!({
                 "agent": t.holder,
-                "command": t.command,
+                "command": shorten(&t.command),
                 "ram": t.ram,
                 "secs": t.since.elapsed().as_secs(),
-            })
+            });
+            if !t.demand.none() {
+                entry["estimate"] = json!({
+                    "ram": t.demand.ram,
+                    "cores": t.demand.cores,
+                    "from": t.demand.source,
+                });
+            }
+            if let Some(used) = t.used {
+                entry["used"] = json!(used);
+            }
+            entry
         };
         (self.groups.iter())
             .map(|((machine, name), group)| {
@@ -793,6 +968,71 @@ impl Bus {
                 })
             })
             .collect()
+    }
+}
+
+/// The first 200 characters of a command, for lists.
+fn shorten(command: &str) -> String {
+    command.chars().take(200).collect()
+}
+
+/// The held runs of one machine, as admission weighs a new one.
+struct Running {
+    /// Memory reserved with `--max-ram` or `--reserve-ram`.
+    reserved: u64,
+    /// The larger of each run's reservation and estimate.
+    expected: u64,
+    /// What the runs may still grow by: their expected memory minus what
+    /// their processes hold now, where watched.
+    growth: u64,
+    cores: f64,
+    any: bool,
+}
+
+impl Running {
+    fn of(groups: &BTreeMap<(String, String), Group>, machine: &str) -> Self {
+        let mut running = Self {
+            reserved: 0,
+            expected: 0,
+            growth: 0,
+            cores: 0.0,
+            any: false,
+        };
+        let holders = (groups.iter())
+            .filter(|((other, _), _)| other == machine)
+            .flat_map(|(_, group)| &group.holders);
+        for t in holders {
+            let expected = t.ram.max(t.demand.ram);
+            running.any = true;
+            running.reserved = running.reserved.saturating_add(t.ram);
+            running.expected = running.expected.saturating_add(expected);
+            running.growth =
+                (running.growth).saturating_add(expected.saturating_sub(t.used.unwrap_or(0)));
+            running.cores += t.demand.cores;
+        }
+        running
+    }
+
+    /// Whether `t` may start beside these runs. `available` is what the
+    /// machine has free, when the app can read it.
+    fn fits(&self, t: &Ticket, available: Option<u64>) -> bool {
+        if t.ram > 0 && self.reserved.saturating_add(t.ram) > t.budget {
+            return false;
+        }
+        // A run always starts once nothing else runs, however much it needs.
+        if !self.any || t.demand.none() {
+            return true;
+        }
+        if t.demand.ram > 0 {
+            let free = match available {
+                Some(free) => free.saturating_sub(t.keep_free).saturating_sub(self.growth),
+                None => t.budget.saturating_sub(self.expected),
+            };
+            if t.demand.ram > free {
+                return false;
+            }
+        }
+        t.cpus == 0 || t.demand.cores <= 0.0 || self.cores + t.demand.cores <= f64::from(t.cpus)
     }
 }
 
@@ -1133,6 +1373,7 @@ mod tests {
             total_ram: 16 << 30,
             keep_free: 1 << 30,
             command: "cargo test".into(),
+            ..LockRequest::default()
         }
     }
 
@@ -1191,6 +1432,70 @@ mod tests {
             lines(&bus, more, "d"),
             ["held by app-feature-3 for 0s, reserving 12.0 GiB: cargo test"]
         );
+    }
+
+    fn run(ram: u64, cores: f64) -> LockRequest {
+        LockRequest {
+            name: "run".into(),
+            capacity: 0,
+            total_ram: 16 << 30,
+            keep_free: 1 << 30,
+            cpus: 16,
+            command: "cargo build".into(),
+            shell: Some(7),
+            demand: Demand {
+                ram,
+                cores,
+                source: "from 3 past runs of this command".into(),
+            },
+            ..LockRequest::default()
+        }
+    }
+
+    #[test]
+    fn estimates_stagger_runs_by_memory_and_cores() {
+        let mut bus = bus();
+        // Nothing else runs: even more than the machine has starts.
+        let huge = bus.enqueue("a", run(40 << 30, 64.0)).unwrap();
+        assert_eq!(bus.hold(huge), Some(Hold::Held));
+        bus.release(huge);
+        let first = bus.enqueue("a", run(10 << 30, 4.0)).unwrap();
+        let second = bus.enqueue("b", run(8 << 30, 4.0)).unwrap();
+        assert_eq!(bus.hold(first), Some(Hold::Held));
+        // 10 and 8 GiB do not fit into 16 minus 1 kept free.
+        assert_eq!(bus.hold(second), Some(Hold::Waiting(0)));
+        let lines: Vec<String> = bus
+            .blockers(second, "b")
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "needs about 8.0 GiB and 4 cores (from 3 past runs of this command), more than is free beside these runs",
+                "held by app-1 for 0s, estimated 10.0 GiB and 4 cores: cargo build",
+            ]
+        );
+        // A command that needs nothing passes the waiting one.
+        let small = bus.enqueue("c", run(0, 0.0)).unwrap();
+        assert_eq!(bus.hold(small), Some(Hold::Held));
+        // On this machine what is free counts, less what the runs may still
+        // grow by: the first holds 9 of its 10 GiB already.
+        let watched = bus.watched();
+        assert_eq!(watched.len(), 0, "no client process, nothing to watch");
+        bus.set_used(first, None, Some(9 << 30));
+        // 10 GiB free, less 1 kept free and 1 the first may grow by.
+        bus.set_available(Some(10 << 30));
+        assert_eq!(bus.hold(second), Some(Hold::Held));
+        assert_eq!(bus.finish("b", 7).unwrap().command, "cargo build");
+        assert!(bus.finish("b", 7).is_none(), "a run reports once");
+        assert_eq!(bus.finish("a", 7).unwrap().peak, Some(9 << 30));
+        // Cores: 4 and 4 run, 12 more do not fit into 16.
+        bus.set_available(None);
+        let busy = bus.enqueue("d", run(0, 12.0)).unwrap();
+        assert_eq!(bus.hold(busy), Some(Hold::Waiting(0)));
+        bus.release(first);
+        assert_eq!(bus.hold(busy), Some(Hold::Held));
     }
 
     #[test]

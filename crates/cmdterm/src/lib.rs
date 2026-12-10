@@ -16,6 +16,7 @@ mod cpu;
 mod debug_browser;
 pub mod devtools;
 mod discussion;
+mod estimates;
 mod explore;
 pub mod ext;
 mod files;

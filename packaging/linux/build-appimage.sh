@@ -10,7 +10,9 @@
 # hosts of that architecture; the release requires both. APPIMAGETOOL names the
 # appimagetool binary (default: appimagetool on PATH). APPIMAGE_RUNTIME names
 # the type2 runtime file; without it appimagetool downloads the runtime
-# itself. fontconfig and
+# itself. MODEL names the directory packaging/models/fetch-model.sh filled,
+# whose embedding model goes to usr/share/scriptschnell-term/models; the
+# release requires it. fontconfig and
 # freetype are the only libraries the app links, and every desktop has them,
 # so the AppImage bundles none.
 set -euo pipefail
@@ -32,6 +34,13 @@ done
 if [ -n "${BRIDGES:-}" ]; then
   for arch in x86_64 aarch64; do
     install -m 755 "$BRIDGES/scriptschnell-term-proxy-bridge-$arch" "$appdir/usr/bin/"
+  done
+fi
+if [ -n "${MODEL:-}" ]; then
+  models="$appdir/usr/share/scriptschnell-term/models/all-MiniLM-L6-v2"
+  mkdir -p "$models"
+  for file in model.safetensors vocab.txt LICENSE; do
+    install -m 644 "$MODEL/$file" "$models/$file"
   done
 fi
 install -m 755 "$here/AppRun" "$appdir/AppRun"

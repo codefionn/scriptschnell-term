@@ -225,8 +225,13 @@ fn check_signed(unsigned: &Path, signed: &Path) -> Result<(), String> {
     let (unsigned_file, signed_file) = (read(unsigned)?, read(signed)?);
     if unsigned_file.starts_with(b"\x7fELF") {
         cmdterm_update::appimage::same_appimage(&unsigned_file, &signed_file)
-    } else {
+    } else if unsigned_file.starts_with(b"MZ") {
         cmdterm_update::authenticode::same_program(&unsigned_file, &signed_file)
+    } else if unsigned_file == signed_file {
+        // Data such as the estimates model ships unsigned, unchanged.
+        Ok(())
+    } else {
+        Err("the unsigned data file differs".to_owned())
     }
     .map_err(|e| format!("{}: {e}", signed.display()))?;
     println!(

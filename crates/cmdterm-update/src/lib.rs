@@ -407,12 +407,15 @@ impl Channel {
         }
     }
 
-    /// Downloads every file of `manifest` into `dir`, checks each against
-    /// its hash, then replaces the installed files. A failed download
-    /// leaves the installation as it was.
+    /// Downloads every file of `manifest` into `dir` that differs from
+    /// the installed one, such as each program but not the unchanged
+    /// estimates model, checks each against its hash, then replaces the
+    /// installed files. A failed download leaves the installation as it was.
     pub fn install(&self, manifest: &Manifest, dir: &Path) -> Result<(), Error> {
-        let result = manifest
-            .files
+        let changed: Vec<&FileEntry> = (manifest.files.iter())
+            .filter(|file| !installed_as(file, &dir.join(&file.name)))
+            .collect();
+        let result = changed
             .iter()
             .try_for_each(|file| {
                 self.download(
@@ -421,7 +424,7 @@ impl Channel {
                     &dir.join(format!("{}{NEW_SUFFIX}", file.name)),
                 )
             })
-            .and_then(|()| swap(manifest, dir));
+            .and_then(|()| swap(&changed, dir));
         for file in &manifest.files {
             let _ = std::fs::remove_file(dir.join(format!("{}{NEW_SUFFIX}", file.name)));
         }
@@ -515,12 +518,23 @@ fn make_executable(_new: &Path, _installed: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `path` holds `file` already: its size and hash match.
+fn installed_as(file: &FileEntry, path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.len() == file.size
+        && File::open(path)
+            .and_then(|f| hash(f, io::sink()))
+            .is_ok_and(|(hex, size)| hex == file.sha3_256 && size == file.size)
+}
+
 /// Moves each installed file aside and the downloaded one into its place.
 /// Puts everything back when one rename fails.
-fn swap(manifest: &Manifest, dir: &Path) -> Result<(), Error> {
+fn swap(files: &[&FileEntry], dir: &Path) -> Result<(), Error> {
     let mut done: Vec<(&FileEntry, bool)> = Vec::new();
     let mut result = Ok(());
-    for file in &manifest.files {
+    for &file in files {
         let installed = dir.join(&file.name);
         let old = dir.join(format!("{}{OLD_SUFFIX}", file.name));
         let new = dir.join(format!("{}{NEW_SUFFIX}", file.name));

@@ -104,7 +104,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $allowed = @($env:THUMBPRINTS -split '[\s,]+' | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() })
           if ($allowed.Count -eq 0) { throw 'set the WINDOWS_SIGNING_THUMBPRINTS repository variable' }
-          foreach ($file in Get-ChildItem -LiteralPath release/signed -File) {
+          # The programs and the installer; the model files are data.
+          foreach ($file in Get-ChildItem -LiteralPath release/signed -File -Filter *.exe) {
             $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
             if ($signature.Status -ne 'Valid') {
               throw "$($file.Name): the signature is $($signature.Status): $($signature.StatusMessage)"

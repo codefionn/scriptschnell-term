@@ -990,6 +990,10 @@ pub struct Settings {
     /// Which terminals get the control socket agents use to read and change
     /// extensions, with the user's approval for every change.
     pub agent_control: AgentControl,
+    /// Whether `control run` learns what commands use and staggers them by
+    /// it, and where the embeddings that compare commands run.
+    #[serde(skip_serializing_if = "EstimateSettings::is_default")]
+    pub estimates: EstimateSettings,
     /// The debug browser: one Chrome or Firefox for the whole app, shown in
     /// debug browser panels and driven by agents as MCP tools.
     pub debug_browser: DebugBrowserSettings,
@@ -1556,6 +1560,45 @@ pub struct SidecarSettings {
     pub image: Option<String>,
 }
 
+/// Estimates of the memory and cores `control run` commands use, learned
+/// from past runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EstimateSettings {
+    /// Off: runs are neither recorded nor estimated, and only mutexes and
+    /// explicit reservations make them wait.
+    pub enabled: bool,
+    /// Where the embedding model runs.
+    pub device: EstimateDevice,
+}
+
+impl Default for EstimateSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            device: EstimateDevice::Auto,
+        }
+    }
+}
+
+impl EstimateSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Where the estimates' embedding model runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EstimateDevice {
+    /// A hardware GPU when there is one, else the CPU.
+    #[default]
+    Auto,
+    Cpu,
+    /// The GPU, falling back to the CPU when it fails.
+    Gpu,
+}
+
 /// What a sandboxed worktree may reach besides the worktree itself. Paths
 /// may start with `~/`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1782,6 +1825,7 @@ impl Default for Settings {
             agents_use_bash: true,
             default_agent: None,
             agent_control: AgentControl::Local,
+            estimates: EstimateSettings::default(),
             debug_browser: DebugBrowserSettings::default(),
             worktree_titles: WorktreeTitles::Agent,
             window_frame: WindowFrame::App,

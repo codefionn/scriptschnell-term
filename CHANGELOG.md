@@ -11,6 +11,19 @@ All notable changes to scriptschnell-term are in this file. The format is
 - The Sandboxing settings page has a Memory per terminal slider
   (`sandbox.memory_percent`, 10 to 100%, 80% by default): the share of the machine's
   memory each sandboxed terminal may hold before the kernel ends its largest process.
+- `control run` learns what commands use and staggers them. Every run, with or without
+  `--mutex`, asks the app first. The app estimates the command's memory and cores from
+  past runs of similar commands, compared with the all-MiniLM-L6-v2 embedding model on
+  the GPU or the CPU, and starts it once that fits beside the other runs of its machine.
+  Finished runs record their wall time, CPU time and, on this machine, the peak memory of
+  their processes in `estimates.json`, with secrets removed from the command line.
+  `--estimate-ram` and `--estimate-cpus` let a caller give its own estimate.
+- The Agents settings page has a Resource estimates section: a switch that turns
+  learning and staggering off (`estimates.enabled`), where the model runs
+  (`estimates.device`: automatic, CPU or GPU), how many commands the table holds, and a
+  button that deletes it.
+- The AppImage and the Windows install bundle the all-MiniLM-L6-v2 model, which the
+  Licenses page lists.
 - Agents that work on a turn get a message in their inbox when memory runs short. The app
   reads the machine's memory and swap and every sandboxed terminal's scope every five
   seconds and estimates from the last minute when each runs out. A short machine warns
@@ -24,6 +37,11 @@ All notable changes to scriptschnell-term are in this file. The format is
   systemd-oomd killing the whole terminal, agent included, once swap ran full.
 - The prompt the app types into a resumed agent that was working now says the session
   stopped because the app closed or the agent ended unexpectedly.
+- The context the hooks give agents and the configure skill now send builds and tests
+  through `control run -- COMMAND` and call `--mutex` optional; they no longer suggest
+  memory or CPU limits. Memory warnings point to `control run` too.
+- Lock lists and waiting runs show command lines with their secrets removed.
+- A Windows update downloads only the files that changed.
 
 ### Fixed
 

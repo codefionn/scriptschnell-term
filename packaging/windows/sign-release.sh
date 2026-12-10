@@ -96,7 +96,8 @@ sign() {
   echo "signed $(basename "$1")"
 }
 
-for file in "$work/files"/*; do
+# The model files are data, which Authenticode does not sign.
+for file in "$work/files"/*.exe; do
   sign "$file"
 done
 

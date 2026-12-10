@@ -46,11 +46,29 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
 
     let mut texts = Vec::new();
-    let crates = third_party(&manifest_dir, &mut texts).unwrap_or_else(|err| {
+    let mut crates = third_party(&manifest_dir, &mut texts).unwrap_or_else(|err| {
         println!("cargo:warning=the Licenses page lists no crates: {err}");
         texts.clear();
         Vec::new()
     });
+    // The embedding model the estimates of `control run` use ships with
+    // the app too (packaging/models).
+    let model_license = manifest_dir.join("../../packaging/models/LICENSE");
+    println!("cargo:rerun-if-changed={}", model_license.display());
+    if let Ok(text) = std::fs::read_to_string(&model_license) {
+        let at = texts.iter().position(|t| *t == text).unwrap_or_else(|| {
+            texts.push(text);
+            texts.len() - 1
+        });
+        crates.push(Crate {
+            name: "all-MiniLM-L6-v2".into(),
+            version: "1110a24".into(),
+            license: "Apache-2.0".into(),
+            repository: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2".into(),
+            texts: vec![at],
+        });
+        crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    }
 
     let mut out =
         String::from("/// License files, each once.\npub static LICENSE_TEXTS: &[&str] = &[\n");

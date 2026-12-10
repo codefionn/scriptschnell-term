@@ -38,6 +38,8 @@ getrandom = "0.3.4"
 hayro = "0.8.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 oximond.workspace = true
+# Waits for the estimates' GPU device and its results.
+pollster = "1.0.3"
 pulldown-cmark = { version = "0.13.4", default-features = false }
 resvg = "0.48.1"
 schnellui.workspace = true
@@ -50,11 +52,13 @@ toml = "1.1.8"
 toml_edit = "0.25.17"
 unicode-width = "0.2.2"
 ureq.workspace = true
+# The estimates' embedding model on the GPU, the same wgpu schnellui draws with.
+wgpu = "30.0.2"
 
 [target.'cfg(unix)'.dependencies]
 # `scriptschnell-term fix` relays the agent's PTY to the user's terminal.
 # Signals tell remote session clients whether their terminal shows.
-rustix = { version = "1.1.5", features = ["process", "stdio", "termios"] }
+rustix = { version = "1.1.5", features = ["net", "process", "stdio", "termios"] }
 signal-hook = "0.3.18"
 
 [target.'cfg(windows)'.dependencies]
