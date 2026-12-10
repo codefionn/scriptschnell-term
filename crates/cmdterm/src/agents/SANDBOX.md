@@ -247,4 +247,5 @@ host service it needs (`control expose-host HOST_PORT`) reaches the sandbox on i
 - Settings and extensions in general: the `configure-scriptschnell-term` skill.
 - An extension that should set up the sandbox for a tool (hosts, credentials):
   `{docs}/extensions/README.md`, functions `term.sandbox` and `term.secret`.
-- New worktree with an agent in it: `sh ~/.local/share/cmdterm/control help`.
+- Another agent for a task, in a new tab or a new worktree: `control spawn`, see
+  `sh ~/.local/share/cmdterm/control help`.

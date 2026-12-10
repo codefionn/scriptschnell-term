@@ -310,7 +310,7 @@ if [ "$state" = context ]; then
   fi
   text='This shell runs in a terminal of scriptschnell-term, a terminal workspace organized by project and worktree. The configure-scriptschnell-term skill covers its settings and Lua extensions; the scriptschnell-term-sandbox skill explains its sandbox and what to do when a command fails there.'
   if reach; then
-    text="$text This terminal reaches the app's control socket: sh ~/.local/share/cmdterm/control help lists, reads and changes the app's extensions, shows what the sandbox allows (control sandbox), suggests settings changes such as an allowed host (control allow-host) and starts agents in new worktrees. Each change waits until the user allows it in the app, and it applies to the app and the machine it runs on, also when this shell runs on another one."
+    text="$text This terminal reaches the app's control socket: sh ~/.local/share/cmdterm/control help lists, reads and changes the app's extensions, shows what the sandbox allows (control sandbox), suggests settings changes such as an allowed host (control allow-host) and starts other coding agents to hand tasks to: control spawn AGENT --prompt TEXT opens one in a new tab of this worktree, control spawn --new-worktree BRANCH AGENT --prompt TEXT in a new worktree of this project, on a checkout of its own, for work in parallel to yours (AGENT is claude, codex, opencode, pi, copilot, qwen, gemini, kimi, vibe, agy or an agent an extension registered). Use it when a task splits into independent parts or the user asks for another agent. Each change waits until the user allows it in the app, and it applies to the app and the machine it runs on, also when this shell runs on another one."
     id=$(sh "$control" hook-join "$message" "$session" 2>/dev/null) ||
       id=$(sh "$control" hook-join "$message" 2>/dev/null) || id=
     if [ -n "$id" ]; then
@@ -425,6 +425,16 @@ Usage: control COMMAND [ARGS]
                         the answer and prints the extension's new status
   push NAME DIR         stage DIR as extension NAME (files missing from DIR
                         are removed) and apply
+  spawn [--new-worktree BRANCH|--detach] [--from REV] [--name NAME]
+        [--worktree PATH|BRANCH|NAME] [--project PROJECT]
+        [--prompt TEXT [--paste]] AGENT...
+                        ask the user to start each AGENT in a new tab, to
+                        hand it a task: without options in this worktree,
+                        next to you; --new-worktree first creates a
+                        worktree for BRANCH in this project, so the agent
+                        works on a checkout of its own (--from and --name
+                        as for worktree, --detach without a branch);
+                        --worktree picks an existing worktree instead
   worktree (BRANCH|--detach) [--project PROJECT] [--from REV] [--name NAME] [--prompt TEXT [--paste]] [AGENT...]
                         ask the user to create a worktree in this terminal's
                         project and start each AGENT there: BRANCH is checked
@@ -639,9 +649,9 @@ case $command in
     done || exit 1
     call POST "/extensions/$name/apply"
     ;;
-  worktree|agents)
+  worktree|agents|spawn)
     need 1 $#
-    branch= detach= fields= prompt= agents= via=
+    branch= detach= fields= prompt= agents= via= new= existing= revision=
     if [ "$command" = worktree ]; then
       case $1 in --*) ;; *) branch=$1; shift ;; esac
     fi
@@ -650,10 +660,14 @@ case $command in
         *:--prompt) need 2 $#; prompt=$2; shift 2; continue ;;
         *:--paste) via=', "via": "paste"' ;;
         *:--project) need 2 $#; fields="$fields\"project\": \"$(json "$2")\", "; shift 2; continue ;;
-        worktree:--detach) detach=1 ;;
-        worktree:--from) need 2 $#; fields="$fields\"from\": \"$(json "$2")\", "; shift 2; continue ;;
-        worktree:--name) need 2 $#; fields="$fields\"name\": \"$(json "$2")\", "; shift 2; continue ;;
-        agents:--worktree) need 2 $#; fields="$fields\"worktree\": \"$(json "$2")\", "; shift 2; continue ;;
+        worktree:--detach|spawn:--detach) detach=1 new=1 ;;
+        spawn:--new-worktree) need 2 $#; branch=$2 new=1; shift 2; continue ;;
+        worktree:--from|spawn:--from) need 2 $#; revision=1
+          fields="$fields\"from\": \"$(json "$2")\", "; shift 2; continue ;;
+        worktree:--name|spawn:--name) need 2 $#; revision=1
+          fields="$fields\"name\": \"$(json "$2")\", "; shift 2; continue ;;
+        agents:--worktree|spawn:--worktree) need 2 $#; existing=1
+          fields="$fields\"worktree\": \"$(json "$2")\", "; shift 2; continue ;;
         *:--*) echo "control: unknown option $1" >&2; exit 2 ;;
         *:[a-z]*) case $1 in *[!a-z0-9-]*) echo "control: unknown agent $1" >&2; exit 2 ;; esac
           agents="$agents $1" ;;
@@ -661,6 +675,17 @@ case $command in
       esac
       shift
     done
+    # spawn is worktree with --new-worktree or --detach, else agents.
+    if [ "$command" = spawn ]; then
+      [ -n "$agents" ] || { usage >&2; exit 2; }
+      if [ -n "$new" ]; then
+        [ -z "$existing" ] || fail "--worktree picks an existing worktree; it takes no --new-worktree or --detach"
+        command=worktree
+      else
+        [ -z "$revision" ] || fail "--from and --name need --new-worktree or --detach"
+        command=agents
+      fi
+    fi
     if [ "$command" = worktree ]; then
       if [ -n "$detach" ]; then
         [ -z "$branch" ] || fail "--detach takes no branch"
@@ -1063,7 +1088,7 @@ function context(): string | undefined {
     "The configure-scriptschnell-term skill covers its settings and Lua extensions; the scriptschnell-term-sandbox skill explains its sandbox and what to do when a command fails there.";
   if (process.env.SCRIPTSCHNELL_TERM_SOCKET && process.env.SCRIPTSCHNELL_TERM_TOKEN) {
     text +=
-      " This terminal reaches the app's control socket: sh ~/.local/share/cmdterm/control help lists, reads and changes the app's extensions, shows what the sandbox allows (control sandbox), suggests settings changes such as an allowed host (control allow-host) and starts agents in new worktrees. " +
+      " This terminal reaches the app's control socket: sh ~/.local/share/cmdterm/control help lists, reads and changes the app's extensions, shows what the sandbox allows (control sandbox), suggests settings changes such as an allowed host (control allow-host) and starts other coding agents to hand tasks to: control spawn AGENT --prompt TEXT opens one in a new tab of this worktree, control spawn --new-worktree BRANCH AGENT --prompt TEXT in a new worktree of this project, on a checkout of its own, for work in parallel to yours (AGENT is claude, codex, opencode, pi, copilot, qwen, gemini, kimi, vibe, agy or an agent an extension registered). Use it when a task splits into independent parts or the user asks for another agent. " +
       "Each change waits until the user allows it in the app, and it applies to the app and the machine it runs on, also when this shell runs on another one.";
   }
   return text;
@@ -4820,6 +4845,122 @@ mod tests {
     fn install_helpers(home: &Home) {
         home.write(HELPER_PATH, HELPER, true).unwrap();
         home.write(CONTROL_PATH, CONTROL, true).unwrap();
+    }
+
+    /// `control spawn` opens agents in a new tab of this worktree, or with
+    /// `--new-worktree` in a new worktree, through the launch requests.
+    #[test]
+    fn the_control_client_spawns_agents_in_a_tab_or_a_new_worktree() {
+        let curl = Environment::Local.command("curl").arg("--version").output();
+        if !curl.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: no curl");
+            return;
+        }
+        use crate::control::{Outcome, Target};
+        let (dir, home) = home();
+        install_helpers(&home);
+        let server =
+            crate::control::start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        let token = control.register(crate::control::Terminal {
+            project_id: Some(1),
+            project: "app".into(),
+            worktree: "/src/app".into(),
+            machine: "local".into(),
+            kind: "local",
+        });
+        let socket = control.socket().to_string_lossy().into_owned();
+        let spawn = |args: &[&str]| {
+            let (root, socket, token) = (dir.path().to_path_buf(), socket.clone(), token.clone());
+            let args: Vec<String> = std::iter::once("spawn")
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let run = std::thread::spawn(move || {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_helper(
+                    &root,
+                    CONTROL_PATH,
+                    &args,
+                    &[
+                        ("SCRIPTSCHNELL_TERM_SOCKET", &socket),
+                        ("SCRIPTSCHNELL_TERM_TOKEN", &token),
+                    ],
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let launch = loop {
+                if let Some(launch) =
+                    control.take_launch(control.pending_launch().map_or(0, |launch| launch.id))
+                {
+                    break launch;
+                }
+                assert!(std::time::Instant::now() < deadline, "no launch arrived");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            control.finish(launch.id, Outcome::Applied(json!({ "agents": [] })));
+            let out = run.join().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            launch
+        };
+
+        let tab = spawn(&["codex", "--prompt", "review it"]);
+        assert_eq!(tab.target, Target::Shown);
+        assert_eq!(tab.project, None);
+        assert_eq!(tab.agents.len(), 1);
+        assert_eq!(tab.agents[0].agent.program(), "codex");
+
+        let existing = spawn(&["--worktree", "fix", "claude"]);
+        assert_eq!(existing.target, Target::Existing("fix".into()));
+
+        let new = spawn(&[
+            "--new-worktree",
+            "feature/x",
+            "--from",
+            "main",
+            "claude",
+            "codex",
+        ]);
+        assert_eq!(
+            new.target,
+            Target::New {
+                branch: Some("feature/x".into()),
+                from: Some("main".into()),
+                name: None,
+            }
+        );
+        assert_eq!(new.agents.len(), 2);
+
+        let detached = spawn(&["--detach", "--name", "bisect", "--project", "api", "claude"]);
+        assert_eq!(
+            detached.target,
+            Target::New {
+                branch: None,
+                from: None,
+                name: Some("bisect".into()),
+            }
+        );
+        assert_eq!(detached.project.as_deref(), Some("api"));
+
+        // Options of one form do not mix with the other, and nothing asks.
+        let vars = [
+            ("SCRIPTSCHNELL_TERM_SOCKET", socket.as_str()),
+            ("SCRIPTSCHNELL_TERM_TOKEN", token.as_str()),
+        ];
+        for args in [
+            &["spawn", "--from", "main", "claude"][..],
+            &["spawn", "--new-worktree", "x", "--worktree", "y", "claude"],
+            &["spawn", "--new-worktree", "x"],
+            &["spawn", "--new-worktree", "x", "--detach", "claude"],
+        ] {
+            let out = run_helper(dir.path(), CONTROL_PATH, args, &vars);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+        }
+        assert!(control.pending_launch().is_none());
     }
 
     /// The client stages a directory and applies it through a real control

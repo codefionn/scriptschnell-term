@@ -8,6 +8,12 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- `control spawn` starts coding agents in new tabs, each with an optional first prompt:
+  without options in the asking terminal's worktree, with `--new-worktree BRANCH` (or
+  `--detach`) in a new worktree of its project, and with `--worktree` in an existing one.
+  The agents' session start context, the `configure-scriptschnell-term` skill and
+  `control help` now point agents to it for handing off tasks. `control worktree` and
+  `control agents` keep working.
 - The Sandboxing settings page has a Memory per terminal slider
   (`sandbox.memory_percent`, 10 to 100%, 80% by default): the share of the machine's
   memory each sandboxed terminal may hold before the kernel ends its largest process.

@@ -1508,13 +1508,16 @@ The integrations on the Agents settings page install a client at
 `~/.local/share/cmdterm/control` (it needs `curl`). `control help` lists its commands;
 `control push NAME DIR` uploads a directory as an extension and waits for your answer;
 `control sandbox` prints the sandbox report; `control allow-host pypi.org 'pip needs it'`
-suggests a host; `control worktree feature/x --prompt 'fix the test' claude` asks for a
-worktree with Claude Code in it, started with that prompt. `--from REV` starts a new
-branch at REV, `control worktree --detach --from v2.1 claude` checks out a revision
-without a branch, and `control agents --worktree feature/x codex` starts agents in an
-existing worktree. `--project api` on either starts them in another project of the app,
-named by its name, its main worktree's root or its id; without `--worktree`, `agents`
-then opens the worktree that project shows.
+suggests a host. `control spawn` starts coding agents in new tabs, each with an optional
+first prompt: `control spawn codex --prompt 'review this'` in the asking terminal's
+worktree, `control spawn --new-worktree feature/x --prompt 'fix the test' claude` in a new
+worktree of its project, and `control spawn --worktree feature/x codex` in an existing
+one. `--from REV` starts a new branch at REV, and `control spawn --detach --from v2.1
+claude` checks out a revision without a branch. `--project api` starts them in another
+project of the app, named by its name, its main worktree's root or its id; without
+`--worktree` or `--new-worktree`, it opens the worktree that project shows.
+`control worktree BRANCH AGENT...` and `control agents AGENT...` are the older names of
+the two forms and post the same requests.
 
 The agent hooks tell the terminal their state with OSC 1337 SetUserVar, written to the
 terminal. A hook that finds no terminal, as Claude Code's hooks on Windows, where Git's

@@ -1,6 +1,6 @@
 ---
 name: configure-scriptschnell-term
-description: Configure and extend scriptschnell-term, the terminal workspace this agent may run in ($SCRIPTSCHNELL_TERM is set inside it). Use when the user wants to change its settings, keybindings, color scheme, sandbox or container behavior, or to write, fix or explain a scriptschnell-term Lua (or Teal) extension.
+description: Configure and extend scriptschnell-term, the terminal workspace this agent may run in ($SCRIPTSCHNELL_TERM is set inside it). Use when the user wants to change its settings, keybindings, color scheme, sandbox or container behavior, or to write, fix or explain a scriptschnell-term Lua (or Teal) extension, and when a task should go to another coding agent in a new tab or a new worktree (control spawn).
 ---
 
 # Configure scriptschnell-term
@@ -17,7 +17,10 @@ When `$SCRIPTSCHNELL_TERM` is set, you run in one of the app's terminals. When
 `$SCRIPTSCHNELL_TERM_SOCKET` is set too, this terminal reaches the app's control socket:
 `sh ~/.local/share/cmdterm/control help` lists, reads and changes the app's extensions,
 also from a sandbox or another machine when the `agent_control` setting allows it (see
-"Changing extensions through the app" below).
+"Changing extensions through the app" below). It also starts other coding agents for
+you: `control spawn codex --prompt 'TASK'` opens one in a new tab of your worktree, and
+`control spawn --new-worktree feature/x claude --prompt 'TASK'` in a new worktree with a
+checkout of its own (see "Handing tasks to other agents" below).
 When a command fails because of the sandbox, read the `scriptschnell-term-sandbox` skill:
 it shows how to find what the sandbox blocks and how to suggest a settings change.
 
@@ -142,23 +145,36 @@ sh $control push hello ./hello        # upload it, wait for the user, print the 
   permissions need the user's grant on the Extensions page; say which ones and why.
 - The API behind the client is in `{docs}/CONFIGURATION.md`, section Control socket.
 
-## Starting work in a new worktree
+## Handing tasks to other agents
 
-`sh $control worktree feature/x claude` asks the user to create a worktree for
-`feature/x` in your project, next to the main one, and to start Claude Code in it
-(`codex`, `opencode`, `pi`, `copilot`, `qwen`, `gemini`, `kimi`, `vibe`, `agy` work too,
-several at once). An existing branch is checked out; a missing one is created at the
-main worktree's revision, or at `--from REV`. The user may have allowed these asks for
-the session or the project, and then the worktree opens without a question.
+`control spawn` starts another coding agent in a new tab, with a first prompt, after the
+user allows it. Pick where it works:
+
+- Without options it opens next to you, in a new tab of your worktree. It sees your
+  uncommitted changes and edits the same files, so give it work that does not touch
+  yours: a review, a question about the code, tests in another directory.
+- `--new-worktree BRANCH` first creates a worktree for `BRANCH` in your project, next to
+  the main one, so the agent works on a checkout of its own. Use this for a separate
+  feature or fix that runs in parallel to yours and ends in its own commits.
 
 ```sh
-sh $control worktree fix/412 --from origin/main claude     # new branch from a remote branch
-sh $control worktree --detach --from v2.1 --name v2.1-bisect codex   # no branch
-sh $control agents --worktree feature/x codex              # an existing worktree
-sh $control agents codex                                   # your current worktree
-sh $control worktree fix/9 --project api claude            # a worktree in another project
-sh $control agents --project api codex                     # the worktree it shows
+sh $control spawn codex --prompt 'review the diff of this worktree'           # new tab here
+sh $control spawn --new-worktree fix/412 claude --prompt 'fix issue 412'      # new worktree
+sh $control spawn --new-worktree fix/9 --from origin/main claude              # branch from a remote branch
+sh $control spawn --detach --from v2.1 --name v2.1-bisect codex               # no branch
+sh $control spawn --worktree feature/x codex                                  # an existing worktree
+sh $control spawn --project api --new-worktree fix/9 claude                   # another project
 ```
+
+AGENT is `claude`, `codex`, `opencode`, `pi`, `copilot`, `qwen`, `gemini`, `kimi`,
+`vibe`, `agy` or an agent an extension registered; several start at once. An existing
+branch is checked out; a missing one is created at the main worktree's revision, or at
+`--from REV`. The user may have allowed these asks for the session or the project, and
+then the agents start without a question. `control worktree BRANCH AGENT...` and
+`control agents AGENT...` are the older names of both forms and still work.
+
+Spawned agents whose integration the user installed join the agent list. Find them with `control who` and send them
+follow-ups with `control send ID TEXT` (see "Working next to other agents").
 
 - In git, REV is any commit-ish. In Mercurial a new branch is a bookmark, a detached
   worktree has no active bookmark, and REV may be a revset, of which the first match
@@ -173,9 +189,9 @@ sh $control agents --project api codex                     # the worktree it sho
 - `--name` names the directory, `<repo>-NAME`; it defaults to the branch.
 
 All of them wait for the user's answer and print the worktree's path. The app switches
-the user's view to that worktree. `--prompt 'the task'` before the agents gives each of
-them that first prompt, in its arguments or typed once it is ready; `--paste` always
-types it. AGENT may also name an agent an extension registered. For other arguments
+the user's view to that worktree. `--prompt 'the task'` gives each agent that first
+prompt, in its arguments or typed once it is ready; `--paste` always types it. Without a
+prompt the agent waits for the user or for your `control send`. For other arguments
 post the JSON yourself:
 `{"branch": "feature/x", "from": "main", "agents": [{"agent": "claude", "args": [...]}]}`
 to `/v1/worktrees` (see `CONFIGURATION.md`).

@@ -76,9 +76,10 @@ The agent integrations install a helper CLI at `~/.local/share/cmdterm/control` 
 - `control allow-host pypi.org 'pip needs it'`: suggests a settings change for your
   approval.
 - `control push NAME DIR`: stages and proposes a Lua extension update.
-- `control worktree feature/x --prompt 'fix the test' claude`: requests a new worktree
-  with one or more agents started in it (`control agents --worktree ...` launches into an
-  existing worktree, `--project NAME` into another project).
+- `control spawn codex --prompt 'review this'`: starts another agent in a new tab of
+  the same worktree. `control spawn --new-worktree feature/x --prompt 'fix the test'
+  claude` creates a worktree for the branch first, so the agent gets a checkout of its
+  own. `--worktree ...` picks an existing worktree, `--project NAME` another project.
 - `control expose PORT`: exposes a port from a Linux sandbox to `127.0.0.1`.
 - `control expose-host HOST_PORT [PORT]`: the reverse, forwards a host port on
   `127.0.0.1` into the Linux sandbox, reachable there on its own `localhost`.
