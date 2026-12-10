@@ -543,6 +543,11 @@ impl SessionStatus {
     pub fn exited(&self) -> bool {
         self.0.exit.load(Ordering::Acquire) != EXIT_NONE
     }
+
+    /// As [`TerminalSession::agent_session`].
+    pub fn agent_session(&self) -> String {
+        self.0.attention.agent_session()
+    }
 }
 
 /// Types into a session from any thread. It keeps the session's model

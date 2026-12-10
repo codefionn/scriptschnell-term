@@ -200,7 +200,7 @@ within minutes; a review comment without a push can take up to 30 minutes.
 
 Other agents may work in the app's other terminals, in this worktree or elsewhere. The
 Claude Code and Codex hooks put you on the app's list at session start and tell you your
-id; others join with `sh $control join --agent NAME --note TEXT`.
+id, and the app joins any agent whose hooks named its session; others join with `sh $control join --agent NAME --note TEXT`.
 
 ```sh
 sh $control who --project          # who works where, busy or idle, notes, locks

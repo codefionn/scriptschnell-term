@@ -331,6 +331,15 @@ case $state in
   stop) hook=stop state=done message= ;;
   end) hook=end state=clear message= ;;
 esac
+# The session that ends, so its end leaves alone a session that started
+# since, as Claude Code's /clear does before this hook ran.
+session=
+if [ "$hook" = end ]; then
+  json=
+  [ -t 0 ] || json=$(cat)
+  session=$(field session_id)
+  [ -n "$session" ] || session=$(field sessionId)
+fi
 if [ "$message" = - ]; then
   json=$(cat)
   message=$(field message)
@@ -346,7 +355,7 @@ after() {
   [ -n "$hook" ] && reach || exit 0
   case $hook in
     stop) sh "$control" hook-stop 2>/dev/null ;;
-    end) sh "$control" leave >/dev/null 2>&1 ;;
+    end) sh "$control" hook-leave "$session" >/dev/null 2>&1 ;;
     *) sh "$control" hook-deliver "$hook" "$shape" 2>/dev/null ;;
   esac
   exit 0
@@ -434,7 +443,8 @@ Agents of all the app's terminals (none of these asks the user):
   join [--agent NAME] [--id ID] [--note TEXT]
                         put this terminal's agent on the app's list; ID is
                         your own id next to the one the app gives, such as
-                        a session id (the hooks join on their own)
+                        a session id (the hooks join on their own, and the
+                        app joins an agent whose hooks named its session)
   note TEXT             tell the others what you work on
   id ID                 set your own id
   whoami                your entry, as JSON
@@ -705,6 +715,12 @@ case $command in
     case $1 in *[!A-Za-z0-9]*|'') fail "bad event $1" ;; esac
     case ${2:-} in *[!a-z]*) fail "bad shape $2" ;; esac
     max_time=5 call GET "/messages?format=hook&event=$1&shape=${2:-}"
+    ;;
+  hook-leave)
+    # Used by the end hooks: leave unless the agent joined since with
+    # another session than SESSION.
+    case ${1:-} in *[!A-Za-z0-9._-]*) set -- ;; esac
+    max_time=5 call DELETE "/agents/self${1:+?session=$1}"
     ;;
   hook-stop)
     case ${1:-} in *[!a-z]*) fail "bad shape $1" ;; esac

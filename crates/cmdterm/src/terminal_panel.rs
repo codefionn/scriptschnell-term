@@ -503,7 +503,7 @@ impl TerminalPanel {
                 if next.is_none()
                     && let Some(control) = &self.control
                 {
-                    control.leave();
+                    control.leave(current.as_ref().and_then(|a| a.session.as_deref()));
                 }
                 *current = next;
                 changed = true;

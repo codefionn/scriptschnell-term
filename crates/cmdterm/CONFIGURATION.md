@@ -1635,7 +1635,11 @@ you. Each terminal with a token gets an id from its worktree's directory name, s
 Antigravity CLI integrations, the session-start hook puts the agent
 on the app's list under that id, with the harness's session id as its own id next to it,
 and tells the agent its id. Cursor runs Claude Code's hooks too and joins as `cursor`.
-Other agents (pi, opencode, Mistral Vibe, a shell script) join with
+When that join never arrives, say because the hook timed out, the app joins the agent
+itself: any terminal whose hooks named an agent session in `cmdterm_session` is put on
+the list with the next request any terminal makes to the socket. Mistral Vibe's
+integration names its session this way, so Vibe joins too. A session that left the list
+stays off until another one starts. Other agents (pi, opencode, a shell script) join with
 `control join --agent NAME --id ID --note TEXT`. `control who` lists the agents of every
 project with their harness, note, project, worktree, machine, whether they are busy, idle
 or wait for you (from the same hook state the rail shows), when they last used the socket
@@ -1714,7 +1718,7 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `GET /agents` | The agents, as a list of `id`, `aux_id`, `agent`, `note`, `joined`, `you`, `state` (`busy`, `idle`, `input`, `permission`, `exited` or `unknown`), `active`, `message`, `project`, `worktree`, `machine`, `environment`, `seen_secs`, `inbox`, `holds`, `waits` and `capabilities` (what the agent can do: `state`, `session`, `resume`, `messages`, `prompt`, `paste`). `?scope=worktree`, `project` or `all` (default), `&worktree=PATH` or `&project=NAME` for another one, `&format=text` for lines. Lists the agents that joined and terminals whose hooks report a state |
 | `GET /agents/self` | This terminal's entry |
 | `PUT /agents/self` | Body `{"agent": "claude", "id": "SESSION", "note": "..."}`, each optional: join the list or change what it shows. An extension agent without `messages` in its `supports` is refused. `?format=id` returns only the given id |
-| `DELETE /agents/self` | Leave the list; the inbox goes with it |
+| `DELETE /agents/self` | Leave the list; the inbox goes with it. `?session=ID`, as the session end hooks send it, leaves only when the agent joined with that id or none, so the end of an old session cannot take a newer one off the list |
 | `POST /messages` | Body `{"to": ID, "text": "..."}` or `{"scope": "worktree", "text": "..."}` (`project`, `all`; `worktree` or `project` may name another one), with `"untrusted": "..."` for relayed content. Returns `{"to": [ids]}`, 404 for an unknown agent, 409 for one that has not joined |
 | `GET /messages` | The inbox, marked read. `?peek=1` leaves it, `wait=SECONDS` (up to 7200) waits for the first message, `format=text`, `hook&event=EVENT` (hook JSON with the messages as `additionalContext`; `shape=flat` puts it at the top level, `shape=text` sends plain text) or `stop` (a Stop hook's block while messages wait). 410 when this terminal's agent has not joined |
 | `GET /locks` | Every lock with its machine, capacity, holders and those waiting, each with its `estimate` and the memory its processes hold (`used`) where known; `?format=text` for lines |

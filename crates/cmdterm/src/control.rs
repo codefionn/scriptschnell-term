@@ -543,10 +543,11 @@ impl Control {
         self.lock().bus.set_pid(token, pid);
     }
 
-    /// Takes `token`'s agent off the agent list, as `DELETE /v1/agents/self`.
-    pub fn leave(&self, token: &str) {
+    /// Takes `token`'s agent off the agent list, as `DELETE /v1/agents/self`
+    /// does; `session` is the id of the agent session that ended.
+    pub fn leave(&self, token: &str, session: Option<&str>) {
         let mut state = self.lock();
-        if state.bus.leave(token) {
+        if state.bus.leave(token, session) {
             drop(state);
             self.bus_changed.notify_all();
         }
@@ -1039,7 +1040,11 @@ impl Control {
         let Some(terminal) = terminal else {
             return Response::error(401, "unknown token");
         };
-        self.lock().bus.touch(token);
+        {
+            let mut state = self.lock();
+            state.bus.touch(token);
+            state.bus.adopt();
+        }
         let path = request.path.split('?').next().unwrap_or("");
         let parts: Vec<String> = path
             .trim_start_matches('/')
@@ -1490,7 +1495,8 @@ impl Control {
                 }
             }
             "DELETE" => {
-                let left = state.bus.leave(token);
+                let session = request.query("session");
+                let left = state.bus.leave(token, session.as_deref());
                 drop(state);
                 self.bus_changed.notify_all();
                 return Response::json(200, &json!({ "left": left }));
@@ -2473,9 +2479,10 @@ impl Registration {
         self.control.set_pid(&self.token, pid);
     }
 
-    /// Takes this terminal's agent off the agent list.
-    pub fn leave(&self) {
-        self.control.leave(&self.token);
+    /// Takes this terminal's agent off the agent list, unless it joined
+    /// since with another session than `session`, the one that ended.
+    pub fn leave(&self, session: Option<&str>) {
+        self.control.leave(&self.token, session);
     }
 }
 

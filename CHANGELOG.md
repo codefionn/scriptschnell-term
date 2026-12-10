@@ -45,6 +45,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Agents whose hooks named their session join the agent list even when their own join
+  never arrived, such as after a session start hook timed out. Messages to such an agent
+  used to fail with "has not joined". Mistral Vibe joins this way too. The end of an old
+  session, as after Claude Code's `/clear`, no longer takes the new session off the list.
+
 - An agent that crashes no longer closes its pane. When a terminal's agent exits with a
   code other than 0, or a signal ends the shell it runs in, while its session is open,
   the app starts the terminal again in the same pane on that session and tells the

@@ -67,6 +67,9 @@ pub(super) struct Peer {
     seen: Instant,
     /// What the agent in it told about itself, once it joined.
     member: Option<Member>,
+    /// The session key ([`session_key`]) of the agent session that left the
+    /// list last, which [`Bus::adopt`] does not join again.
+    left: Option<String>,
 }
 
 impl Peer {
@@ -327,6 +330,7 @@ impl Bus {
                 pid: None,
                 seen: Instant::now(),
                 member: None,
+                left: None,
             },
         );
     }
@@ -490,9 +494,70 @@ impl Bus {
         Ok(())
     }
 
-    /// Takes `token`'s agent off the list, with its inbox.
-    pub fn leave(&mut self, token: &str) -> bool {
-        (self.peers.get_mut(token)).is_some_and(|peer| peer.member.take().is_some())
+    /// Takes `token`'s agent off the list, with its inbox. `session` is
+    /// the id of the session that ended, from a session end hook: when the
+    /// agent joined since with another session id, as after Claude Code's
+    /// `/clear` whose end hook can finish after the new session's start
+    /// hook, it stays.
+    pub fn leave(&mut self, token: &str, session: Option<&str>) -> bool {
+        let Some(peer) = self.peers.get_mut(token) else {
+            return false;
+        };
+        let session = session.filter(|id| !id.is_empty());
+        if let (Some(id), Some(member)) = (session, &peer.member)
+            && !member.aux.is_empty()
+            && member.aux != id
+        {
+            return false;
+        }
+        let joined_as = (peer.member.as_ref()).map_or("", |m| m.aux.as_str());
+        let current = (peer.status.as_ref()).map(SessionStatus::agent_session);
+        peer.left = Some(match session {
+            Some(id) => id.to_owned(),
+            None if !joined_as.is_empty() => joined_as.to_owned(),
+            None => session_key(current.as_deref().unwrap_or_default()).to_owned(),
+        });
+        peer.member.take().is_some()
+    }
+
+    /// Joins the agent of every terminal whose hooks named an agent session
+    /// in `cmdterm_session` but that is not on the list: its session start
+    /// hook's join timed out or failed, raced a session end, or its harness
+    /// has no hook that joins, such as Mistral Vibe. A session that left
+    /// stays off until another one starts. Agents an extension registered
+    /// without `messages` are refused as in [`Bus::join`].
+    pub fn adopt(&mut self) {
+        self.adopt_sessions(|peer| {
+            (peer.status.as_ref())
+                .filter(|status| !status.exited())
+                .map(SessionStatus::agent_session)
+                .unwrap_or_default()
+        });
+    }
+
+    fn adopt_sessions(&mut self, session_of: impl Fn(&Peer) -> String) {
+        let orphans: Vec<(String, String)> = (self.peers.iter())
+            .filter(|(_, peer)| peer.member.is_none())
+            .filter_map(|(token, peer)| {
+                let session = session_of(peer);
+                let new =
+                    !session.is_empty() && peer.left.as_deref() != Some(session_key(&session));
+                new.then(|| (token.clone(), session))
+            })
+            .collect();
+        for (token, session) in orphans {
+            let (agent, aux) = session.split_once(':').unwrap_or((&session, ""));
+            let join = |aux: Option<&str>| Join {
+                agent: Some(agent.to_owned()),
+                aux: aux.filter(|aux| !aux.is_empty()).map(str::to_owned),
+                note: None,
+            };
+            // Another terminal may hold the session id still, as a resumed
+            // session's old one does; then it joins with the given id only.
+            if self.join(&token, join(Some(aux))).is_err() {
+                let _ = self.join(&token, join(None));
+            }
+        }
     }
 
     /// The peers in `scope`, as `GET /v1/agents` lists them: those that
@@ -1056,6 +1121,15 @@ fn state_name(state: Attention) -> &'static str {
     }
 }
 
+/// What tells one agent session from another in a `cmdterm_session` value
+/// such as `claude:SESSION-ID`: the id, or the whole value without one.
+fn session_key(value: &str) -> &str {
+    match value.split_once(':') {
+        Some((_, id)) if !id.is_empty() => id,
+        _ => value,
+    }
+}
+
 /// The number at the end of a given id, so lists keep the order of joining.
 fn peer_number(id: &str) -> u64 {
     (id.rsplit('-').next())
@@ -1329,8 +1403,62 @@ mod tests {
                 .0,
             404
         );
-        assert!(bus.leave("b"));
+        assert!(bus.leave("b", None));
         assert_eq!(reached(&mut bus, Scope::All), ["app-feature-3", "other-4"]);
+    }
+
+    #[test]
+    fn agents_whose_hooks_named_a_session_join_without_their_own_join() {
+        let mut bus = Bus::default();
+        bus.add("a", terminal(Some(1), "/src/app"));
+        bus.add("b", terminal(Some(1), "/src/app"));
+        bus.add("c", terminal(Some(1), "/src/app"));
+        let sessions = std::cell::RefCell::new(HashMap::from([
+            ("app-1", "claude:s-1".to_owned()),
+            ("app-2", "vibe".to_owned()),
+            ("app-3", String::new()),
+        ]));
+        let adopt = |bus: &mut Bus| {
+            bus.adopt_sessions(|peer| sessions.borrow()[peer.id.as_str()].clone());
+        };
+        adopt(&mut bus);
+        assert!(bus.joined("a") && bus.joined("b") && !bus.joined("c"));
+        let entry = bus.describe(bus.peer("a").unwrap(), false);
+        assert_eq!(
+            (entry["agent"].as_str(), entry["aux_id"].as_str()),
+            (Some("claude"), Some("s-1"))
+        );
+        assert_eq!(
+            bus.send("c", &Scope::Agent("s-1".into()), "x".into(), None),
+            Ok(vec!["app-1".to_owned()])
+        );
+
+        // The end hook of an older session leaves the newer one on the list,
+        // as when `/clear` starts a new session before the old one's end hook
+        // ran; the session that ended is not joined again.
+        assert!(!bus.leave("a", Some("s-0")));
+        assert!(bus.leave("a", Some("s-1")));
+        adopt(&mut bus);
+        assert!(!bus.joined("a"));
+        sessions
+            .borrow_mut()
+            .insert("app-1", "claude:s-2".to_owned());
+        adopt(&mut bus);
+        assert!(bus.joined("a"));
+
+        // Leaving by hand keeps the current session off the list.
+        assert!(bus.leave("a", None));
+        adopt(&mut bus);
+        assert!(!bus.joined("a"));
+
+        // A session id another agent goes by joins with the given id only.
+        sessions
+            .borrow_mut()
+            .insert("app-3", "claude:app-2".to_owned());
+        adopt(&mut bus);
+        assert!(bus.joined("c"));
+        let entry = bus.describe(bus.peer("c").unwrap(), false);
+        assert_eq!(entry["aux_id"].as_str(), Some(""));
     }
 
     #[test]
