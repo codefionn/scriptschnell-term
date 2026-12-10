@@ -995,6 +995,9 @@ pub struct Strings {
     /// A terminal's program exited with an error right after it started:
     /// its exit code (`None` for a signal) and its last line of output.
     pub terminal_failed_start: fn(Option<i32>, &str) -> String,
+    /// An agent that ran as the terminal's program ended with an error and
+    /// started again on its session: the agent and its exit code.
+    pub agent_restarted: fn(&str, Option<i32>) -> String,
     pub paste_image_failed: fn(&str) -> String,
     // Worktree runtimes: devcontainer, sandbox, host.
     pub run_on_host: &'static str,
@@ -2667,6 +2670,10 @@ pub static EN: Strings = Strings {
         )
     },
     sandbox_claude_without_bash: "Claude Code cannot start programs in the Windows sandbox: its hooks, shell commands and tools fail with \"operation not permitted\". Run it on the host or in a devcontainer instead.",
+    agent_restarted: |agent, code| {
+        let status = code.map_or_else(|| "signal".to_owned(), |code| format!("code {code}"));
+        format!("{agent} ended unexpectedly ({status}) and resumed its session")
+    },
     terminal_failed_start: |code, output| {
         let status = code.map_or_else(|| "signal".to_owned(), |code| format!("code {code}"));
         if output.is_empty() {
@@ -4175,6 +4182,10 @@ pub static DE: Strings = Strings {
         )
     },
     sandbox_claude_without_bash: "Claude Code kann in der Windows-Sandbox keine Programme starten: Seine Hooks, Shell-Befehle und Werkzeuge schlagen mit \"operation not permitted\" fehl. Starte es stattdessen auf dem Host oder in einem Devcontainer.",
+    agent_restarted: |agent, code| {
+        let status = code.map_or_else(|| "Signal".to_owned(), |code| format!("Code {code}"));
+        format!("{agent} wurde unerwartet beendet ({status}) und setzt seine Sitzung fort")
+    },
     terminal_failed_start: |code, output| {
         let status = code.map_or_else(|| "Signal".to_owned(), |code| format!("Code {code}"));
         if output.is_empty() {

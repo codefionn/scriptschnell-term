@@ -151,6 +151,18 @@ impl LivePanel {
     }
 }
 
+/// A terminal whose agent crashed, see [`TerminalPanel::crashed_agent`],
+/// which [`Inner::restart_crashed`] starts again.
+struct Crashed {
+    project: u64,
+    path: PathBuf,
+    id: u64,
+    code: Option<i32>,
+    spec: PanelSpec,
+    /// The remote session the terminal ran in, and where.
+    remote: Option<(Environment, String)>,
+}
+
 /// Panel id no panel has. The only pane of a worktree without panels shows it.
 const NO_PANEL: u64 = 0;
 
@@ -394,6 +406,22 @@ impl LiveWorktree {
         self.tabs
             .iter()
             .position(|tab| tab.layout.position(id).is_some())
+    }
+
+    /// Puts `panel` with id `new` where panel `old` was, in its pane of
+    /// its tab. False if no panel has `old`.
+    fn replace_panel(&mut self, old: u64, new: u64, panel: LivePanel) -> bool {
+        let Some(index) = self.index_of(old) else {
+            return false;
+        };
+        self.panels[index] = (new, panel);
+        for tab in &mut self.tabs {
+            let swap = &mut |id| Some(if id == old { new } else { id });
+            if let Some(layout) = tab.layout.filter_map(swap) {
+                tab.layout = layout;
+            }
+        }
+        true
     }
 
     /// Removes panel `id` and its pane; the sibling takes the space and a tab
@@ -4571,6 +4599,7 @@ impl Workspace {
     fn poll_exits(&self) {
         let mut exited = Vec::new();
         let mut failed = Vec::new();
+        let mut crashed = Vec::new();
         {
             let mut inner = self.0.borrow_mut();
             let titles_changed = inner.active_live().is_some_and(|live| {
@@ -4635,15 +4664,29 @@ impl Workspace {
                 inner.push_error("clipboard", text);
             }
             let inner = &*inner;
-            for live in inner.live.values().flat_map(HashMap::values) {
-                for (id, panel) in &live.panels {
-                    if let LivePanel::Terminal(terminal) = panel
-                        && let Some(code) = terminal.session.exit_code()
-                    {
+            for (project, worktrees) in &inner.live {
+                for (path, live) in worktrees {
+                    for (id, panel) in &live.panels {
+                        let LivePanel::Terminal(terminal) = panel else {
+                            continue;
+                        };
+                        let Some(code) = terminal.session.exit_code() else {
+                            continue;
+                        };
                         exited.push((*id, code));
                         if code != Some(0) && terminal.started.elapsed() < FAILED_START {
                             let output = terminal.last_line().unwrap_or_default();
                             failed.push((inner.tr.terminal_failed_start)(code, &output));
+                        } else if terminal.crashed_agent(code) {
+                            crashed.push(Crashed {
+                                project: *project,
+                                path: path.clone(),
+                                id: *id,
+                                code,
+                                spec: panel.spec(),
+                                remote: (terminal.remote_env.clone())
+                                    .zip(terminal.remote_session.clone()),
+                            });
                         }
                     }
                 }
@@ -4653,7 +4696,8 @@ impl Workspace {
             return;
         }
         // A terminal whose program exited closes its pane, in whichever
-        // worktree it runs. Removing it first announces each exit once.
+        // worktree it runs. Removing it first announces each exit once. An
+        // agent that crashed starts again in its pane instead.
         {
             let mut inner = self.0.borrow_mut();
             let active = inner.active_key();
@@ -4662,13 +4706,19 @@ impl Workspace {
                 for (path, live) in worktrees {
                     let mut removed = false;
                     for (id, _) in &exited {
-                        removed |= live.remove_panel(*id);
+                        if crashed.iter().all(|crashed| crashed.id != *id) {
+                            removed |= live.remove_panel(*id);
+                        }
                     }
                     shown |= removed
                         && active
                             .as_ref()
                             .is_some_and(|(p, w)| p == project && w == path);
                 }
+            }
+            for crashed in crashed {
+                shown |= active.as_ref() == Some(&(crashed.project, crashed.path.clone()));
+                inner.restart_crashed(crashed);
             }
             inner.dirty.tabs = true;
             inner.dirty.sidebar = true;
@@ -5707,6 +5757,59 @@ impl Inner {
             .worktree(path)
             .map_or(&[][..], |config| &config.env_vars);
         crate::project_env::merge_env_vars(project_vars, worktree_vars)
+    }
+
+    /// Starts the terminal of an agent that crashed again in its pane, on
+    /// the agent's session; [`Self::open_panel`] tells the agent to go on
+    /// when it was in the middle of a turn. A terminal that fails to start
+    /// closes.
+    fn restart_crashed(&mut self, crashed: Crashed) {
+        let Crashed {
+            project,
+            path,
+            id,
+            code,
+            mut spec,
+            remote,
+        } = crashed;
+        // The remote session ended with the agent, or only its client did:
+        // end it, so the agent never runs twice, and start a new one.
+        if let Some((env, name)) = remote {
+            let _ = std::thread::Builder::new()
+                .name("end-session".into())
+                .spawn(move || {
+                    let _ = env.end_session(&name);
+                });
+            if let PanelSpec::Terminal {
+                session, control, ..
+            } = &mut spec
+            {
+                *session = None;
+                *control = None;
+            }
+        }
+        let agent = match &spec {
+            PanelSpec::Terminal {
+                agent: Some(agent), ..
+            } => agent.agent.clone(),
+            _ => String::new(),
+        };
+        let env = self.terminal_env(project, &path);
+        let vars = self.worktree_env_vars(project, &path);
+        let panel = self.open_panel(&env, &path, &spec, &vars);
+        let Some(live) = (self.live.get_mut(&project)).and_then(|live| live.get_mut(&path)) else {
+            return;
+        };
+        let Some((new, panel)) = panel else {
+            live.remove_panel(id);
+            return;
+        };
+        if let LivePanel::Terminal(terminal) = &panel {
+            terminal.restarted.set(true);
+        }
+        live.replace_panel(id, new, panel);
+        let text = (self.tr.agent_restarted)(&agent, code);
+        self.push_warning("terminal", text);
     }
 
     /// Starts the saved panels of `path` of project `id` from `config`,

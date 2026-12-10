@@ -6,6 +6,23 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Changed
+
+- Every terminal's systemd scope holds at most 80% of the memory and a quarter of the
+  swap, and with systemd 253 or later keeps running when an OOM killer ends one of its
+  processes. A build that eats the memory is now killed inside its terminal instead of
+  systemd-oomd killing the whole terminal, agent included, once swap ran full.
+- The prompt the app types into a resumed agent that was working now says the session
+  stopped because the app closed or the agent ended unexpectedly.
+
+### Fixed
+
+- An agent that crashes no longer closes its pane. When a terminal's agent exits with a
+  code other than 0, or a signal ends the shell it runs in, while its session is open,
+  the app starts the terminal again in the same pane on that session and tells the
+  agent to continue when it was in the middle of a turn. A second crash within a minute
+  closes the pane.
+
 ## [0.1.6] - 2026-12-09
 
 ### Added

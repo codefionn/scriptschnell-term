@@ -18,6 +18,13 @@
 //! (`AllowedCPUs`), so the app can keep terminals the user does not watch
 //! on the efficiency cores and a specific performance core free.
 //!
+//! A scope also holds at most 80% of the memory and a quarter of the swap
+//! (`MemoryMax`, `MemorySwapMax`), and outlives the processes an OOM
+//! killer ends in it (`OOMPolicy=continue`, systemd 253 and later). Then a
+//! build an agent started that eats the memory is what the kernel kills,
+//! inside the scope, instead of systemd-oomd killing the whole scope with
+//! the agent once swap ran full, and the agent goes on.
+//!
 //! On Windows, job objects do the same without a script (`windows.rs`).
 //! A scriptschnell-term-remote server applies the limit itself to the terminals it
 //! starts ([`CpuLimit::to_spec`]) and answers [`REMOTE_PROGRAM`] for the
@@ -74,8 +81,14 @@ pub const SCRIPT: &str = concat!(
   systemctl --user set-property --runtime app-scriptschnell_term.slice "CPUQuota=$q" >/dev/null 2>&1; then
   SCRIPTSCHNELL_TERM_CPU_SLICE=app-scriptschnell_term.slice; export SCRIPTSCHNELL_TERM_CPU_SLICE
   x=; systemd-run --help 2>/dev/null | grep -q -e --expand-environment && x=--expand-environment=no
+  o=; s=$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')
+  [ "${s:-0}" -ge 253 ] && o=--property=OOMPolicy=continue
+  m=; while read -r k v _; do case $k in
+    MemTotal:) m="$m --property=MemoryMax=$((v * 4 / 5))K" ;;
+    SwapTotal:) m="$m --property=MemorySwapMax=$((v / 4))K" ;;
+  esac; done </proc/meminfo
   exec systemd-run --user --scope --quiet --collect --slice=app-scriptschnell_term.slice \
-    --unit="$u" -p "CPUWeight=$w" -p "IOWeight=$w" $x -- "$@"
+    --unit="$u" -p "CPUWeight=$w" -p "IOWeight=$w" $o $m $x -- "$@"
 fi
 if [ -n "$q" ] && [ "$(uname -s)" = Linux ] && command -v taskset >/dev/null 2>&1; then
   exec taskset -c "$((n - a))-$((n - 1))" "$@"
@@ -841,5 +854,43 @@ mod tests {
         let old = run("  --scope    Run as scope");
         assert!(!old.contains("--expand-environment"), "{old}");
         assert!(old.contains("\n--\nsh\n-c\nl=${l%%@@*}\n"), "{old}");
+    }
+
+    /// A scope holds part of the memory and swap, and from systemd 253 on
+    /// outlives a process an OOM killer ended in it, so a build that eats
+    /// the memory does not take the agent that started it along.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn script_caps_memory_and_keeps_the_scope_after_an_oom_kill() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script("systemd-run", "for a; do printf '%s\\n' \"$a\"; done");
+        let run = |version: &str| {
+            script(
+                "systemctl",
+                &format!("[ \"$1\" = --version ] && echo '{version}'\nexit 0"),
+            );
+            let output = std::process::Command::new("sh")
+                .args(CpuLimit::new("test", Share::ALL, 100).sh_args())
+                .args(["true"])
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let new = run("systemd 262 (262.2-1-arch)");
+        assert!(new.contains("\n--property=OOMPolicy=continue\n"), "{new}");
+        assert!(new.contains("\n--property=MemoryMax="), "{new}");
+        assert!(new.contains("\n--property=MemorySwapMax="), "{new}");
+        let old = run("systemd 252 (252.5-1)");
+        assert!(!old.contains("OOMPolicy"), "{old}");
+        assert!(old.contains("\n--property=MemoryMax="), "{old}");
     }
 }

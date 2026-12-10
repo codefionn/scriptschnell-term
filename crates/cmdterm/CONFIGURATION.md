@@ -1003,6 +1003,12 @@ default is 100), and the default back when it shows. Unlike a nice level, a weig
 go back up without root. `control run` starts its own scopes in the same slice, so its
 `--cpu-quota` applies inside the mode's cap.
 
+A terminal's scope also holds at most 80% of the machine's memory (`MemoryMax`) and a
+quarter of its swap (`MemorySwapMax`). With systemd 253 or later it keeps running when an
+OOM killer ends one of its processes (`OOMPolicy=continue`). So when a build an agent
+started eats the memory, the kernel kills that build inside the scope, and the agent
+goes on; before, systemd-oomd killed the whole scope, agent included, once swap ran full.
+
 Without systemd, Linux pins each new terminal to the mode's cores with `taskset` when it
 starts, so a switch reaches only terminals opened after it, and on this machine the
 nice level goes to the terminal's autogroup (`/proc/PID/autogroup`). In a devcontainer
@@ -1252,6 +1258,13 @@ and its screen has been still for a second. Codex and Antigravity CLI run their
 session-start hook only when a turn starts, so they get the prompt once their screen has
 been still for a second and a half. An agent whose hooks report nothing within a minute
 gets no prompt.
+An agent that crashes does not close its pane. When the terminal runs the agent itself and
+it exits with a code other than 0, or a signal ends the shell the agent runs in, while
+its session is open (its hooks reported no end), the app starts the terminal again in the
+same pane on that session, as on the next start: resumed, with the prompt to continue
+when it was in the middle of a turn, and a notice in the status bar. A session on a remote
+machine or a local VM ends and a new one starts. An agent that crashes again within a
+minute of such a restart closes its pane.
 The Codex integration sets `daemon_auto_start = false` under `[features]` in
 `~/.codex/config.toml`, marked with a `# scriptschnell-term` comment, unless the file
 sets it already. By default Codex moves sessions into a shared background server, and

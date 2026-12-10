@@ -3416,7 +3416,7 @@ if [ -n \"$b\" ] && b=$(command -v bash); then SHELL=$b; export SHELL; fi; \
 exec \"$@\"";
 
 /// What the app types into an agent it resumed in the middle of a turn.
-pub const CONTINUE_PROMPT: &str = "scriptschnell-term was closed while you were working on this session. Continue where you left off.";
+pub const CONTINUE_PROMPT: &str = "This session stopped while you were working on it: scriptschnell-term closed, or the agent ended unexpectedly. Continue where you left off.";
 
 /// Resumes an agent in a new terminal, off the UI thread. `line` is typed
 /// into the shell once it drew its prompt. With `carry_on`, the agent gets

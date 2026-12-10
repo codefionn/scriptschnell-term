@@ -36,6 +36,9 @@ pub const TERMINAL_NAMES: [&str; MAX_PANES] = [
     "Terminal (pane 8)",
 ];
 const WHEEL_LINES: f32 = 3.0;
+/// A restarted agent that ends with an error this soon after its restart
+/// is not started again, see [`TerminalPanel::crashed_agent`].
+const CRASH_AGAIN: Duration = Duration::from_secs(60);
 /// Presses closer together than this, in time and in logical pixels, count
 /// as a double or triple click. The same values as SchnellUI's text inputs.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -162,6 +165,9 @@ pub struct TerminalPanel {
     pub cwd: Option<std::path::PathBuf>,
     /// When the program started, to tell a failed start from a later exit.
     pub started: std::time::Instant,
+    /// The app started this terminal again after its agent ended with an
+    /// error, see [`Self::crashed_agent`].
+    pub restarted: Cell<bool>,
     sync: RefCell<GridSync>,
     /// Bumped for UI-only changes (scrollback offset, selection) so the grid
     /// re-patches even though the session did not change.
@@ -243,6 +249,7 @@ impl TerminalPanel {
             command,
             cwd,
             started: std::time::Instant::now(),
+            restarted: Cell::new(false),
             sync: RefCell::new(GridSync::new()),
             view_revision: Cell::new(0),
             selection: Cell::new(None),
@@ -503,8 +510,9 @@ impl TerminalPanel {
             }
         }
         // Until the agent reports in this run, the saved state stands: a
-        // resumed agent has not picked up its turn yet.
-        if self.agent_session_seen.get() == 0 {
+        // resumed agent has not picked up its turn yet. An agent that ended
+        // did not finish its turn either; a restart carries it on.
+        if self.agent_session_seen.get() == 0 || self.session.exit_code().is_some() {
             return changed;
         }
         let working = matches!(
@@ -520,6 +528,35 @@ impl TerminalPanel {
             changed = true;
         }
         changed
+    }
+
+    /// Whether the agent in this terminal ended with exit `code` in the
+    /// middle of its session, so the app starts the terminal again on that
+    /// session: the code is not 0, and the agent named a session it can
+    /// resume and did not end it, as its hooks do on a regular exit. The
+    /// agent is the terminal's program, or runs in its shell, which a
+    /// signal ended.
+    /// A restarted agent that ends again within [`CRASH_AGAIN`] stays
+    /// closed, so an agent that cannot start does not start over and over.
+    /// Cold: runs once when the program exits.
+    pub fn crashed_agent(&self, code: Option<i32>) -> bool {
+        if code == Some(0) || (self.restarted.get() && self.started.elapsed() < CRASH_AGAIN) {
+            return false;
+        }
+        let agent = self.agent_session.borrow();
+        let Some(agent) = agent.as_ref().filter(|agent| agent.session.is_some()) else {
+            return false;
+        };
+        let Some(resume) = crate::agents::resume_command(agent) else {
+            return false;
+        };
+        match &self.command {
+            Some(command) => crate::agents::runs(command, &resume[0]),
+            // A shell that a signal ended, such as systemd-oomd's SIGKILL
+            // for the terminal's scope, took the agent in it along. A shell
+            // that exited on its own was closed.
+            None => code.is_none_or(|code| code > 128),
+        }
     }
 
     pub fn freeze_state(&self) -> Freeze {

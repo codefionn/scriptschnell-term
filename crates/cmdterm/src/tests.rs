@@ -5232,7 +5232,7 @@ fn an_agent_session_in_a_terminal_resumes_after_a_restart() {
         // Resumed without the prompt, which would run again.
         wait_for_text(&ws, &mut app, "args:--resume 3f2a-11:end");
         // It was working when the app stopped, so it is told to go on.
-        wait_for_text(&ws, &mut app, "got:scriptschnell-term was closed");
+        wait_for_text(&ws, &mut app, "got:This session stopped");
         // The resumed session set no title yet. Its tab has the saved one
         // instead of the launch's label.
         let terminal = ws.active_terminal().unwrap();
@@ -5375,7 +5375,7 @@ fn a_saved_agent_session_that_is_gone_opens_a_new_one() {
         crate::fit_grid(&ws, VIEWPORT);
         let mut app = crate::build_app(&ws, VIEWPORT);
         wait_for_text(&ws, &mut app, "args:--resume 3f2a-11:end");
-        wait_for_text(&ws, &mut app, "got:scriptschnell-term was closed");
+        wait_for_text(&ws, &mut app, "got:This session stopped");
     }
     // In a shell, the line typed starts a new session.
     std::fs::remove_file(sessions.join("3f2a-11.jsonl")).unwrap();
@@ -5474,6 +5474,67 @@ fn agents_run_directly_get_bash_as_their_shell() {
     if user != bash.to_str().unwrap() {
         wait_for_text(&ws, &mut app, &format!("shell=[{user}]"));
     }
+}
+
+/// An agent that runs as its terminal's program and crashes in the middle
+/// of a turn starts again in its pane on its session and is told to go
+/// on; one that crashes again soon after closes.
+#[test]
+#[cfg(unix)]
+fn a_crashed_agent_restarts_in_its_pane_and_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    // The first run names its session, works, and crashes after the time
+    // a failed start takes. The resumed run echoes what it reads and
+    // crashes on `exit`.
+    let agent = repo.join("bin/cmdterm-test-agent");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\n\
+         printf '\\033]1337;SetUserVar=cmdterm_session=%s\\007' \"$(printf test-agent:3f2a-11 | base64)\"\n\
+         if [ \"$1\" = --resume ]; then\n\
+           printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf done | base64)\"\n\
+           echo \"agent-up:$*:end\"\n\
+           while read line; do echo \"got:$line\"; [ \"$line\" = exit ] && exit 1; done\n\
+         fi\n\
+         printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf busy | base64)\"\n\
+         sleep 4\n\
+         exit 1\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&agent).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&agent, permissions).unwrap();
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    crate::fit_grid(&ws, VIEWPORT);
+    let first = ws.with_active(|live| live.unwrap().focused_panel().unwrap().0);
+    ws.close_panel(first);
+    ws.open_terminal(Some(vec![agent.to_str().unwrap().into()]), None);
+    let crashing = ws.active_terminal().unwrap();
+    wait_until(|| {
+        ws.poll();
+        (crashing.agent_session.borrow().as_ref()).is_some_and(|agent| agent.working)
+    });
+    let before = panel_ids(&ws);
+    wait_until(|| crashing.session.exit_code().is_some());
+    ws.poll();
+    // Another terminal took its place in the same pane.
+    let after = panel_ids(&ws);
+    assert_eq!(after.len(), before.len());
+    assert_ne!(after, before);
+    let restarted = ws.active_terminal().unwrap();
+    assert!(restarted.restarted.get());
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    wait_for_text(&ws, &mut app, "agent-up:--resume 3f2a-11:end");
+    wait_for_text(&ws, &mut app, "got:This session stopped");
+
+    // A second crash within a minute closes the pane.
+    restarted.session.write_bytes(b"exit\r").unwrap();
+    wait_until(|| restarted.session.exit_code().is_some());
+    ws.poll();
+    assert!(panel_ids(&ws).is_empty());
 }
 
 #[test]
