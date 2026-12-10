@@ -607,7 +607,7 @@ fn worktree_rows(
             })
             .selected_background(inner.scheme.tinted(lane))
             .on_click(move || activate.activate_worktree(id, &path))
-            .context_menu(worktree_menu(ws, tr, snapshot, id, worktree, &branch));
+            .context_menu(worktree_menu(ws, inner, snapshot, id, worktree, &branch));
         row = if attention.wants_user() {
             // A pill in the attention color takes the place of the VCS
             // summary, and the agent's message, which says what it waits
@@ -796,15 +796,17 @@ fn project_menu(ws: &Workspace, inner: &Inner, project: &Project) -> ContextMenu
 /// The context menu of a worktree row: the project's settings, fetch,
 /// pull and push where the repository has remotes, a push to each remote
 /// when there are several, and removing the worktree unless it is the
-/// main one.
+/// main one. A worktree with changes, or one whose removal was refused,
+/// offers a force delete instead, which takes a second pick.
 fn worktree_menu(
     ws: &Workspace,
-    tr: &'static Strings,
+    inner: &Inner,
     snapshot: Option<&Snapshot>,
     id: u64,
     worktree: &Worktree,
     branch: &str,
 ) -> ContextMenu {
+    let tr = inner.tr;
     let mut menu = ContextMenu::new()
         .text_size(13.0)
         .row_height(28.0)
@@ -841,10 +843,18 @@ fn worktree_menu(
     let menu = menu.item(ContextMenuItem::separator());
     let remove = ws.clone();
     let path = worktree.path.clone();
-    menu.item(
+    let item = if inner.remove_needs_force(id, &path) {
+        let label = if inner.force_remove_armed(id, &path) {
+            (tr.force_remove_confirm)(branch)
+        } else {
+            (tr.force_remove_worktree)(branch)
+        };
+        ContextMenuItem::new(label).on_select(move || remove.force_remove_worktree(id, &path))
+    } else {
         ContextMenuItem::new((tr.remove_worktree)(branch))
-            .on_select(move || remove.remove_worktree(id, &path)),
-    )
+            .on_select(move || remove.remove_worktree(id, &path, false))
+    };
+    menu.item(item.danger(true))
 }
 
 /// A menu item that runs `op` in worktree `path` of project `id`.

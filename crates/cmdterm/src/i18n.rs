@@ -717,6 +717,11 @@ pub struct Strings {
     pub switch_to: fn(&str) -> String,
     pub switch_to_worktree: fn(&str, &str) -> String,
     pub remove_worktree: fn(&str) -> String,
+    /// The worktree menu's removal of a worktree with changes, and the
+    /// label and notice once it was picked once.
+    pub force_remove_worktree: fn(&str) -> String,
+    pub force_remove_confirm: fn(&str) -> String,
+    pub force_remove_again: &'static str,
     /// Context menu and palette entries that talk to a repository's
     /// remotes, and the notices of their runs.
     pub vcs_fetch: &'static str,
@@ -2396,6 +2401,9 @@ pub static EN: Strings = Strings {
     switch_to: |name| format!("Switch to {name}"),
     switch_to_worktree: |project, branch| format!("Switch to {project} / {branch}"),
     remove_worktree: |branch| format!("Remove worktree {branch}"),
+    force_remove_worktree: |branch| format!("Force delete worktree {branch}"),
+    force_remove_confirm: |branch| format!("Click again to force delete {branch}"),
+    force_remove_again: "The worktree has modified or untracked files. Choose force delete again to delete them with it",
     vcs_fetch: "Fetch",
     vcs_fetch_project: |project| format!("Fetch {project}"),
     vcs_pull: |branch| format!("Pull {branch}"),
@@ -3927,6 +3935,9 @@ pub static DE: Strings = Strings {
     switch_to: |name| format!("Wechseln zu {name}"),
     switch_to_worktree: |project, branch| format!("Wechseln zu {project} / {branch}"),
     remove_worktree: |branch| format!("Worktree {branch} entfernen"),
+    force_remove_worktree: |branch| format!("Worktree {branch} endgültig löschen"),
+    force_remove_confirm: |branch| format!("Erneut klicken, um {branch} endgültig zu löschen"),
+    force_remove_again: "Der Worktree hat geänderte oder nicht versionierte Dateien. Wähle endgültig löschen noch einmal, um sie mit ihm zu löschen",
     vcs_fetch: "Abrufen",
     vcs_fetch_project: |project| format!("{project} abrufen"),
     vcs_pull: |branch| format!("{branch} pullen"),

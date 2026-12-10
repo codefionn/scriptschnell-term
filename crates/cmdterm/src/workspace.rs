@@ -855,6 +855,12 @@ pub struct Inner {
     pub pending_projects: Vec<String>,
     /// Fetches, pulls and pushes the worker runs, one per worktree at most.
     remote_runs: Vec<RemoteRun>,
+    /// Worktrees, by project, whose removal without force was refused, so
+    /// their context menu offers to force it. Dropped once they are gone.
+    remove_refused: Vec<(u64, PathBuf)>,
+    /// The worktree whose force delete was picked once: the next pick
+    /// deletes it.
+    force_remove_armed: Option<(u64, PathBuf)>,
     /// The ones of `pending_projects` that open as local sessions.
     temporary_inputs: Vec<String>,
     pub ext: ExtensionHost,
@@ -1095,6 +1101,8 @@ impl Workspace {
             notices,
             pending_projects: Vec::new(),
             remote_runs: Vec::new(),
+            remove_refused: Vec::new(),
+            force_remove_armed: None,
             temporary_inputs: Vec::new(),
             ext,
             requests: Vec::new(),
@@ -1749,9 +1757,30 @@ impl Workspace {
         });
     }
 
+    /// Picks the force delete of worktree `path` in project `id`. The
+    /// first pick only arms it and says so; the second removes the worktree
+    /// with its modified and untracked files.
+    pub fn force_remove_worktree(&self, id: u64, path: &Path) {
+        {
+            let mut inner = self.0.borrow_mut();
+            if !inner.force_remove_armed(id, path) {
+                inner.force_remove_armed = Some((id, path.to_path_buf()));
+                inner.dirty.sidebar = true;
+                let text = inner.tr.force_remove_again.to_owned();
+                inner.push_notice(text);
+                return;
+            }
+            inner.force_remove_armed = None;
+            inner.dirty.sidebar = true;
+        }
+        self.remove_worktree(id, path, true);
+    }
+
     /// Removes worktree `path` of project `id` and ends its terminals. A
-    /// project showing it switches to its main worktree first.
-    pub fn remove_worktree(&self, id: u64, path: &Path) {
+    /// project showing it switches to its main worktree first. Without
+    /// `force` a worktree with changes stays, and its menu offers to force
+    /// the removal.
+    pub fn remove_worktree(&self, id: u64, path: &Path, force: bool) {
         let root = {
             let inner = self.0.borrow();
             let Some(project) = inner.state.project(id) else {
@@ -1781,6 +1810,7 @@ impl Workspace {
             project: id,
             repo,
             path: path.to_path_buf(),
+            force,
         });
     }
 
@@ -3557,6 +3587,16 @@ impl Workspace {
             Reply::Snapshot { project, snapshot } => {
                 let mut inner = self.0.borrow_mut();
                 inner.errors.remove(&project);
+                // Forget the force offers of worktrees that are gone.
+                let exists = |p: &Path| snapshot.worktrees.iter().any(|w| w.path == p);
+                inner
+                    .remove_refused
+                    .retain(|(id, p)| *id != project || exists(p));
+                if (inner.force_remove_armed.as_ref())
+                    .is_some_and(|(id, p)| *id == project && !exists(p))
+                {
+                    inner.force_remove_armed = None;
+                }
                 if let Some(state) = inner.state.project_mut(project)
                     && state.forge != snapshot.forge
                 {
@@ -3688,6 +3728,24 @@ impl Workspace {
             Reply::WorktreeAdded { project, path } => {
                 self.activate_worktree(project, &path);
                 self.finish_launches(project, &path);
+            }
+            Reply::RemoveRefused {
+                project,
+                path,
+                message,
+            } => {
+                {
+                    let mut inner = self.0.borrow_mut();
+                    if !inner
+                        .remove_refused
+                        .iter()
+                        .any(|(id, p)| *id == project && *p == path)
+                    {
+                        inner.remove_refused.push((project, path));
+                    }
+                    inner.dirty.sidebar = true;
+                }
+                self.apply_reply(Reply::Error { project, message });
             }
             Reply::RemoteDone {
                 project,
@@ -5289,6 +5347,19 @@ impl Inner {
     }
 
     /// [`Self::push_notice`] for something that works, but not as asked.
+    /// Whether removing worktree `path` of project `id` needs force: its
+    /// status shows changes, or a removal without force was refused.
+    pub fn remove_needs_force(&self, id: u64, path: &Path) -> bool {
+        (self.remove_refused.iter()).any(|(project, p)| *project == id && p == path)
+            || self.snapshots.get(&id).is_some_and(|s| s.work(path).0)
+    }
+
+    /// Whether the force delete of worktree `path` in project `id` was
+    /// picked once, so the next pick deletes it.
+    pub fn force_remove_armed(&self, id: u64, path: &Path) -> bool {
+        (self.force_remove_armed.as_ref()).is_some_and(|(project, p)| *project == id && p == path)
+    }
+
     pub(crate) fn push_warning(&mut self, source: &str, text: String) {
         crate::logs::warn(source, &text);
         self.show_notice(text);

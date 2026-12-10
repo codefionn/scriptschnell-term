@@ -6766,6 +6766,88 @@ fn rail_context_menus_open_project_settings_and_remove_worktrees() {
     assert_eq!(ws.borrow().settings_ui.section, SettingsSection::Project);
 }
 
+/// A worktree with untracked files offers a force delete in its menu,
+/// which deletes it only when picked a second time.
+#[test]
+fn rail_context_menu_force_deletes_a_worktree_with_changes_on_the_second_pick() {
+    use crate::i18n::EN;
+    use schnellui::a11y::Role;
+    use schnellui::a11y::accesskit_reexport::{Action, ActionRequest, TreeId};
+    use schnellui::a11y::to_access_id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    wait_until(|| {
+        ws.poll();
+        !ws.borrow().snapshots.is_empty()
+    });
+    ws.add_worktree("feature/x");
+    let feature = repo.with_file_name("app-feature-x");
+    wait_until(|| {
+        ws.poll();
+        ws.borrow()
+            .snapshots
+            .values()
+            .any(|snapshot| snapshot.worktrees.iter().any(|w| w.path == feature))
+    });
+    let id = ws.borrow().state.active_project.unwrap();
+    std::fs::write(feature.join("scratch.txt"), "not committed").unwrap();
+    // A refused removal leaves the worktree and offers to force it, even
+    // before the status shows the new file.
+    ws.remove_worktree(id, &feature, false);
+    wait_until(|| {
+        ws.poll();
+        ws.borrow().remove_needs_force(id, &feature)
+    });
+    assert!(feature.exists());
+
+    let open_menu = |app: &mut schnellui::App, name: &str| {
+        let row = app.find_widget(Role::Button, Some(name)).unwrap();
+        assert!(app.dispatch_action(&ActionRequest {
+            action: Action::ShowContextMenu,
+            target_tree: TreeId::ROOT,
+            target_node: to_access_id(row),
+            data: None,
+        }));
+        assert!(app.context_menu_is_open());
+    };
+    let remove = (EN.remove_worktree)("feature/x");
+    let force = (EN.force_remove_worktree)("feature/x");
+    let confirm = (EN.force_remove_confirm)("feature/x");
+
+    crate::fit_grid(&ws, VIEWPORT);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    open_menu(&mut app, "feature/x");
+    assert!(app.find_widget(Role::MenuItem, Some(&remove)).is_none());
+    let item = app.find_widget(Role::MenuItem, Some(&force)).unwrap();
+    app.activate_context_menu_item(item).unwrap();
+    assert!(ws.borrow().force_remove_armed(id, &feature));
+    for _ in 0..5 {
+        ws.poll();
+    }
+    assert!(feature.exists());
+
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    open_menu(&mut app, "feature/x");
+    assert!(app.find_widget(Role::MenuItem, Some(&force)).is_none());
+    let item = app.find_widget(Role::MenuItem, Some(&confirm)).unwrap();
+    app.activate_context_menu_item(item).unwrap();
+    wait_until(|| {
+        ws.poll();
+        !feature.exists()
+            && ws.borrow().snapshots[&id]
+                .worktrees
+                .iter()
+                .all(|w| w.path != feature)
+    });
+    assert!(!ws.borrow().remove_needs_force(id, &feature));
+    assert!(!ws.borrow().force_remove_armed(id, &feature));
+}
+
 /// With two remotes, a worktree's menu fetches, pulls, pushes and pushes
 /// to each remote by name; a push reports where it went.
 #[test]

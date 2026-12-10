@@ -1456,7 +1456,7 @@ impl Workspace {
                     self.close_tab(index);
                 }
             }
-            Action::RemoveWorktree { project, path } => self.remove_worktree(project, &path),
+            Action::RemoveWorktree { project, path } => self.remove_worktree(project, &path, false),
             Action::Remote { project, path, op } => self.run_remote(project, &path, op),
             Action::ForgetProject(id) => self.remove_project(id),
             Action::KeepProject(id) => self.keep_project(id),

@@ -34,6 +34,11 @@ All notable changes to scriptschnell-term are in this file. The format is
   reads the machine's memory and swap and every sandboxed terminal's scope every five
   seconds and estimates from the last minute when each runs out. A short machine warns
   every working agent; a short sandbox terminal warns the working agents of that sandbox.
+- A worktree with modified or untracked files, or one whose removal git refused, shows
+  Force delete worktree in its context menu instead of Remove worktree. The first click
+  only arms it and the item then reads Click again to force delete; the second click
+  removes the worktree with its changes. Both removal items are drawn in the attention
+  color.
 
 ### Changed
 

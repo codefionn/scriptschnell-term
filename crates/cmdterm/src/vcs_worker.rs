@@ -95,10 +95,13 @@ pub enum Job {
         path: PathBuf,
         branch: Option<String>,
     },
+    /// Removes worktree `path`; without `force` it refuses one with
+    /// changes, which a [`Reply::RemoveRefused`] reports.
     RemoveWorktree {
         project: u64,
         repo: Repository,
         path: PathBuf,
+        force: bool,
     },
     /// Fetch, pull or push in the worktree `path`, on a thread of its own
     /// so a slow remote does not hold up polling.
@@ -194,6 +197,13 @@ pub enum Reply {
     WorktreeAdded {
         project: u64,
         path: PathBuf,
+    },
+    /// A [`Job::RemoveWorktree`] without force failed, as for a worktree
+    /// with modified or untracked files, so the rail offers to force it.
+    RemoveRefused {
+        project: u64,
+        path: PathBuf,
+        message: String,
     },
     /// A [`Job::Remote`] ended: with the remote a push went to, or with
     /// the line that says why it failed.
@@ -476,14 +486,23 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, wake: Arc<dyn Fn() + Send + 
                 project,
                 repo,
                 path,
+                force,
             }) => {
-                match repo.remove_worktree(&path, false) {
+                match repo.remove_worktree(&path, force) {
                     Ok(()) if cfg!(windows) && repo.env.is_local() => remove_left_dir(&path),
                     Ok(()) => {}
-                    Err(error) => send(Reply::Error {
-                        project,
-                        message: format!("could not remove worktree: {error}"),
-                    }),
+                    Err(error) => {
+                        let message = format!("could not remove worktree: {error}");
+                        send(if force {
+                            Reply::Error { project, message }
+                        } else {
+                            Reply::RemoveRefused {
+                                project,
+                                path,
+                                message,
+                            }
+                        });
+                    }
                 }
                 Some((
                     project,
