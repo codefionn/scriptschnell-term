@@ -902,6 +902,8 @@ pub struct Inner {
     /// Folders chosen in the native folder chooser, sent from its thread
     /// with the input they go into.
     pub picked_folders: (mpsc::Sender<PickedFolder>, mpsc::Receiver<PickedFolder>),
+    /// Why the system did not open a folder, sent from the opening thread.
+    pub open_failures: (mpsc::Sender<String>, mpsc::Receiver<String>),
     pub regions: Regions,
     /// Logical size of the active panel's content area.
     pub panel_size: schnellui::scene::Size,
@@ -1126,6 +1128,7 @@ impl Workspace {
             grid: (80, 24),
             palette: PaletteState::default(),
             picked_folders: mpsc::channel(),
+            open_failures: mpsc::channel(),
             regions: Regions {
                 sidebar: ComponentRef::new(),
                 sidebar_list: ComponentRef::new(),
@@ -3402,6 +3405,7 @@ impl Workspace {
             self.image_jobs_changed();
         }
         self.apply_picked_folder();
+        self.apply_open_failures();
         let tasks = {
             let inner = self.0.borrow();
             inner

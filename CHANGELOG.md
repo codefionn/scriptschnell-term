@@ -39,6 +39,9 @@ All notable changes to scriptschnell-term are in this file. The format is
   only arms it and the item then reads Click again to force delete; the second click
   removes the worktree with its changes. Both removal items are drawn in the attention
   color.
+- The command palette has Open worktree folder in file manager for projects on this
+  machine. It opens Explorer on Windows, Finder on macOS, and the desktop's file manager
+  on Linux.
 
 ### Changed
 
@@ -53,6 +56,10 @@ All notable changes to scriptschnell-term are in this file. The format is
   memory or CPU limits. Memory warnings point to `control run` too.
 - Lock lists and waiting runs show command lines with their secrets removed.
 - A Windows update downloads only the files that changed.
+- Links to forges and from sandbox logins open through SchnellUI's platform opener
+  instead of a program the app starts: the shell on Windows instead of `explorer`, whose
+  exit code said nothing about whether the link opened, and the XDG desktop portal on
+  Linux, with `xdg-open` as the fallback.
 
 ### Fixed
 

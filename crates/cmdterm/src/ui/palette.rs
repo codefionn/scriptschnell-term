@@ -399,6 +399,8 @@ pub enum Action {
     FocusBack,
     /// Hides the rail, or shows it again.
     ToggleSidebar,
+    /// Opens the shown worktree's folder in the system's file manager.
+    OpenFolder,
     /// Changes what the rail names worktrees after.
     WorktreeTitles(WorktreeTitles),
     /// Changes who draws the window's title bar.
@@ -645,8 +647,12 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
     let panels = out.len();
     out.push(plain(tr.new_shell, Action::NewShell));
     out.extend(other_shells(inner));
+    out.push(plain(tr.browse_files, Action::Files));
+    // The file manager shows this machine's folders only.
+    if inner.state.active().is_some_and(|p| p.env.is_local()) {
+        out.push(plain(tr.open_in_file_manager, Action::OpenFolder));
+    }
     out.extend([
-        plain(tr.browse_files, Action::Files),
         plain(tr.explore_open_history, Action::Explore),
         plain(tr.explore_open_review, Action::Review),
         plain(tr.explore_open_change, Action::Change),
@@ -1479,6 +1485,7 @@ impl Workspace {
             Action::FocusTabs => self.focus_tabs(),
             Action::FocusBack => self.focus_chrome_back(),
             Action::ToggleSidebar => self.toggle_sidebar(),
+            Action::OpenFolder => self.open_worktree_folder(),
             Action::WorktreeTitles(titles) => self.set_worktree_titles(titles),
             Action::WindowFrame(frame) => self.set_window_frame(frame),
             Action::CpuMode(place, mode) => self.set_cpu_mode(place, mode),
@@ -1542,6 +1549,43 @@ impl Workspace {
         });
         if !shown {
             self.notify(self.tr().no_folder_chooser);
+        }
+    }
+
+    /// Opens the shown worktree's folder in the system's file manager, on
+    /// a thread, as the system may ask which program to use. A failure
+    /// shows as a notice on the next poll.
+    pub(crate) fn open_worktree_folder(&self) {
+        let (folder, sender, wake) = {
+            let inner = self.borrow();
+            let Some(project) = inner.state.active().filter(|p| p.env.is_local()) else {
+                return;
+            };
+            let folder = project.current_worktree().to_path_buf();
+            (folder, inner.open_failures.0.clone(), self.redraw_handle())
+        };
+        let tr = self.tr();
+        let _ = std::thread::Builder::new()
+            .name("open-folder".into())
+            .spawn(move || {
+                let Err(error) = schnellui::platform::open_path(&folder) else {
+                    return;
+                };
+                let text = (tr.open_folder_failed)(&folder.to_string_lossy(), &error.to_string());
+                if sender.send(text).is_ok()
+                    && let Some(signal) = wake.get()
+                {
+                    signal.request_redraw();
+                }
+            });
+    }
+
+    /// Shows why the system did not open a folder. Called from `poll`;
+    /// allocates nothing while nothing failed.
+    pub(crate) fn apply_open_failures(&self) {
+        let failed = self.borrow().open_failures.1.try_recv();
+        if let Ok(text) = failed {
+            self.notify(text);
         }
     }
 

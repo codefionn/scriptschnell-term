@@ -504,6 +504,8 @@ pub struct Strings {
     pub new_panel_tip: &'static str,
     /// The file panel's palette entry and action name.
     pub browse_files: &'static str,
+    pub open_in_file_manager: &'static str,
+    pub open_folder_failed: fn(&str, &str) -> String,
     /// The file panel's tab title and header without a tree.
     pub files: &'static str,
     pub files_count: fn(usize) -> String,
@@ -2154,6 +2156,8 @@ pub static EN: Strings = Strings {
     new_panel: "New panel",
     new_panel_tip: "New panel. Drop a pane here to open it in a new tab",
     browse_files: "Browse files",
+    open_in_file_manager: "Open worktree folder in file manager",
+    open_folder_failed: |folder, error| format!("Could not open {folder}: {error}"),
     files: "Files",
     files_count: |n| {
         if n == 1 {
@@ -3667,6 +3671,8 @@ pub static DE: Strings = Strings {
     new_panel: "Neues Panel",
     new_panel_tip: "Neues Panel. Einen Bereich hier ablegen, um ihn in einem neuen Tab zu öffnen",
     browse_files: "Dateien durchsuchen",
+    open_in_file_manager: "Worktree-Ordner im Dateimanager öffnen",
+    open_folder_failed: |folder, error| format!("{folder} konnte nicht geöffnet werden: {error}"),
     files: "Dateien",
     files_count: |n| {
         if n == 1 {

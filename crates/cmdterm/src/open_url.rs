@@ -13,7 +13,8 @@
 //! ports the link names, itself or in a query value such as an OAuth
 //! `redirect_uri`, are forwarded from the same port on this machine into
 //! the sandbox for [`FORWARD_FOR`], so the browser's redirect back to the
-//! program's own server reaches it. Then the system's opener opens it.
+//! program's own server reaches it. Then SchnellUI's platform opener
+//! (`schnellui::platform::open_url`) hands it to the user's browser.
 //!
 //! Everything here is cold: it runs on a proxy thread per link.
 
@@ -34,15 +35,6 @@ const LISTEN_WAIT: Duration = Duration::from_secs(2);
 const MAX_LINK: usize = 8192;
 /// Most loopback ports one link forwards.
 const MAX_PORTS: usize = 4;
-
-/// The program that opens links on this machine.
-pub const SYSTEM_OPENER: &str = if cfg!(target_os = "macos") {
-    "open"
-} else if cfg!(windows) {
-    "explorer"
-} else {
-    "xdg-open"
-};
 
 /// The shim script, `$BROWSER` in sandboxes and their `xdg-open`.
 pub const SHIM: &str = r#"#!/bin/sh
@@ -355,36 +347,9 @@ fn guard() -> GuardRule {
         })
 }
 
-/// Opens `link` with [`SYSTEM_OPENER`]. An opener that still runs after a
-/// few seconds, such as one that started the browser in the foreground,
-/// counts as done.
+/// Opens `link` in the user's browser on this machine.
 fn open_on_host(link: &str) -> Result<(), String> {
-    let command = cmdterm_env::Environment::Local
-        .command(SYSTEM_OPENER)
-        .arg(link);
-    let mut child = (command.to_std())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("{SYSTEM_OPENER} did not start: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            // explorer exits with 1 after it opened a link.
-            Ok(Some(status)) if status.success() || cfg!(windows) => return Ok(()),
-            Ok(Some(status)) => return Err(format!("{SYSTEM_OPENER} failed ({status})")),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) | Err(_) => {
-                let _ = std::thread::Builder::new()
-                    .name("open-url-wait".into())
-                    .spawn(move || child.wait());
-                return Ok(());
-            }
-        }
-    }
+    schnellui::platform::open_url(link).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

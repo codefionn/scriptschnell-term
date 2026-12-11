@@ -577,12 +577,11 @@ pub(crate) fn open_in_system_browser(url: &str) {
     if !crate::open_url::is_http_url(url) {
         return;
     }
-    let program = crate::open_url::SYSTEM_OPENER;
-    let command = cmdterm_env::Environment::Local.command(program).arg(url);
-    // On a thread, so the opener is waited for without holding up a frame.
+    let url = url.to_owned();
+    // On a thread, as the system may take a moment to start the browser.
     let _ = std::thread::Builder::new()
         .name("open-url".into())
-        .spawn(move || command.output());
+        .spawn(move || schnellui::platform::open_url(&url));
 }
 
 impl Inner {
