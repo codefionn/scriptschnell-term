@@ -52,6 +52,8 @@ pub(super) struct Interceptor {
     trusted: CertifiedIssuer<'static, KeyPair>,
     untrusted: CertifiedIssuer<'static, KeyPair>,
     bundle: PathBuf,
+    /// What [`Self::bundle`] holds.
+    pem: String,
     /// Per `(host, trusted)`.
     leaves: Mutex<HashMap<(String, bool), Leaf>>,
 }
@@ -115,19 +117,29 @@ impl Interceptor {
             pem.push_str(&pem::encode(&pem::Pem::new("CERTIFICATE", cert.to_vec())));
         }
         pem.push_str(&trusted.pem());
-        std::fs::write(bundle, pem)?;
+        std::fs::write(bundle, &pem)?;
         Ok(Self {
             provider,
             roots: Arc::new(roots),
             trusted,
             untrusted,
             bundle: bundle.to_path_buf(),
+            pem,
             leaves: Mutex::new(HashMap::new()),
         })
     }
 
     pub(super) fn bundle(&self) -> &Path {
         &self.bundle
+    }
+
+    /// Writes the bundle again when it was removed or changed. It writes
+    /// into the file in place, so sandboxes that bind it see the change.
+    pub(super) fn restore_bundle(&self) -> io::Result<()> {
+        match std::fs::read_to_string(&self.bundle) {
+            Ok(pem) if pem == self.pem => Ok(()),
+            _ => std::fs::write(&self.bundle, &self.pem),
+        }
     }
 
     fn leaf(&self, host: &str, trusted: bool) -> io::Result<Leaf> {
@@ -675,8 +687,10 @@ mod tests {
         // A root named twice, such as by the platform store and by
         // NODE_EXTRA_CA_CERTS, lands in the bundle once.
         let root = upstream_ca.der().clone();
-        let interceptor = Interceptor::with_roots(&bundle, vec![root.clone(), root]).unwrap();
-        *proxy.shared.tls.write().unwrap() = Some(Arc::new(interceptor));
+        let interceptor =
+            Arc::new(Interceptor::with_roots(&bundle, vec![root.clone(), root]).unwrap());
+        *proxy.shared.tls.write().unwrap() = Some(Arc::clone(&interceptor));
+        *proxy.kept.lock().unwrap() = Some(interceptor);
         proxy.shared.intercept_all.store(true, Ordering::Relaxed);
         assert_eq!(
             proxy.endpoint().ca_bundle.as_deref(),
@@ -719,9 +733,13 @@ mod tests {
         assert_eq!(refusals[0].host, "localhost");
         assert!(refusals[0].reason.contains("CA bundle"), "{refusals:?}");
 
+        // Off, sandboxes get no bundle, but the file stays for those that
+        // bind it. It goes with the proxy.
         proxy.intercept_tls(None, false).unwrap();
-        assert!(!bundle.exists());
+        assert!(bundle.exists());
         assert_eq!(proxy.endpoint().ca_bundle, None);
+        drop(proxy);
+        assert!(!bundle.exists());
     }
 
     #[test]

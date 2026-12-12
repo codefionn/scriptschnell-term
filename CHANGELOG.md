@@ -68,6 +68,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- HTTPS keeps working in running sandboxes after the proxy stops inspecting HTTPS for a
+  while, for example when extension rules or settings change. The proxy used to delete
+  its CA bundle and make a new CA, so terminals that were already open still trusted the
+  old one and every intercepted connection failed with a certificate error. It now keeps
+  its CA and bundle file until the app exits.
 - Agents whose hooks named their session join the agent list even when their own join
   never arrived, such as after a session start hook timed out. Messages to such an agent
   used to fail with "has not joined". Mistral Vibe joins this way too. The end of an old

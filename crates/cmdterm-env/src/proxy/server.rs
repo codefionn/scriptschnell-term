@@ -185,6 +185,9 @@ pub struct NetworkProxy {
     /// The loopback port and token of the listener without TLS
     /// interception.
     plain: Mutex<Option<(u16, ProxyToken)>>,
+    /// The CAs and bundle of [`Self::intercept_tls`], kept while
+    /// interception is off so they come back with it.
+    kept: Mutex<Option<Arc<tls::Interceptor>>>,
 }
 
 /// Serves the connections of `tcp` on a thread, with `scope` for the
@@ -303,6 +306,7 @@ impl NetworkProxy {
             },
             scoped: Mutex::new(Vec::new()),
             plain: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -487,28 +491,42 @@ impl NetworkProxy {
     /// Turns TLS interception on, with the bundle sandboxes trust written to
     /// `bundle`, or off with `None`. See `tls.rs`. With `all_hosts` every
     /// tunnel is intercepted, else only those to hosts the rules inspect.
-    /// Tunnels opened before keep their mode. Turning it on again with the
-    /// same bundle keeps the CAs of this run.
+    /// Tunnels opened before keep their mode.
+    ///
+    /// Turning it off keeps the CAs and the bundle file, and turning it on
+    /// again with the same bundle uses them again. Running sandboxes bind
+    /// the file's inode, so a new file or a new CA would leave them
+    /// trusting a CA the proxy no longer shows. The file goes with the
+    /// proxy.
     ///
     /// While it is off, tunnels to hosts the rules inspect are refused.
     pub fn intercept_tls(&self, bundle: Option<&Path>, all_hosts: bool) -> io::Result<()> {
+        fn poisoned<T>(_: T) -> io::Error {
+            io::Error::other("proxy state poisoned")
+        }
         self.shared
             .intercept_all
             .store(all_hosts, Ordering::Relaxed);
-        let mut tls = self
-            .shared
-            .tls
-            .write()
-            .map_err(|_| io::Error::other("proxy state poisoned"))?;
-        match bundle {
-            None => {
-                if let Some(old) = tls.take() {
+        let mut tls = self.shared.tls.write().map_err(poisoned)?;
+        let mut kept = self.kept.lock().map_err(poisoned)?;
+        let Some(bundle) = bundle else {
+            *tls = None;
+            return Ok(());
+        };
+        let interceptor = match kept.as_ref() {
+            Some(old) if old.bundle() == bundle => {
+                old.restore_bundle()?;
+                Arc::clone(old)
+            }
+            _ => {
+                let new = Arc::new(tls::Interceptor::new(bundle)?);
+                if let Some(old) = kept.replace(Arc::clone(&new)) {
                     let _ = std::fs::remove_file(old.bundle());
                 }
+                new
             }
-            Some(bundle) if tls.as_ref().is_some_and(|tls| tls.bundle() == bundle) => {}
-            Some(bundle) => *tls = Some(Arc::new(tls::Interceptor::new(bundle)?)),
-        }
+        };
+        *tls = Some(interceptor);
         Ok(())
     }
 }
@@ -533,6 +551,9 @@ impl Drop for NetworkProxy {
             let _ = TcpStream::connect(("127.0.0.1", port));
         }
         let _ = self.intercept_tls(None, false);
+        if let Ok(Some(kept)) = self.kept.get_mut().map(|kept| kept.take()) {
+            let _ = std::fs::remove_file(kept.bundle());
+        }
     }
 }
 
@@ -1632,6 +1653,57 @@ mod tests {
             ..Blocking::default()
         });
         assert!(ask(tcp(), &get).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn interception_keeps_its_ca_and_bundle_file_while_it_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("ca.pem");
+        let proxy = NetworkProxy::start(&dir.path().join("p.sock"), Vec::new()).unwrap();
+        proxy.intercept_tls(Some(&bundle), false).unwrap();
+        let first = std::fs::read(&bundle).unwrap();
+        #[cfg(unix)]
+        let inode = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&bundle).unwrap());
+        #[cfg(unix)]
+        let first_inode = inode();
+
+        // Rules that stop inspecting turn it off: new sandboxes get no
+        // bundle, but running ones still bind this file.
+        proxy.intercept_tls(None, false).unwrap();
+        assert_eq!(proxy.endpoint().ca_bundle, None);
+        assert_eq!(std::fs::read(&bundle).unwrap(), first);
+
+        // On again, it shows the CA those sandboxes trust, from the same
+        // file.
+        proxy.intercept_tls(Some(&bundle), true).unwrap();
+        assert_eq!(
+            proxy.endpoint().ca_bundle.as_deref(),
+            Some(bundle.as_path())
+        );
+        assert_eq!(std::fs::read(&bundle).unwrap(), first);
+        #[cfg(unix)]
+        assert_eq!(inode(), first_inode);
+
+        // A changed file is written back in place.
+        std::fs::write(&bundle, "stale").unwrap();
+        proxy.intercept_tls(Some(&bundle), true).unwrap();
+        assert_eq!(std::fs::read(&bundle).unwrap(), first);
+        #[cfg(unix)]
+        assert_eq!(inode(), first_inode);
+
+        // A removed one comes back with the same CA.
+        std::fs::remove_file(&bundle).unwrap();
+        proxy.intercept_tls(Some(&bundle), true).unwrap();
+        assert_eq!(std::fs::read(&bundle).unwrap(), first);
+
+        // Another bundle gets new CAs, and the old file goes.
+        let other = dir.path().join("other.pem");
+        proxy.intercept_tls(Some(&other), true).unwrap();
+        assert!(!bundle.exists());
+        assert_ne!(std::fs::read(&other).unwrap(), first);
+
+        drop(proxy);
+        assert!(!other.exists());
     }
 
     #[test]
