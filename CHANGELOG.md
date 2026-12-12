@@ -8,6 +8,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Only one app runs per configuration. Starting scriptschnell-term again with the same
+  directories opens no second window: the new start hands its locations, `--temporary`
+  and `--global` to the running app, which opens them and raises its window. If the
+  running app does not answer, the new start exits with an error. `--screenshot` and
+  starts with another `--config-dir` still run on their own.
 - `control spawn` starts coding agents in new tabs, each with an optional first prompt:
   without options in the asking terminal's worktree, with `--new-worktree BRANCH` (or
   `--detach`) in a new worktree of its project, and with `--worktree` in an existing one.

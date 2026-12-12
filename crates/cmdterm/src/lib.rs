@@ -26,6 +26,7 @@ pub mod forge;
 mod forges;
 mod fusion;
 mod i18n;
+mod instance;
 mod keymap;
 mod logs;
 mod machines;
@@ -218,6 +219,20 @@ fn appimage_helpers(dirs: &cmdterm_env::AppDirs) -> Option<std::path::PathBuf> {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let dirs = cmdterm_env::AppDirs::resolve(cli.config_dir.as_deref());
+    // One app per directories; a later start hands its locations over. A
+    // screenshot draws one frame and ends, so it runs beside the app.
+    let instance = if cli.screenshot.is_none() {
+        let opens = instance::Open::from_cli(&cli.locations, cli.temporary, cli.global.as_deref());
+        match instance::claim(&dirs, &opens)? {
+            instance::Start::Primary(server) => server,
+            instance::Start::Handed => {
+                eprintln!("scriptschnell-term: already running; opened the locations there");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     dirs.migrate();
     // First, so the log holds what goes wrong from here on, panics too.
     if let Err(error) = logs::init(&dirs.logs) {
@@ -401,6 +416,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         println!("wrote {}", path.display());
         crate::devtools::hub().shutdown();
         return Ok(());
+    }
+
+    if let Some(server) = instance {
+        let receiver = ws.clone();
+        app.serve_instance(server, move |message| {
+            instance::receive(&receiver, &message)
+        });
     }
 
     let mut mounted = viewport;

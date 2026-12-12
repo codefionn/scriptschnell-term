@@ -1375,6 +1375,15 @@ whose integration is turned on in Settings, Agents, else the first one set up on
 machine, else the first one on `PATH`. On Windows the prompt is printed for you to paste.
 A project folder named `fix` needs a path such as `./fix`.
 
+One app runs per configuration. A second start with the same directories (the same
+`--config-dir`, or none) opens no window: it hands its `LOCATIONS`, `--temporary` and
+`--global` to the running app, which opens them and raises its window, and exits. Its
+other options, such as `--serve` or `--font-size`, are dropped. A relative path that
+exists is made absolute first. If the running app does not answer within a few seconds,
+the second start exits with an error instead of starting anyway. `--screenshot` runs
+beside a running app. Starts with another `--config-dir` are separate apps. On Linux this
+needs `$XDG_RUNTIME_DIR`; without it every start runs its own app, as before.
+
 Locations are a local path, `host:/path`, `ssh://[user@]host[:port]/path`,
 `cmdterm://host[:port]/path[?vm=name]` for a machine that runs `scriptschnell-term-remote serve`
 (`cmdterm://gate,host/path` reaches `host` through the machine `gate`),
