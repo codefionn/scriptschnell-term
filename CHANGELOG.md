@@ -47,6 +47,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 - The command palette has Open worktree folder in file manager for projects on this
   machine. It opens Explorer on Windows, Finder on macOS, and the desktop's file manager
   on Linux.
+- On Windows, the update checks look for agents installed with winget: Claude Code,
+  Codex, opencode, Copilot CLI (also its prerelease), Kimi Code, Mistral Vibe and
+  Antigravity CLI. The bell offers newer releases and runs `winget upgrade` for them,
+  and their terminals get the variables that turn off the agents' own update checks.
+  A package pinned with `winget pin` is left alone.
 
 ### Changed
 

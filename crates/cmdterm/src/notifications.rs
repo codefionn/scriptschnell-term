@@ -2,7 +2,8 @@
 //! the recent status bar notices, so they can be read after they expire,
 //! and what the update checks find: agent integrations an older
 //! scriptschnell-term installed, newer releases of agents installed with npm,
-//! mise, uv or Homebrew, and newer releases of scriptschnell-term itself.
+//! mise, uv, Homebrew or winget, and newer releases of scriptschnell-term
+//! itself.
 //! Windows installs and AppImages install those releases, at once when
 //! `auto_update` is on; other installations only tell the user.
 //!
@@ -44,6 +45,7 @@ pub enum Manager {
     Mise,
     Uv,
     Brew,
+    Winget,
 }
 
 impl Manager {
@@ -53,6 +55,7 @@ impl Manager {
             Manager::Mise => "mise",
             Manager::Uv => "uv",
             Manager::Brew => "Homebrew",
+            Manager::Winget => "WinGet",
         }
     }
 }
@@ -765,6 +768,7 @@ fn check_env(env: &Environment) -> (Vec<Topic>, Vec<Agent>) {
     found.extend(mise_updates(env, &mut installed));
     found.extend(uv_updates(env, &mut installed));
     found.extend(brew_updates(env, &mut installed));
+    found.extend(winget_updates(env, &mut installed));
     (found, installed)
 }
 
@@ -1222,6 +1226,131 @@ fn brew_upgrade(name: &str, cask: bool) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
+/// The winget packages each agent is published as.
+fn winget_packages(agent: Agent) -> &'static [&'static str] {
+    match agent {
+        Agent::ClaudeCode => &["Anthropic.ClaudeCode"],
+        Agent::Codex => &["OpenAI.Codex"],
+        Agent::OpenCode => &["Anomaly.OpenCode"],
+        Agent::Copilot => &["GitHub.Copilot", "GitHub.Copilot.Prerelease"],
+        Agent::Kimi => &["MoonshotAI.KimiCodeCLI"],
+        Agent::Vibe => &["MistralAI.MistralVibe"],
+        Agent::Antigravity => &["Google.AntigravityCLI"],
+        Agent::Pi | Agent::Qwen | Agent::Gemini | Agent::Custom(_) => &[],
+    }
+}
+
+/// The words after package `id` in the row of a winget table that lists
+/// it. winget translates the headers but not ids, versions or source
+/// names, so the row is found by its id. Its progress spinner ends in a
+/// carriage return, and only what comes after the last one counts.
+fn winget_row<'a>(text: &'a str, id: &str) -> Option<Vec<&'a str>> {
+    text.lines().find_map(|line| {
+        let line = line.rsplit('\r').next().unwrap_or(line);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let at = words.iter().rposition(|word| word.eq_ignore_ascii_case(id))?;
+        Some(words[at + 1..].to_vec())
+    })
+}
+
+/// The installed version of package `id` in `winget list --source winget`
+/// output, and the newer one winget offers. The row ends in the version,
+/// the Available column when there is a newer release, and the source. A
+/// version winget does not know exactly reads `< 1.2`.
+fn parse_winget_list(text: &str, id: &str) -> Option<(String, Option<String>)> {
+    let words = winget_row(text, id)?;
+    let (_source, columns) = words.split_last()?;
+    let mut versions = Vec::new();
+    let mut bound = None;
+    for word in columns {
+        if matches!(*word, "<" | ">") {
+            bound = Some(*word);
+            continue;
+        }
+        versions.push(match bound.take() {
+            Some(bound) => format!("{bound} {word}"),
+            None => (*word).to_owned(),
+        });
+    }
+    let mut versions = versions.into_iter();
+    match (versions.next(), versions.next(), versions.next()) {
+        (Some(current), latest, None) => Some((current, latest)),
+        _ => None,
+    }
+}
+
+/// Agents installed with winget that have a newer release; the installed
+/// ones go to `installed`. Only Windows has winget, so the check ends when
+/// `winget --version` fails. Each package gets its own `winget list`,
+/// whose one row is never cut to fit the table's width. A pinned package
+/// stays where the user pinned it.
+fn winget_updates(env: &Environment, installed: &mut Vec<Agent>) -> Vec<Topic> {
+    if success_stdout(env, "winget", &["--version"]).is_none() {
+        return Vec::new();
+    }
+    let mut outdated = Vec::new();
+    for agent in Agent::all() {
+        for id in winget_packages(agent) {
+            let list = [
+                "list",
+                "--id",
+                id,
+                "--exact",
+                "--source",
+                "winget",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ];
+            let Some(text) = success_stdout(env, "winget", &list) else {
+                continue;
+            };
+            let Some((current, latest)) = parse_winget_list(&text, id) else {
+                continue;
+            };
+            installed.push(agent);
+            if let Some(latest) = latest {
+                outdated.push((agent, *id, current, latest));
+            }
+        }
+    }
+    if outdated.is_empty() {
+        return Vec::new();
+    }
+    let pins = success_stdout(env, "winget", &["pin", "list", "--disable-interactivity"])
+        .unwrap_or_default();
+    outdated
+        .into_iter()
+        .filter(|(_, id, ..)| winget_row(&pins, id).is_none())
+        .map(|(agent, id, current, latest)| Topic::AgentUpdate {
+            agent,
+            env: env.clone(),
+            manager: Manager::Winget,
+            command: winget_upgrade(id),
+            current,
+            latest,
+        })
+        .collect()
+}
+
+/// The command that installs the newest release of winget package `id`.
+fn winget_upgrade(id: &str) -> Vec<String> {
+    [
+        "winget",
+        "upgrade",
+        "--id",
+        id,
+        "--exact",
+        "--source",
+        "winget",
+        "--silent",
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+        "--disable-interactivity",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// The output of a successful command.
 fn success_stdout(env: &Environment, program: &str, args: &[&str]) -> Option<String> {
     let output = env
@@ -1448,6 +1577,69 @@ mod tests {
         assert_eq!(
             brew_upgrade("gemini-cli", false),
             ["brew", "upgrade", "gemini-cli"]
+        );
+    }
+
+    #[test]
+    fn winget_list_finds_the_installed_and_available_versions() {
+        let outdated = "\r   - \r   \\ \r                                    \r\
+            Name        Id                   Version Available Source\n\
+            ---------------------------------------------------------\n\
+            Claude Code Anthropic.ClaudeCode 2.1.300 2.1.341   winget\n";
+        assert_eq!(
+            parse_winget_list(outdated, "Anthropic.ClaudeCode"),
+            Some(("2.1.300".into(), Some("2.1.341".into())))
+        );
+        // Without a newer release the Available column is gone; German
+        // headers change nothing.
+        let current = "Name           Id            Version Quelle\n\
+            -------------------------------------------\n\
+            GitHub Copilot GitHub.Copilot 1.0.125 winget\n";
+        assert_eq!(
+            parse_winget_list(current, "GitHub.Copilot"),
+            Some(("1.0.125".into(), None))
+        );
+        let bounded = "Name      Id           Version Available Source\n\
+            ----------------------------------------------\n\
+            Codex CLI OpenAI.Codex < 0.170  0.174.0   winget\n";
+        assert_eq!(
+            parse_winget_list(bounded, "OpenAI.Codex"),
+            Some(("< 0.170".into(), Some("0.174.0".into())))
+        );
+        // A longer id that starts with the one asked for is another package.
+        assert_eq!(parse_winget_list(current, "GitHub.Cop"), None);
+        assert_eq!(
+            parse_winget_list(
+                "No installed package found matching input criteria.",
+                "OpenAI.Codex"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn winget_pins_and_upgrades() {
+        let pins = "Name        Id                   Version Source Pin type\n\
+            -------------------------------------------------------\n\
+            Claude Code Anthropic.ClaudeCode 2.1.300 winget Pinning\n";
+        assert!(winget_row(pins, "Anthropic.ClaudeCode").is_some());
+        assert!(winget_row(pins, "OpenAI.Codex").is_none());
+        assert!(winget_row("There are no pins configured.", "OpenAI.Codex").is_none());
+        assert_eq!(
+            winget_upgrade("OpenAI.Codex"),
+            [
+                "winget",
+                "upgrade",
+                "--id",
+                "OpenAI.Codex",
+                "--exact",
+                "--source",
+                "winget",
+                "--silent",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+                "--disable-interactivity",
+            ]
         );
     }
 

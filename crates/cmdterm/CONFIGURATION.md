@@ -1184,18 +1184,24 @@ A devcontainer isolates a worktree on Windows without these limits.
   installed with `uv tool install` (as its install script does), and the Homebrew
   casks `claude-code`, `codex`, `copilot-cli` and `antigravity-cli` and formulae
   `opencode`, `pi-coding-agent`, `qwen-code`, `gemini-cli`, `kimi-code` and
-  `mistral-vibe`. A native install, such as Claude Code's or Antigravity CLI's install
-  script, updates itself and is not checked. The check runs `npm ls -g`, `npm root -g`,
+  `mistral-vibe`, and on Windows the winget packages `Anthropic.ClaudeCode`,
+  `OpenAI.Codex`, `Anomaly.OpenCode`, `GitHub.Copilot`, `GitHub.Copilot.Prerelease`,
+  `MoonshotAI.KimiCodeCLI`, `MistralAI.MistralVibe` and `Google.AntigravityCLI`. A
+  native install, such as Claude Code's or Antigravity CLI's install script, updates
+  itself and is not checked. The check runs `npm ls -g`, `npm root -g`,
   `npm view`, `mise ls`, `mise latest`, `uv tool list` (`--outdated`, which older uv
   versions lack, only when an agent is installed), `brew list` and, when an agent is
-  installed, `brew outdated --json=v2 --greedy-auto-updates`. A pinned Homebrew formula
-  is left alone. An npm package the user cannot
+  installed, `brew outdated --json=v2 --greedy-auto-updates`, `winget --version`, then
+  where it answers `winget list --id <id> --exact --source winget` for each package and,
+  when one has a newer release, `winget pin list`. A pinned Homebrew formula or winget
+  package is left alone. An npm package the user cannot
   write to, such as Gemini CLI installed by pacman into `/usr/lib/node_modules`, is left to
   the package manager that installed it. Results show under the bell in the bottom right corner of
   the sidebar, next to recent status bar notices. Update reinstalls the integration, or
   runs `npm install -g <package>@latest`, `mise upgrade <tool>` (`--bump` for a pinned
   version), `uv tool upgrade <package>` (`uv tool install <package>@latest` for a pinned
-  version), `brew upgrade <formula>` or `brew upgrade --cask --greedy <cask>`.
+  version), `brew upgrade <formula>`, `brew upgrade --cask --greedy <cask>` or
+  `winget upgrade --id <id> --exact --source winget --silent`.
   Since the bell updates them, the agents a check found installed through one of these
   package managers on a machine do not check for updates themselves in the terminals the
   app starts there, also in sandboxes and on remote machines: those terminals get
