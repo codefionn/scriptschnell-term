@@ -3044,6 +3044,23 @@ mod tests {
         assert!(!hosts.iter().any(|h| h == "platform.claude.com"));
     }
 
+    /// Codex with a ChatGPT login talks to `chatgpt.com` and renews at
+    /// `auth.openai.com`, and exits at start when it cannot reach the
+    /// first, so both come with `api.openai.com`.
+    #[test]
+    fn the_codex_login_hosts_come_with_the_openai_api() {
+        let rules = SandboxRules::default();
+        let mut settings = SandboxSettings::default();
+        let hosts = allowed_hosts(&settings, &rules);
+        for host in ["chatgpt.com", "auth.openai.com"] {
+            assert!(hosts.iter().any(|h| h == host), "{host}");
+            assert!(!settings.allowed_hosts.iter().any(|h| h == host), "{host}");
+        }
+        settings.allowed_hosts.retain(|h| h != "api.openai.com");
+        let hosts = allowed_hosts(&settings, &rules);
+        assert!(!hosts.iter().any(|h| h == "chatgpt.com"));
+    }
+
     /// A sandbox with a proxy gets the browser shim as `$BROWSER`, in a
     /// directory it may read; one without a proxy keeps its own.
     #[test]

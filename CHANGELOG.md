@@ -68,6 +68,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Codex with a ChatGPT login starts in sandboxes again. Since Codex 0.177 it asks
+  `chatgpt.com` for the account's workspace at start and exits with "workspace routing
+  discovery failed" when it cannot reach it. Sandboxes that allow `api.openai.com` now
+  also reach `chatgpt.com` and `auth.openai.com`, where Codex sends its requests and
+  renews its login, without these being stored in `allowed_hosts`.
 - HTTPS keeps working in running sandboxes after the proxy stops inspecting HTTPS for a
   while, for example when extension rules or settings change. The proxy used to delete
   its CA bundle and make a new CA, so terminals that were already open still trusted the

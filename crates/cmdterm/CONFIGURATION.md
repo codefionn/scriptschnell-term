@@ -548,7 +548,9 @@ every project, a project can choose for itself on its Project page (`runtime` in
   While `api.anthropic.com` is allowed, so are `platform.claude.com` and
   `console.anthropic.com`, without being listed here. Claude Code logs in and renews its
   login there. Without them a sandboxed Claude Code cannot finish `/login`, and its login
-  ends once the access token expires.
+  ends once the access token expires. In the same way, `api.openai.com` brings
+  `chatgpt.com` and `auth.openai.com`, where Codex with a ChatGPT login sends its
+  requests and renews its login. Codex 0.177 and later exits at start without them.
 - Git over SSH reaches allowed hosts from local bubblewrap sandboxes with a network of
   their own and from Seatbelt sandboxes on macOS, when the sandbox has the proxy. These
   sandboxes get `GIT_SSH_COMMAND`, which runs `scriptschnell-term-proxy-bridge --git-ssh` in place of
