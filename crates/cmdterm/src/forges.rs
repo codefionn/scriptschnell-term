@@ -577,11 +577,8 @@ pub(crate) fn open_in_system_browser(url: &str) {
     if !crate::open_url::is_http_url(url) {
         return;
     }
-    let url = url.to_owned();
-    // On a thread, as the system may take a moment to start the browser.
-    let _ = std::thread::Builder::new()
-        .name("open-url".into())
-        .spawn(move || schnellui::platform::open_url(&url));
+    // It returns once a worker thread of SchnellUI's has the link.
+    let _ = schnellui::platform::open_uri(url);
 }
 
 impl Inner {

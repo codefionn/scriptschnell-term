@@ -41,8 +41,8 @@ All notable changes to scriptschnell-term are in this file. The format is
   every working agent; a short sandbox terminal warns the working agents of that sandbox.
 - A worktree with modified or untracked files, or one whose removal git refused, shows
   Force delete worktree in its context menu instead of Remove worktree. The first click
-  only arms it and the item then reads Click again to force delete; the second click
-  removes the worktree with its changes. Both removal items are drawn in the attention
+  only arms it: the menu stays open and the item reads Click again to force delete in
+  its place, and the second click removes the worktree with its changes. Both removal items are drawn in the attention
   color.
 - The command palette has Open worktree folder in file manager for projects on this
   machine. It opens Explorer on Windows, Finder on macOS, and the desktop's file manager

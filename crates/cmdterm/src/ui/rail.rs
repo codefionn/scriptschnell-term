@@ -844,12 +844,17 @@ fn worktree_menu(
     let remove = ws.clone();
     let path = worktree.path.clone();
     let item = if inner.remove_needs_force(id, &path) {
-        let label = if inner.force_remove_armed(id, &path) {
+        // The first pick arms the delete and leaves the menu open, where the
+        // rebuilt row asks for the second pick.
+        let armed = inner.force_remove_armed(id, &path);
+        let label = if armed {
             (tr.force_remove_confirm)(branch)
         } else {
             (tr.force_remove_worktree)(branch)
         };
-        ContextMenuItem::new(label).on_select(move || remove.force_remove_worktree(id, &path))
+        ContextMenuItem::new(label)
+            .keep_open(!armed)
+            .on_select(move || remove.force_remove_worktree(id, &path))
     } else {
         ContextMenuItem::new((tr.remove_worktree)(branch))
             .on_select(move || remove.remove_worktree(id, &path, false))

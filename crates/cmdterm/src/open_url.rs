@@ -14,7 +14,7 @@
 //! `redirect_uri`, are forwarded from the same port on this machine into
 //! the sandbox for [`FORWARD_FOR`], so the browser's redirect back to the
 //! program's own server reaches it. Then SchnellUI's platform opener
-//! (`schnellui::platform::open_url`) hands it to the user's browser.
+//! (`schnellui::platform::open_uri`) hands it to the user's browser.
 //!
 //! Everything here is cold: it runs on a proxy thread per link.
 
@@ -349,7 +349,7 @@ fn guard() -> GuardRule {
 
 /// Opens `link` in the user's browser on this machine.
 fn open_on_host(link: &str) -> Result<(), String> {
-    schnellui::platform::open_url(link).map_err(|error| error.to_string())
+    schnellui::platform::open_uri(link).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

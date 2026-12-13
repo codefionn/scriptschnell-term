@@ -6825,17 +6825,29 @@ fn rail_context_menu_force_deletes_a_worktree_with_changes_on_the_second_pick() 
     let item = app.find_widget(Role::MenuItem, Some(&force)).unwrap();
     app.activate_context_menu_item(item).unwrap();
     assert!(ws.borrow().force_remove_armed(id, &feature));
+    // The menu stays open, and its row asks for the second pick in place.
+    assert!(app.context_menu_is_open(), "the first pick closed the menu");
     for _ in 0..5 {
         ws.poll();
     }
     assert!(feature.exists());
-
-    let mut app = crate::build_app(&ws, VIEWPORT);
+    // The app rebuilds the rail's list for the sidebar flag, as its update
+    // loop does.
+    assert!(ws.take_dirty().sidebar);
+    app.replace_subtree(
+        ws.regions().sidebar_list,
+        crate::ui::sidebar_list(&ws, VIEWPORT.height),
+    )
+    .unwrap();
     app.frame();
-    open_menu(&mut app, "feature/x");
+    assert!(
+        app.context_menu_is_open(),
+        "the rebuilt rail closed the menu"
+    );
     assert!(app.find_widget(Role::MenuItem, Some(&force)).is_none());
     let item = app.find_widget(Role::MenuItem, Some(&confirm)).unwrap();
     app.activate_context_menu_item(item).unwrap();
+    assert!(!app.context_menu_is_open());
     wait_until(|| {
         ws.poll();
         !feature.exists()
