@@ -813,7 +813,9 @@ fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf,
 ///
 /// With `gui` on in the settings or the project, a local project's sandbox
 /// may open windows on this machine's display, see
-/// [`cmdterm_env::pass_display`]. A remote project's never does.
+/// [`cmdterm_env::pass_display`]. A remote project's never does. The same
+/// holds for `sound` and this machine's sound server, see
+/// [`cmdterm_env::pass_audio`].
 ///
 /// With `engines` set to passthrough, a local project's sandbox reaches
 /// this machine's container engines and WSL interop, see
@@ -1163,6 +1165,9 @@ pub fn sandbox_env(
         }
         if project.sandbox.gui(settings) {
             cmdterm_env::pass_display(&mut policy);
+        }
+        if project.sandbox.sound(settings) {
+            cmdterm_env::pass_audio(&mut policy);
         }
         policy.vars.extend(rules.vars.iter().cloned());
         // The proxy comes only when the sandbox needs it, see `Runtimes::proxy`.
@@ -3596,6 +3601,59 @@ mod tests {
         project.sandbox.gui = Some(true);
         project.env = Environment::Ssh(cmdterm_env::SshTarget::new("box"));
         assert!(!gui(&on, &project));
+    }
+
+    #[test]
+    fn sound_follows_the_setting_and_stays_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(path("repo")).unwrap();
+        let mut project: Project = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "p", "root": path("repo"), "vcs": "git",
+        }))
+        .unwrap();
+        let sockets = |settings: &SandboxSettings, project: &Project| {
+            let env = sandbox_env(
+                settings,
+                &SandboxRules::default(),
+                project,
+                &path("repo"),
+                &SandboxDirs {
+                    shell: &path("shell"),
+                    files: &path("files"),
+                    app: &cmdterm_env::AppDirs::under(&path("config")),
+                    agents: None,
+                },
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let Environment::Sandbox(target) = env else {
+                panic!("not a sandbox");
+            };
+            target.policy.sockets
+        };
+        // Without a sound server's variables there is nothing to pass.
+        let audio = cmdterm_env::audio_sockets();
+        let passes = |sockets: Vec<PathBuf>| audio.iter().all(|s| sockets.contains(s));
+        let has_none = |sockets: Vec<PathBuf>| !audio.iter().any(|s| sockets.contains(s));
+        let off = SandboxSettings::default();
+        let on = SandboxSettings {
+            sound: true,
+            ..SandboxSettings::default()
+        };
+        assert!(has_none(sockets(&off, &project)));
+        assert!(passes(sockets(&on, &project)));
+        project.sandbox.sound = Some(true);
+        assert!(passes(sockets(&off, &project)));
+        project.sandbox.sound = Some(false);
+        assert!(has_none(sockets(&on, &project)));
+        // Another machine cannot reach this one's sound server.
+        project.sandbox.sound = Some(true);
+        project.env = Environment::Ssh(cmdterm_env::SshTarget::new("box"));
+        assert!(has_none(sockets(&on, &project)));
     }
 
     #[test]

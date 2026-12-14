@@ -8,6 +8,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Programs in sandboxes on Linux can play sound. The Sound switch on the Sandboxing
+  page (`sandbox.sound`) and the Sound dropdown on the Project page (`sound` in a
+  project's `sandbox` in `state.json`) pass the PipeWire and PulseAudio sockets into
+  bubblewrap sandboxes. A project on another machine never gets them. Off by default,
+  since the same sockets let a program record from the microphone.
 - Only one app runs per configuration. Starting scriptschnell-term again with the same
   directories opens no second window: the new start hands its locations, `--temporary`
   and `--global` to the running app, which opens them and raises its window. If the

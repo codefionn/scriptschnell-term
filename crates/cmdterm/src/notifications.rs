@@ -1248,7 +1248,9 @@ fn winget_row<'a>(text: &'a str, id: &str) -> Option<Vec<&'a str>> {
     text.lines().find_map(|line| {
         let line = line.rsplit('\r').next().unwrap_or(line);
         let words: Vec<&str> = line.split_whitespace().collect();
-        let at = words.iter().rposition(|word| word.eq_ignore_ascii_case(id))?;
+        let at = words
+            .iter()
+            .rposition(|word| word.eq_ignore_ascii_case(id))?;
         Some(words[at + 1..].to_vec())
     })
 }

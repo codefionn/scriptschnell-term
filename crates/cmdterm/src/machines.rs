@@ -1839,6 +1839,17 @@ impl Workspace {
         self.save_settings();
     }
 
+    /// Sets whether programs in sandboxes on this machine may play sound.
+    /// Running sandboxes keep what they started with.
+    pub fn set_sandbox_sound(&self, on: bool) {
+        {
+            let mut inner = self.borrow_mut();
+            inner.settings.sandbox.sound = on;
+            inner.dirty.settings = true;
+        }
+        self.save_settings();
+    }
+
     /// Tells the user once per run when local bubblewrap sandboxes keep the
     /// host's network on a kernel that cannot keep them from this machine's
     /// abstract Unix sockets, X11's among them (see
@@ -2192,6 +2203,25 @@ impl Workspace {
                 return;
             }
             project.sandbox.gui = gui;
+            inner.dirty.settings = true;
+        }
+        self.save();
+    }
+
+    /// Picks whether programs in the sandboxes of project `id` may play
+    /// sound from the Project page's dropdown, `None` for the setting, and
+    /// closes it.
+    pub fn pick_project_sound(&self, id: u64, sound: Option<bool>) {
+        self.close_picker();
+        {
+            let mut inner = self.borrow_mut();
+            let Some(project) = inner.state.project_mut(id) else {
+                return;
+            };
+            if project.sandbox.sound == sound {
+                return;
+            }
+            project.sandbox.sound = sound;
             inner.dirty.settings = true;
         }
         self.save();
@@ -2783,6 +2813,7 @@ mod tests {
         ws.set_sandbox_restrict_network(false);
         ws.set_sandbox_host_network(true);
         ws.set_sandbox_gui(true);
+        ws.set_sandbox_sound(true);
         ws.set_sandbox_intercept_tls(false);
         ws.set_sandbox_engines(crate::state::EngineAccess::Off);
         ws.set_machine_text(MachineText::SandboxHost, "*.example.com");
@@ -2800,6 +2831,7 @@ mod tests {
         assert!(!saved.sandbox.restrict_network);
         assert!(saved.sandbox.host_network);
         assert!(saved.sandbox.gui);
+        assert!(saved.sandbox.sound);
         assert!(!saved.sandbox.intercept_tls);
         assert_eq!(saved.sandbox.engines, crate::state::EngineAccess::Off);
         let hosts = &saved.sandbox.allowed_hosts;

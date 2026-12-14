@@ -329,6 +329,8 @@ pub enum Picker {
     ProjectRuntime,
     /// Whether the active project's sandboxes may open windows.
     ProjectGui,
+    /// Whether the active project's sandboxes may play sound.
+    ProjectSound,
     SandboxEngines,
     SidecarEngine,
     AgentControl,
@@ -6105,6 +6107,17 @@ mod tests {
         assert_eq!(saved().gui, Some(true));
         ws.pick_project_gui(id, None);
         assert_eq!(saved().gui, None);
+        assert_eq!(sandbox.sound, None);
+        if cfg!(target_os = "linux") {
+            assert!(
+                app.find_widget(Role::ComboBox, Some(EN.sandbox_sound))
+                    .is_some()
+            );
+        }
+        ws.pick_project_sound(id, Some(false));
+        assert_eq!(saved().sound, Some(false));
+        ws.pick_project_sound(id, None);
+        assert_eq!(saved().sound, None);
 
         let mut app = crate::build_app(&ws, VIEWPORT);
         let remove = app

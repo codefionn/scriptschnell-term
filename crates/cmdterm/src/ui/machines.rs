@@ -1735,6 +1735,17 @@ pub fn sandbox_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         sandbox.gui,
         move |on| gui.set_sandbox_gui(on),
     ));
+    // Only bubblewrap keeps sandboxes from the sound server.
+    if cfg!(target_os = "linux") {
+        let sound = ws.clone();
+        column = column.child(switch(
+            scheme,
+            tr.sandbox_sound,
+            tr.sandbox_sound_note.to_owned(),
+            sandbox.sound,
+            move |on| sound.set_sandbox_sound(on),
+        ));
+    }
 
     // How much memory a sandboxed terminal may hold.
     let gib = crate::memory::total_memory().map(|total| {
@@ -2897,6 +2908,33 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
                 DropdownOption::new(title)
                     .selected(project.sandbox.gui == choice)
                     .on_select(move || pick.pick_project_gui(id, choice)),
+            );
+        }
+        column = column.child(focused(scheme, dropdown, open, focus));
+    }
+    // The sound server is this machine's too, and only bubblewrap keeps
+    // sandboxes from it.
+    if project.env.is_local() && cfg!(target_os = "linux") {
+        column = column
+            .child(section_title(tr.sandbox_sound))
+            .child(note(scheme, tr.project_sound_note));
+        let open = picker == Some(Picker::ProjectSound);
+        let toggle = ws.clone();
+        let mut dropdown = Dropdown::new(tr.sandbox_sound)
+            .min_width(SELECT_WIDTH)
+            .text_size(INPUT_TEXT_SIZE)
+            .open(open)
+            .on_toggle(move || toggle.toggle_picker(Picker::ProjectSound));
+        for (choice, title) in [
+            (None, tr.runtime_follow_default),
+            (Some(true), tr.gui_allowed),
+            (Some(false), tr.gui_not_allowed),
+        ] {
+            let pick = ws.clone();
+            dropdown = dropdown.option(
+                DropdownOption::new(title)
+                    .selected(project.sandbox.sound == choice)
+                    .on_select(move || pick.pick_project_sound(id, choice)),
             );
         }
         column = column.child(focused(scheme, dropdown, open, focus));

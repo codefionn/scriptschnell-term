@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub mod appimage;
+mod audio;
 pub mod console;
 mod container;
 mod copy;
@@ -59,6 +60,7 @@ mod windows_sandbox;
 #[path = "windows_sandbox/ui.rs"]
 mod windows_sandbox_ui;
 
+pub use audio::{audio_sockets, pass_audio};
 pub use container::ContainerTarget;
 pub use cpu::{CpuLimit, Share as CpuShare};
 pub use custom::{

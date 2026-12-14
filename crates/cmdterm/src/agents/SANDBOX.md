@@ -172,6 +172,10 @@ It prints JSON:
   kernel is Linux 6.12 or later. On an SSH host this needs the helper the app copies to
   `~/.cache/scriptschnell-term/bin/`, which may arrive after your terminal started.
   Run browsers and test runners headless.
+- On Linux, programs cannot play sound: the PipeWire and PulseAudio sockets are
+  hidden, unless the user turned on `settings.sandbox.sound` or the project's
+  `sandbox.sound`. Then both sockets show through. `/dev/snd` stays hidden either way,
+  so ALSA's hardware devices (`aplay -D hw:0`) find no sound card.
 - On macOS, `open`, `osascript`, `launchctl` and login items fail: the sandbox cannot
   ask LaunchServices, Apple Events or launchd to start a program, since it would run
   outside the sandbox. Unix sockets connect only in the worktree and other writable

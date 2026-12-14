@@ -195,17 +195,30 @@ pub struct ProjectSandbox {
     /// place of [`SandboxSettings::gui`]. `None` follows the setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gui: Option<bool>,
+    /// Whether programs in this project's sandboxes may play sound, in
+    /// place of [`SandboxSettings::sound`]. `None` follows the setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<bool>,
 }
 
 impl ProjectSandbox {
     pub fn is_empty(&self) -> bool {
-        self.writable.is_empty() && self.readable.is_empty() && self.gui.is_none()
+        self.writable.is_empty()
+            && self.readable.is_empty()
+            && self.gui.is_none()
+            && self.sound.is_none()
     }
 
     /// Whether this project's sandboxes may open windows, with `settings`
     /// as the default.
     pub fn gui(&self, settings: &SandboxSettings) -> bool {
         self.gui.unwrap_or(settings.gui)
+    }
+
+    /// Whether this project's sandboxes may play sound, with `settings` as
+    /// the default.
+    pub fn sound(&self, settings: &SandboxSettings) -> bool {
+        self.sound.unwrap_or(settings.sound)
     }
 
     /// The writable or the readable list.
@@ -1635,6 +1648,11 @@ pub struct SandboxSettings {
     /// server, and the Windows launcher runs them on the user's desktop.
     /// Off by default. [`ProjectSandbox::gui`] overrides it per project.
     pub gui: bool,
+    /// Programs in sandboxes on this machine may play sound: bubblewrap
+    /// gets the PipeWire and PulseAudio sockets. Seatbelt does not block
+    /// sound. Off by default. [`ProjectSandbox::sound`] overrides it per
+    /// project.
+    pub sound: bool,
     /// The percent of the machine's memory each sandboxed terminal may
     /// hold, 10 to 100; [`cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT`] by
     /// default. Applies where the terminal gets a systemd scope.
@@ -1784,6 +1802,7 @@ impl Default for SandboxSettings {
             restrict_network: true,
             host_network: false,
             gui: false,
+            sound: false,
             memory_percent: cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT,
             windows_appcontainer: false,
             intercept_tls: true,
@@ -2227,6 +2246,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ProjectSandbox>(&json).unwrap(),
             project
+        );
+        assert!(!sandbox.sound && !old.sound);
+        let sound: SandboxSettings = serde_json::from_str(r#"{"sound": true}"#).unwrap();
+        assert!(sound.sound);
+        let mut project = ProjectSandbox::default();
+        assert!(project.sound(&sound) && !project.sound(&sandbox));
+        project.sound = Some(true);
+        assert!(!project.is_empty() && project.sound(&sandbox));
+        assert_eq!(
+            serde_json::to_string(&project).unwrap(),
+            r#"{"sound":true}"#
         );
         assert!(!sandbox.windows_appcontainer && !old.windows_appcontainer);
         let container: SandboxSettings =

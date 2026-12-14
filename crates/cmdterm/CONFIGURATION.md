@@ -316,7 +316,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   stay reachable unless you add them here. `XDG_RUNTIME_DIR`, with the session bus, the
   Wayland socket and the SSH and GPG agents, is always hidden, and `/tmp`, with the X11
   sockets, is the sandbox's own. With `sandbox.gui` the Wayland and X11 sockets show
-  through, and nothing else there.
+  through, with `sandbox.sound` the PipeWire and PulseAudio sockets, and nothing else
+  there.
 - Sandboxes on this machine inherit the app's environment variables, minus a few.
   `SSH_AUTH_SOCK`, `GPG_AGENT_INFO` and `DBUS_SESSION_BUS_ADDRESS` always go, and so do
   the engines' variables (see `sandbox.engines`). Every variable whose name looks like a
@@ -417,7 +418,7 @@ every project, a project can choose for itself on its Project page (`runtime` in
   the sandbox, with the X authority file (`XAUTHORITY`, else `~/.Xauthority`), and the
   GPU's device nodes (`/dev/dri` and NVIDIA's `/dev/nvidia*`) over its minimal `/dev`.
   The rest of the runtime directory stays hidden: the session bus, audio (PipeWire,
-  PulseAudio) and the SSH and GPG agents. A display over TCP, such as `ssh -X`'s
+  PulseAudio, see `sandbox.sound`) and the SSH and GPG agents. A display over TCP, such as `ssh -X`'s
   `localhost:10`, is left out. X11 clients try the abstract socket first, which an
   isolated sandbox and Landlock (see `host_network`) keep from them, and then connect
   through the socket file.
@@ -430,6 +431,22 @@ every project, a project can choose for itself on its Project page (`runtime` in
   terminal outside the sandbox. On macOS and Windows, programs in the sandbox can send
   input to your other windows. Turn it on for projects whose code you trust, and prefer
   Wayland: unset `DISPLAY` in the app's environment to keep X11 out.
+- `sandbox.sound`: programs in sandboxes on this machine may play sound, such as a game
+  or an app's tests with audio. Off by default. The switch is Sound on the Sandboxing
+  page, and a project can set it for its own sandboxes on the Project page
+  (`sandbox.sound` in `state.json`). Terminals pick it up when they start. A project on
+  another machine never gets it, since the sound server is this machine's.
+  On Linux, bubblewrap binds the PipeWire socket (`$XDG_RUNTIME_DIR/pipewire-0`, or
+  `PIPEWIRE_REMOTE` in `PIPEWIRE_RUNTIME_DIR`) and the PulseAudio socket
+  (`$XDG_RUNTIME_DIR/pulse/native`, `native` in `PULSE_RUNTIME_PATH`, or the first
+  local server in `PULSE_SERVER`) into the sandbox. PipeWire's `pipewire-pulse` serves
+  the PulseAudio socket too, so programs for either server work. The rest of the runtime
+  directory stays hidden, PipeWire's `pipewire-0-manager` among it, and so do the sound
+  card's devices in `/dev/snd`: a program that opens ALSA's hardware devices directly
+  instead of going through the sound server finds none. Seatbelt on macOS does not keep a
+  sandbox from Core Audio, so the switch only shows on Linux.
+  Both sockets let a program record from your microphone too, and list the other
+  programs that play sound. Turn it on for projects whose code you trust.
 - `sandbox.network`: off cuts the network entirely.
 - `sandbox.restrict_network`: with `network` on, sandboxes reach only `allowed_hosts`,
   through a filtering proxy in the app. On by default. The proxy listens on a port on
@@ -1267,7 +1284,8 @@ the sandbox service gets only the absolute ones. A project on an SSH host or a r
 uses only its absolute paths, on that machine. The Project page marks folders that do
 not apply. Terminals pick changes up when they start. `gui` there is `true` or
 `false` for a project that chose whether its sandboxes may open windows, in place of
-`sandbox.gui` in `settings.json`, and missing for one that follows it.
+`sandbox.gui` in `settings.json`, and missing for one that follows it. `sound` works the
+same way for `sandbox.sound`.
 `env_vars` on a project holds per-project environment variables edited on the Project
 page of the settings, passed to every newly started terminal of that project's worktrees
 (including sandboxed ones, even when a variable's name looks like a credential). Worktree

@@ -1293,6 +1293,8 @@ pub struct Strings {
     pub sandbox_host_network_unscoped: &'static str,
     pub sandbox_gui: &'static str,
     pub sandbox_gui_note: &'static str,
+    pub sandbox_sound: &'static str,
+    pub sandbox_sound_note: &'static str,
     /// The sandbox settings' slider for the memory each sandboxed terminal
     /// may hold.
     pub sandbox_memory: &'static str,
@@ -1300,6 +1302,7 @@ pub struct Strings {
     /// on this machine.
     pub sandbox_memory_note: fn(u8, Option<f64>) -> String,
     pub project_gui_note: &'static str,
+    pub project_sound_note: &'static str,
     pub gui_allowed: &'static str,
     pub gui_not_allowed: &'static str,
     pub sandbox_allowed_hosts: &'static str,
@@ -3024,7 +3027,10 @@ pub static EN: Strings = Strings {
     sandbox_host_network_unscoped: "This kernel lacks Landlock ABI 6 (Linux 6.12), so sandboxes using the host network can reach abstract Unix sockets (including X11, allowing programs to send input to your windows). Disable Host network or update your kernel.",
     sandbox_gui: "Windows",
     sandbox_gui_note: "Let programs in sandboxes open windows, such as a headed browser or windowed tests. Linux passes the Wayland and X11 sockets and the GPU, macOS the window server, and Windows runs them on your desktop. Those programs can then read the clipboard, and on X11 they can see and type into your other windows. Applies to newly started terminals.",
+    sandbox_sound: "Sound",
+    sandbox_sound_note: "Let programs in sandboxes play sound, such as a game or an app's tests with audio. Linux passes the PipeWire and PulseAudio sockets. Those programs can then also record from your microphone and see which other programs play sound. Applies to newly started terminals.",
     project_gui_note: "Whether programs in this project's sandboxes may open windows. Applies to newly started terminals.",
+    project_sound_note: "Whether programs in this project's sandboxes may play sound. Applies to newly started terminals.",
     sandbox_memory: "Memory per terminal",
     sandbox_memory_note: |percent, gib| {
         let size = gib.map_or_else(String::new, |gib| format!(" ({gib:.1} GiB)"));
@@ -4583,7 +4589,10 @@ pub static DE: Strings = Strings {
     sandbox_host_network_unscoped: "Diesem Kernel fehlt Landlock-ABI 6 (Linux 6.12). Sandboxes mit Host-Netzwerk können daher abstrakte Unix-Sockets dieses Rechners erreichen (einschließlich X11, wodurch Programme Eingaben in deine Fenster senden können). Schalte „Netzwerk des Hosts“ aus oder aktualisiere den Kernel.",
     sandbox_gui: "Fenster",
     sandbox_gui_note: "Erlaubt Programmen in Sandboxes, Fenster zu öffnen, etwa einem sichtbaren Browser oder Tests mit Fenster. Linux gibt ihnen die Wayland- und X11-Sockets und die GPU, macOS den Window Server, und Windows startet sie auf deinem Desktop. Diese Programme können dann die Zwischenablage lesen und unter X11 deine anderen Fenster sehen und Eingaben in sie senden. Gilt für neu gestartete Terminals.",
+    sandbox_sound: "Ton",
+    sandbox_sound_note: "Erlaubt Programmen in Sandboxes, Ton abzuspielen, etwa einem Spiel oder den Tests einer App mit Audio. Linux gibt ihnen die Sockets von PipeWire und PulseAudio. Diese Programme können dann auch über dein Mikrofon aufnehmen und sehen, welche anderen Programme Ton abspielen. Gilt für neu gestartete Terminals.",
     project_gui_note: "Ob Programme in den Sandboxes dieses Projekts Fenster öffnen dürfen. Gilt für neu gestartete Terminals.",
+    project_sound_note: "Ob Programme in den Sandboxes dieses Projekts Ton abspielen dürfen. Gilt für neu gestartete Terminals.",
     sandbox_memory: "Arbeitsspeicher pro Terminal",
     sandbox_memory_note: |percent, gib| {
         let size = gib.map_or_else(String::new, |gib| format!(" ({gib:.1} GiB)"));
