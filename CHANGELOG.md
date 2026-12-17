@@ -82,6 +82,11 @@ All notable changes to scriptschnell-term are in this file. The format is
   own `CODEX_HOME`, where `sessions` links to the host's `~/.codex/sessions`. The check
   for whether a saved session still exists did not follow that link, so it never found the
   session and started a new Codex session instead.
+- Sandboxed terminals start again when scriptschnell-term itself runs inside a sandbox,
+  as when you run a build of it from one of its own terminals. A file the host replaced
+  after the outer sandbox started, such as `~/.local/state/lesshst` after every `less`,
+  shows there as a mount of a deleted file. bwrap failed on it with "Can't bind mount".
+  The app now leaves such files out.
 - `gh run view --log` and artifact downloads work in sandboxes limited to allowed
   hosts. The `forge-clis` extension now also allows `*.blob.core.windows.net` next to
   github.com, where GitHub serves Actions logs and artifacts. Requests there get no token.

@@ -545,6 +545,9 @@ impl SandboxPolicy {
         // at one path the order of the lists below decides.
         let mut mounts: Vec<(usize, [OsString; 3])> = Vec::new();
         let mut mount = |flag: &str, from: &Path, at: &Path| {
+            if flag.ends_with("-try") && stale_bind(from) {
+                return;
+            }
             let triple = [flag.into(), from.as_os_str().into(), at.as_os_str().into()];
             mounts.push((at.components().count(), triple));
         };
@@ -949,9 +952,30 @@ fn scratch_home_args(home: &Path, synced: &dyn Fn(&PathBuf) -> bool, args: &mut 
             }
             continue;
         }
+        if stale_bind(&path) {
+            continue;
+        }
         args.push("--ro-bind-try".into());
         args.push(path.clone().into_os_string());
         args.push(path.into_os_string());
+    }
+}
+
+/// Whether `path` is a bind mount of a file that is gone. Inside a
+/// sandbox, a file the host has replaced since the sandbox started, as
+/// `less` replaces `~/.local/state/lesshst`, still shows at its path, but
+/// with no links. bwrap finds it and then fails to mount it, so a sandbox
+/// started from inside one would not start at all.
+fn stale_bind(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| std::os::unix::fs::MetadataExt::nlink(&meta) == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
     }
 }
 
