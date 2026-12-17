@@ -486,6 +486,11 @@ local function gh(rules)
       for _, name in ipairs(hosts_of(host)) do
         append(rules.hosts, name)
       end
+      if host == "github.com" then
+        -- Actions logs and artifacts download from Azure blob storage
+        -- (`gh run view --log`). Allowed only, never given the token.
+        append(rules.hosts, "*.blob.core.windows.net")
+      end
     elseif host then
       local head, value = line:match("^(%s+oauth_token:%s*)(.-)%s*$")
       local raw, quote = unquote(value or "")

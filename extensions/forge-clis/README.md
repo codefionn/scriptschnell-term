@@ -17,7 +17,9 @@ anywhere else stays a fake.
 | `gh` | `$GH_CONFIG_DIR/hosts.yml` or `$XDG_CONFIG_HOME/gh/hosts.yml` | Tokens from the keyring come from `gh auth token` |
 
 It also allows the hosts of these logins when the sandbox network is limited to allowed
-hosts.
+hosts. With a github.com login in `gh` it allows `*.blob.core.windows.net` as well,
+where GitHub Actions logs and artifacts download from (`gh run view --log`). The proxy
+puts no token into requests there.
 
 Git credential helpers that read these tools' logins work in the sandbox too, such as
 `gh auth git-credential` or a helper that runs `fj whoami` and reads `keys.json`. They

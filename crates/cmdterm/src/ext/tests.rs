@@ -1465,6 +1465,7 @@ fn forge_clis_give_sandboxes_fakes_and_refresh_oauth_logins_here() {
         "tea.example.org",
         "api.lab.example.org",
         "api.github.com",
+        "*.blob.core.windows.net",
     ] {
         assert!(
             host.sandbox_rules().hosts.contains(&allowed.to_owned()),
@@ -1576,6 +1577,10 @@ fn forge_clis_give_sandboxes_fakes_and_refresh_oauth_logins_here() {
         .unwrap();
     let (gh_fake, hosts) = fake(&host, "gho_REALREALREALREALREALREAL0123");
     assert!(hosts.contains(&"api.github.com".to_owned()), "{hosts:?}");
+    assert!(
+        !hosts.iter().any(|host| host.contains("windows.net")),
+        "{hosts:?}"
+    );
     let gh = file(&host, "gh/hosts.yml");
     assert!(
         gh.contains(&format!("    user: me\n    oauth_token: {gh_fake}\n")),

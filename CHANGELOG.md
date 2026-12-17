@@ -78,6 +78,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- `gh run view --log` and artifact downloads work in sandboxes limited to allowed
+  hosts. The `forge-clis` extension now also allows `*.blob.core.windows.net` next to
+  github.com, where GitHub serves Actions logs and artifacts. Requests there get no token.
 - Codex with a ChatGPT login starts in sandboxes again. Since Codex 0.177 it asks
   `chatgpt.com` for the account's workspace at start and exits with "workspace routing
   discovery failed" when it cannot reach it. Sandboxes that allow `api.openai.com` now
