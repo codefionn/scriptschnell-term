@@ -3301,7 +3301,9 @@ impl SessionCheck {
     /// A `sh` condition that holds when the session `$id` names is gone.
     fn script(&self) -> String {
         let found = if self.by_name {
-            r#"[ -n "$(find "$dir" -name "*$id*" 2>/dev/null | head -n 1)" ]"#
+            // `-H` follows `$dir` itself when it is a link, as a
+            // sandbox's own `CODEX_HOME` links `sessions` to the host's.
+            r#"[ -n "$(find -H "$dir" -name "*$id*" 2>/dev/null | head -n 1)" ]"#
         } else {
             r#"grep -rqsF -- "$id" "$dir""#
         };
@@ -4374,6 +4376,42 @@ mod tests {
                 .map(|text| text.is_empty())
                 .unwrap_or(true)
         );
+    }
+
+    /// In a sandbox, `CODEX_HOME` is a directory of links to the host's
+    /// `~/.codex`, `sessions` among them. A session found through that
+    /// link resumes instead of starting anew.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_store_behind_a_link_is_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("host/.codex/sessions/2026/12/17");
+        std::fs::create_dir_all(&host).unwrap();
+        let shadow = dir.path().join("shadow/.codex");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("host/.codex/sessions"),
+            shadow.join("sessions"),
+        )
+        .unwrap();
+        let vars = [("CODEX_HOME".to_owned(), shadow.to_str().unwrap().to_owned())];
+        let session = parse_session("codex:01a2836c-a138").unwrap();
+        let check = SessionCheck::new(&Environment::Local, &vars, &session).unwrap();
+        assert!(check.gone(), "an empty store has no session");
+        std::fs::write(
+            host.join("rollout-2026-12-17T10-54-24-01a2836c-a138.jsonl"),
+            "",
+        )
+        .unwrap();
+        assert!(!check.gone());
+        // The wrapped command runs the resume, not a new session.
+        let wrapped = check.wrap(&["echo".to_owned(), "resumed".to_owned()]);
+        let out = Environment::Local
+            .command(&wrapped[0])
+            .args(&wrapped[1..])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "resumed");
     }
 
     #[test]

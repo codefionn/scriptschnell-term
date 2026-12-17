@@ -78,6 +78,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Codex sessions in sandboxes resume after the app restarts. A sandbox gives Codex its
+  own `CODEX_HOME`, where `sessions` links to the host's `~/.codex/sessions`. The check
+  for whether a saved session still exists did not follow that link, so it never found the
+  session and started a new Codex session instead.
 - `gh run view --log` and artifact downloads work in sandboxes limited to allowed
   hosts. The `forge-clis` extension now also allows `*.blob.core.windows.net` next to
   github.com, where GitHub serves Actions logs and artifacts. Requests there get no token.
