@@ -1416,6 +1416,12 @@ impl SandboxTarget {
             // from them with Landlock, then becomes the command.
             wrapper = scope;
         }
+        if wrapper.is_empty()
+            && let Some(confine) = crate::io_uring::confine_args(&self.host)
+        {
+            // No bridge has other work here, but one restricts io_uring.
+            wrapper = confine;
+        }
         bind_wrapper(&mut args, &wrapper);
         // git runs the bridge as gpg and ssh-keygen, also where it starts
         // no command.

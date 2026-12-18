@@ -38,6 +38,7 @@ mod display;
 mod engines;
 mod host_bridge;
 pub mod host_env;
+mod io_uring;
 #[cfg(target_os = "linux")]
 mod keyring;
 mod landlock;
@@ -73,6 +74,7 @@ pub use engines::{hide_engines, pass_engines};
 pub use host_bridge::{
     HostBridge, HostBridges, host_bridge_wanted, install_host_bridge, takes_host_bridge,
 };
+pub use io_uring::io_uring_restrictions;
 #[cfg(target_os = "linux")]
 pub use keyring::{Action as KeyringAction, KeyringBus};
 pub use landlock::{BUILT_IN_BRIDGE_FLAG, SCOPE_EXE_VAR, landlock_scopes, scope_exe};

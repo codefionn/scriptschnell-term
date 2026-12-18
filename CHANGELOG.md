@@ -8,6 +8,13 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Bubblewrap sandboxes restrict io_uring on Linux 7.0 or later. Programs in them keep
+  using it for reads, writes, sockets and timers, but driver commands
+  (`IORING_OP_URING_CMD`), zero-copy receive and opcodes newer than Linux 7.1 fail with
+  `EACCES`. `scriptschnell-term-proxy-bridge` applies the kernel's task restriction before it
+  becomes the sandbox's command, so it holds across `fork` and `exec` and nothing inside
+  can lift it. Servers and SSH hosts with this version's bridge restrict their sandboxes
+  the same way. Older kernels leave io_uring as it was.
 - Programs in sandboxes on Linux can play sound. The Sound switch on the Sandboxing
   page (`sandbox.sound`) and the Sound dropdown on the Project page (`sound` in a
   project's `sandbox` in `state.json`) pass the PipeWire and PulseAudio sockets into

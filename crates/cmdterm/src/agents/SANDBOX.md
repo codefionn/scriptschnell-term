@@ -172,6 +172,10 @@ It prints JSON:
   kernel is Linux 6.12 or later. On an SSH host this needs the helper the app copies to
   `~/.cache/scriptschnell-term/bin/`, which may arrive after your terminal started.
   Run browsers and test runners headless.
+- On Linux 7.0 or later io_uring works, but driver commands (`IORING_OP_URING_CMD`) and
+  zero-copy receive fail with `EACCES`, and so do io_uring opcodes newer than Linux 7.1.
+  Rings cannot take restrictions of their own. Programs that fall back to plain system
+  calls on `EACCES` keep working; for others, look for a switch that turns io_uring off.
 - On Linux, programs cannot play sound: the PipeWire and PulseAudio sockets are
   hidden, unless the user turned on `settings.sandbox.sound` or the project's
   `sandbox.sound`. Then both sockets show through. `/dev/snd` stays hidden either way,

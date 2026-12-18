@@ -1090,7 +1090,8 @@ fn percent_decode(text: &str) -> String {
 /// keeps itself and the program from the abstract Unix sockets and the
 /// processes outside the sandbox (see `landlock.rs`), or exits when it
 /// cannot. `--try-scope` does the same where the kernel has Landlock ABI
-/// 6 and nothing elsewhere. With `--port` and `--socket` it listens on loopback `PORT` and
+/// 6 and nothing elsewhere. It always restricts io_uring first, where the
+/// kernel can (see `io_uring.rs`). With `--port` and `--socket` it listens on loopback `PORT` and
 /// forwards every connection to the Unix socket `PATH`. With `--ports` it
 /// joins the port hub at `PATH` (see `ports.rs`). It runs the program and
 /// exits with its status; with nothing to forward it becomes the program.
@@ -1154,7 +1155,11 @@ pub fn proxy_bridge_main(args: impl IntoIterator<Item = OsString>) -> i32 {
         return 125;
     }
     // Before any thread starts, since a restriction covers only the
-    // calling thread and what it starts later.
+    // calling thread and what it starts later. Without the io_uring one the
+    // sandbox is what it was before Linux 7.0, so it starts anyway.
+    if let Err(error) = crate::io_uring::confine() {
+        eprintln!("scriptschnell-term-proxy-bridge: io_uring stays unrestricted: {error}");
+    }
     if scope && let Err(error) = crate::landlock::scope() {
         eprintln!("scriptschnell-term-proxy-bridge: Landlock scope: {error}");
         return 125;

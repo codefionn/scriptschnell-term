@@ -518,6 +518,18 @@ every project, a project can choose for itself on its Project page (`runtime` in
   serves hosts on this machine's architecture with its own
   `scriptschnell-term-proxy-bridge`, if that runs there) get no copy, and their sandboxes start
   without the restriction.
+- On Linux 7.0 or later, bubblewrap sandboxes restrict io_uring, whatever their network.
+  Programs in them can use it for reads, writes, sockets, timers, futexes and the rest of
+  what Linux 7.1 offers, but not for commands to drivers (`IORING_OP_URING_CMD`, as NVMe
+  passthrough, ublk and FUSE use) or zero-copy receive. These fail with `EACCES`, and so
+  do opcodes of kernels newer than 7.1 until the app knows them. A program in the sandbox
+  cannot add restrictions of its own to a ring, since every ring already carries the
+  sandbox's. The kernel keeps the restriction across `fork` and `exec`, and nothing in the
+  sandbox can lift it. On older kernels io_uring stays unrestricted, and no notice says
+  so. A sandbox on this machine without a network and without forwarded ports starts
+  under `scriptschnell-term-proxy-bridge` for this alone. Sandboxes on a scriptschnell-term remote
+  machine, a VM or an SSH host are restricted by the bridge there, where that bridge comes
+  from this version or later and the kernel there is 7.0 or later.
 - `sandbox.windows_appcontainer`: experimental, Windows only, off by default. The
   `scriptschnell-term-sandbox` launcher runs commands in an AppContainer (profile
   `cmdterm-sandbox-<project id>`) instead of under a write-restricted token. Writable

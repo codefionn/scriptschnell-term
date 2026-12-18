@@ -22,7 +22,7 @@ stay on the host:
 
 | Platform | Mechanism | Notes |
 | --- | --- | --- |
-| Linux | `bubblewrap` (`bwrap`) | Isolated filesystem, network namespace and loopback by default; Landlock restricts abstract sockets when `host_network` is on (Linux 6.12+) |
+| Linux | `bubblewrap` (`bwrap`) | Isolated filesystem, network namespace and loopback by default; Landlock restricts abstract sockets when `host_network` is on (Linux 6.12+); io_uring is restricted to plain I/O, without driver commands or zero-copy receive (Linux 7.0+) |
 | macOS | Seatbelt (`sandbox-exec`) | Denies hidden paths, launch services, window server and cross-process inspection; `/tmp` stays shared |
 | Windows | `scriptschnell-term-sandbox` launcher | Write-restricted token with per-project identity and temp dir on a separate desktop; optional experimental AppContainer (`sandbox.windows_appcontainer`) |
 

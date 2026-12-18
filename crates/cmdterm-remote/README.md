@@ -281,7 +281,10 @@ Landlock ABI 6 (Linux 6.12), the bridge keeps the sandbox from abstract sockets 
 outside it and from signalling processes outside it, then becomes the command.
 Without the variable, as from older servers, or on an older kernel, the command
 starts as it is. `scriptschnell-term-remote --cmdterm-proxy-bridge ...` is that bridge mode; it
-is not meant to be run by hand.
+is not meant to be run by hand. On Linux 7.0 or later the bridge also restricts io_uring
+before it becomes the command, here and in sandboxes with a restricted network, whose
+proxy it runs: no driver commands, no zero-copy receive (see
+`crates/cmdterm-env/src/io_uring.rs`).
 
 ### The server's proxy
 
