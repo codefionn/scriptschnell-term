@@ -94,6 +94,12 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Antigravity CLI in a bubblewrap sandbox remembers the folders you trust. It saves
+  `settings.json` by renaming a new file over it, and the sandbox's copy was bound over
+  the file, which refused the rename with "Failed to save settings". The sandbox now sees
+  a directory of its own in place of `~/.gemini/antigravity-cli`, with the copy of
+  `settings.json` and links to everything else, and the trust comes over to this machine
+  after you allow it, as for the other agents.
 - Codex sessions in sandboxes resume after the app restarts. A sandbox gives Codex its
   own `CODEX_HOME`, where `sessions` links to the host's `~/.codex/sessions`. The check
   for whether a saved session still exists did not follow that link, so it never found the

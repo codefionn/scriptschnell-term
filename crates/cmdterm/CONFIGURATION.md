@@ -739,7 +739,10 @@ every project, a project can choose for itself on its Project page (`runtime` in
   sandbox's copy and is not asked about again until the app restarts. Codex gets
   `CODEX_HOME` pointing to a directory of its own with the copy and links to the rest of
   `~/.codex`, unless `CODEX_HOME` is set already, and Mistral Vibe gets `VIBE_HOME` the
-  same way, as both replace their settings by renaming a new file over them. So that Claude Code can lock
+  same way, as both replace their settings by renaming a new file over them. Antigravity CLI
+  does that too but has no such variable, so its sandbox sees a directory of its own in
+  place of `~/.gemini/antigravity-cli`, with the copy of `settings.json` and links to the
+  rest, which shows through under the app's state directory. So that Claude Code can lock
   `~/.claude.json`, the sandbox sees the home directory as a scratch directory: the
   existing entries are the host's, and new files there vanish when the sandbox ends.
   `cmdterm.open-url` covers links that programs in a sandbox open in your browser, such

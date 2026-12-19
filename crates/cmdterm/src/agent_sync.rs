@@ -6,7 +6,10 @@
 //! allows a tool. Each project's sandboxes therefore get a copy of every
 //! file an agent lists in [`Agent::sandbox_synced`], bound over the
 //! original or, for agents that rename a new file over it, in a directory
-//! of their own ([`Agent::sandbox_home_var`]).
+//! of their own: one a variable points the agent to
+//! ([`Agent::sandbox_home_var`]), or one mounted over the agent's
+//! directory, whose entries then show through at another path
+//! ([`Agent::sandbox_shadowed`]).
 //!
 //! A worker thread compares each copy with the host's file and with the
 //! content both started from (the base), once a second:
@@ -51,6 +54,18 @@ pub struct Prepared {
     pub dirs: Vec<PathBuf>,
     /// Variables that point agents to those directories.
     pub vars: Vec<(String, String)>,
+    /// Directories to bind read-write in place of sandbox paths, as
+    /// `(directory, path)`: for each of [`Self::shadowed`], the directory
+    /// of its own over the agent's, and the agent's at the path its links
+    /// point to.
+    pub redirects: Vec<(PathBuf, PathBuf)>,
+    /// The agents' directories, their real paths, that a directory of their
+    /// own covers in the sandbox. Paths kept read-only inside them have to
+    /// be kept read-only at [`Self::read_only`] instead.
+    pub shadowed: Vec<PathBuf>,
+    /// The read-only entries of [`Self::shadowed`], as `(entry, path)`:
+    /// the host's entry and where the sandbox sees it.
+    pub read_only: Vec<(PathBuf, PathBuf)>,
 }
 
 /// A terminal's own copies, see [`AgentSync::own_copies`]. Dropping it
@@ -151,6 +166,7 @@ impl AgentSync {
             // Set on the host, the variable points elsewhere already.
             let own_dir =
                 (agent.sandbox_home_var()).filter(|(var, _)| std::env::var_os(var).is_none());
+            let shadowed = agent.sandbox_shadowed();
             for file in agent.sandbox_synced() {
                 let original = home.join(file);
                 let Ok(host) = cmdterm_env::canonicalize(&original) else {
@@ -159,13 +175,13 @@ impl AgentSync {
                 if !host.is_file() || skip(&original) || skip(&host) {
                     continue;
                 }
-                let copy = match own_dir {
-                    Some((var, dir)) => {
+                let copy = match (own_dir, shadowed) {
+                    (Some((var, dir)), _) => {
                         let Ok(inside) = Path::new(file).strip_prefix(dir) else {
                             continue;
                         };
                         let shadow = root.join("copy").join(dir);
-                        if !link_entries(&shadow, home, dir, agent, inside) {
+                        if !link_entries(&shadow, home, dir, agent, inside, None) {
                             continue;
                         }
                         let value = shadow.to_string_lossy().into_owned();
@@ -175,7 +191,18 @@ impl AgentSync {
                         }
                         shadow.join(inside)
                     }
-                    None => root.join("copy").join(file),
+                    (None, Some(dir)) => {
+                        let Ok(inside) = Path::new(file).strip_prefix(dir) else {
+                            continue;
+                        };
+                        let shadow = root.join("copy").join(dir);
+                        let links_to = root.join("host").join(dir);
+                        if !link_entries(&shadow, home, dir, agent, inside, Some(&links_to)) {
+                            continue;
+                        }
+                        shadow.join(inside)
+                    }
+                    (None, None) => root.join("copy").join(file),
                 };
                 let mut synced = Synced {
                     project,
@@ -191,12 +218,15 @@ impl AgentSync {
                 if self.inner.register(&mut synced).is_err() {
                     continue;
                 }
-                if own_dir.is_none() {
-                    prepared.binds.push((copy, host));
+                match (own_dir, shadowed) {
+                    (Some(_), _) => {}
+                    (None, Some(dir)) => shadow_in_place(&mut prepared, &root, home, dir, agent),
+                    (None, None) => prepared.binds.push((copy, host)),
                 }
             }
         }
-        if !prepared.binds.is_empty() || !prepared.dirs.is_empty() {
+        if !prepared.binds.is_empty() || !prepared.dirs.is_empty() || !prepared.redirects.is_empty()
+        {
             self.start();
         }
         prepared
@@ -504,11 +534,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Fills `shadow`, an agent's directory of its own, with links to every
-/// entry of the host's `dir` (relative to `home`) but `own`, the copy. An
-/// entry the sandbox created there, which the host lacks and the agent
-/// does not keep read-only, moves to the host first, as if the sandbox had
-/// written the host's directory. Returns whether the directory is ready.
-fn link_entries(shadow: &Path, home: &Path, dir: &str, agent: Agent, own: &Path) -> bool {
+/// entry of the host's `dir` (relative to `home`) but `own`, the copy,
+/// each pointing to the entry of that name in `links_to` (the host's
+/// directory itself when `None`), where the sandbox sees the host's
+/// directory. An entry the sandbox created there, which
+/// the host lacks and the agent does not keep read-only, moves to the host
+/// first, as if the sandbox had written the host's directory. Returns
+/// whether the directory is ready.
+fn link_entries(
+    shadow: &Path,
+    home: &Path,
+    dir: &str,
+    agent: Agent,
+    own: &Path,
+    links_to: Option<&Path>,
+) -> bool {
     let Ok(real) = cmdterm_env::canonicalize(home.join(dir)) else {
         return false;
     };
@@ -522,6 +562,7 @@ fn link_entries(shadow: &Path, home: &Path, dir: &str, agent: Agent, own: &Path)
             .any(|path| path.iter().next() == Some(name))
     };
     let dir = real;
+    let links_to = links_to.unwrap_or(&dir);
     if let Ok(entries) = std::fs::read_dir(shadow) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -544,7 +585,7 @@ fn link_entries(shadow: &Path, home: &Path, dir: &str, agent: Agent, own: &Path)
             continue;
         }
         let link = shadow.join(&name);
-        let target = entry.path();
+        let target = links_to.join(&name);
         match std::fs::read_link(&link) {
             Ok(current) if current == target => {}
             Ok(_) => {
@@ -559,6 +600,33 @@ fn link_entries(shadow: &Path, home: &Path, dir: &str, agent: Agent, own: &Path)
         }
     }
     true
+}
+
+/// Adds the directory of its own that covers `dir` (relative to `home`)
+/// of `agent` in its sandboxes to `prepared`, once, see
+/// [`Agent::sandbox_shadowed`]. It is `copy/` under `root`, filled by
+/// [`link_entries`] with links into `host/`, where the host's directory
+/// shows through, read-write but for the agent's read-only entries.
+fn shadow_in_place(prepared: &mut Prepared, root: &Path, home: &Path, dir: &str, agent: Agent) {
+    let Ok(real) = cmdterm_env::canonicalize(home.join(dir)) else {
+        return;
+    };
+    let host = root.join("host").join(dir);
+    if prepared.shadowed.contains(&real) || std::fs::create_dir_all(&host).is_err() {
+        return;
+    }
+    for path in agent.sandbox_read_only() {
+        let Ok(inside) = Path::new(path).strip_prefix(dir) else {
+            continue;
+        };
+        // bwrap mounts a path only over one that exists.
+        if real.join(inside).symlink_metadata().is_ok() {
+            (prepared.read_only).push((real.join(inside), host.join(inside)));
+        }
+    }
+    (prepared.redirects).push((root.join("copy").join(dir), real.clone()));
+    prepared.redirects.push((real.clone(), host));
+    prepared.shadowed.push(real);
 }
 
 /// Bubblewrap sandboxes are Linux only, so other systems never get here.
@@ -1258,6 +1326,81 @@ mod tests {
         // Vibe saves its settings by renaming a new file over them, which
         // a bind-mounted file refuses.
         assert!(!shadow.join("config.toml").is_symlink());
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "the links are for bubblewrap sandboxes, which are Linux only"
+    )]
+    fn antigravity_gets_a_directory_of_its_own_in_place_of_its_own() {
+        let (_dir, home, sync_dir) = home();
+        let real = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(real.join("skills")).unwrap();
+        std::fs::create_dir_all(real.join("conversations")).unwrap();
+        std::fs::write(real.join("history.jsonl"), "").unwrap();
+        std::fs::write(real.join("settings.json"), "{\"trustedWorkspaces\": []}\n").unwrap();
+        let sync = AgentSync::new(sync_dir.clone(), approvals());
+        sync.set_mode(GuardMode::Allow);
+        let prepared = sync.prepare(5, &home, |_| false);
+        let shadow = sync_dir.join("5/copy/.gemini/antigravity-cli");
+        let seen = sync_dir.join("5/host/.gemini/antigravity-cli");
+        assert!(prepared.binds.is_empty() && prepared.vars.is_empty());
+        assert_eq!(
+            prepared.redirects,
+            [(shadow.clone(), real.clone()), (real.clone(), seen.clone())]
+        );
+        assert_eq!(prepared.shadowed, std::slice::from_ref(&real));
+        assert_eq!(
+            prepared.read_only,
+            [
+                (real.join("settings.json"), seen.join("settings.json")),
+                (real.join("skills"), seen.join("skills")),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_link(shadow.join("conversations")).unwrap(),
+            seen.join("conversations")
+        );
+        assert!(!shadow.join("settings.json").is_symlink());
+
+        // Antigravity CLI trusts a folder by renaming a new file over its
+        // settings, which a file bound in place refuses with EBUSY.
+        let script = "cd \"$1\" && printf '{\"trustedWorkspaces\": [\"/w\"]}' > settings.json.tmp \
+             && mv settings.json.tmp settings.json && echo turn >> history.jsonl \
+             && (echo x > skills/x 2>/dev/null || echo read-only)";
+        let mut policy = cmdterm_env::SandboxPolicy::local(Vec::new(), &[], false);
+        policy.redirects.extend(prepared.redirects);
+        policy.files.extend(prepared.read_only);
+        let env = cmdterm_env::Environment::Sandbox(Box::new(cmdterm_env::SandboxTarget::new(
+            cmdterm_env::Environment::Local,
+            policy,
+        )));
+        if (env.command("true").output()).map_or(true, |out| !out.status.success()) {
+            eprintln!("skipped: bubblewrap cannot run here");
+            return;
+        }
+        let out = env
+            .command("sh")
+            .args(["-c", script, "sh", real.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "read-only\n",
+            "{out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(real.join("history.jsonl")).unwrap(),
+            "turn\n"
+        );
+        assert!(!real.join("skills/x").exists());
+        assert!(!shadow.join("settings.json").is_symlink());
+        sync.tick();
+        assert_eq!(
+            read(&real.join("settings.json"))["trustedWorkspaces"],
+            serde_json::json!(["/w"])
+        );
     }
 
     #[test]

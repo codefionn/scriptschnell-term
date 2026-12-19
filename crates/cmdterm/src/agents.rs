@@ -1975,6 +1975,21 @@ impl Agent {
         }
     }
 
+    /// The directory, relative to `$HOME`, of an agent that replaces its
+    /// settings by renaming a new file over them but has no variable that
+    /// moves it (see [`Self::sandbox_home_var`]). Its sandbox sees a
+    /// directory of its own in that place, with the copy in it and links to
+    /// everything else, which shows through at another path.
+    pub fn sandbox_shadowed(self) -> Option<&'static str> {
+        match self {
+            // Antigravity CLI keeps the folders the user trusts in
+            // `settings.json` there, whatever `ANTIGRAVITY_APP_DATA_DIR`
+            // says.
+            Agent::Antigravity => Some(".gemini/antigravity-cli"),
+            _ => None,
+        }
+    }
+
     /// Where in synced file `file` (see [`Self::sandbox_synced`]) a change
     /// needs the user's answer, as key paths where `*` matches any key. A
     /// change at, inside or above one of them asks; others come over at

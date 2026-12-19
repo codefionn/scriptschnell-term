@@ -1161,6 +1161,18 @@ pub fn sandbox_env(
             policy.synced = prepared.binds;
             policy.writable.extend(prepared.dirs);
             policy.vars.extend(prepared.vars);
+            // An agent's directory of its own takes the place of the host's,
+            // whose read-only entries stay read-only where its links point.
+            // A mount inside it would land wherever a link leads.
+            let shadowed = |path: &PathBuf| {
+                let real = cmdterm_env::canonicalize(path).unwrap_or_else(|_| path.clone());
+                (prepared.shadowed.iter()).any(|dir| real.starts_with(dir))
+            };
+            policy.writable.retain(|path| !shadowed(path));
+            policy.read_only.retain(|path| !shadowed(path));
+            policy.readable.retain(|path| !shadowed(path));
+            policy.redirects.extend(prepared.redirects);
+            policy.files.extend(prepared.read_only);
         }
         let nested = project.sandbox.nested;
         match settings.engines {
