@@ -1303,6 +1303,8 @@ pub struct Strings {
     pub sandbox_memory_note: fn(u8, Option<f64>) -> String,
     pub project_gui_note: &'static str,
     pub project_sound_note: &'static str,
+    pub sandbox_nested: &'static str,
+    pub project_nested_note: &'static str,
     pub gui_allowed: &'static str,
     pub gui_not_allowed: &'static str,
     pub sandbox_allowed_hosts: &'static str,
@@ -3031,6 +3033,8 @@ pub static EN: Strings = Strings {
     sandbox_sound_note: "Let programs in sandboxes play sound, such as a game or an app's tests with audio. Linux passes the PipeWire and PulseAudio sockets. Those programs can then also record from your microphone and see which other programs play sound. Applies to newly started terminals.",
     project_gui_note: "Whether programs in this project's sandboxes may open windows. Applies to newly started terminals.",
     project_sound_note: "Whether programs in this project's sandboxes may play sound. Applies to newly started terminals.",
+    sandbox_nested: "Containers and VMs",
+    project_nested_note: "Whether programs in this project's sandboxes may start containers and virtual machines: reach the container engines, open /dev/kvm and start nested sandboxes. Applies to newly started terminals.",
     sandbox_memory: "Memory per terminal",
     sandbox_memory_note: |percent, gib| {
         let size = gib.map_or_else(String::new, |gib| format!(" ({gib:.1} GiB)"));
@@ -4593,6 +4597,8 @@ pub static DE: Strings = Strings {
     sandbox_sound_note: "Erlaubt Programmen in Sandboxes, Ton abzuspielen, etwa einem Spiel oder den Tests einer App mit Audio. Linux gibt ihnen die Sockets von PipeWire und PulseAudio. Diese Programme können dann auch über dein Mikrofon aufnehmen und sehen, welche anderen Programme Ton abspielen. Gilt für neu gestartete Terminals.",
     project_gui_note: "Ob Programme in den Sandboxes dieses Projekts Fenster öffnen dürfen. Gilt für neu gestartete Terminals.",
     project_sound_note: "Ob Programme in den Sandboxes dieses Projekts Ton abspielen dürfen. Gilt für neu gestartete Terminals.",
+    sandbox_nested: "Container und VMs",
+    project_nested_note: "Ob Programme in den Sandboxes dieses Projekts Container und virtuelle Maschinen starten dürfen: die Container-Engines erreichen, /dev/kvm öffnen und verschachtelte Sandboxes starten. Gilt für neu gestartete Terminals.",
     sandbox_memory: "Arbeitsspeicher pro Terminal",
     sandbox_memory_note: |percent, gib| {
         let size = gib.map_or_else(String::new, |gib| format!(" ({gib:.1} GiB)"));

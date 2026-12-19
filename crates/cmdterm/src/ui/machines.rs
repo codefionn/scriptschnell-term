@@ -2939,6 +2939,25 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         }
         column = column.child(focused(scheme, dropdown, open, focus));
     }
+    column = column
+        .child(section_title(tr.sandbox_nested))
+        .child(note(scheme, tr.project_nested_note));
+    let open = picker == Some(Picker::ProjectNested);
+    let toggle = ws.clone();
+    let mut dropdown = Dropdown::new(tr.sandbox_nested)
+        .min_width(SELECT_WIDTH)
+        .text_size(INPUT_TEXT_SIZE)
+        .open(open)
+        .on_toggle(move || toggle.toggle_picker(Picker::ProjectNested));
+    for (choice, title) in [(true, tr.gui_allowed), (false, tr.gui_not_allowed)] {
+        let pick = ws.clone();
+        dropdown = dropdown.option(
+            DropdownOption::new(title)
+                .selected(project.sandbox.nested == choice)
+                .on_select(move || pick.pick_project_nested(id, choice)),
+        );
+    }
+    column = column.child(focused(scheme, dropdown, open, focus));
     column = column.child(super::settings::reset_settings(ws, scheme));
     page(tr.section_project, column)
 }

@@ -1,6 +1,7 @@
 //! Direct passthrough of this machine's container engines and WSL into its
 //! sandboxes: [`pass_engines`] lets a sandbox talk to the engines' API
-//! sockets, and [`hide_engines`] takes them away.
+//! sockets, and [`hide_engines`] takes them away. [`pass_vm_devices`] gives
+//! a sandbox the devices that virtual machines and containers inside it need.
 //!
 //! The engines run outside the sandbox. A sandbox that reaches one can start
 //! containers with any host path mounted and any network, so passthrough
@@ -84,6 +85,28 @@ const ENGINES: [&Engine; 4] = [&DOCKER, &PODMAN, &CONTAINERD, &BUILDKIT];
 /// The variable WSL sets to its interop socket, through which programs in a
 /// WSL distribution start Windows programs.
 const WSL_INTEROP: &str = "WSL_INTEROP";
+
+/// Device nodes that virtual machines and containers inside a sandbox open:
+/// KVM for hardware virtualization, the TUN device for user-mode networking
+/// such as pasta or slirp4netns, FUSE for fuse-overlayfs, and the vhost
+/// devices QEMU uses for its network and vsock.
+const VM_DEVICES: [&str; 5] = [
+    "/dev/kvm",
+    "/dev/net/tun",
+    "/dev/fuse",
+    "/dev/vhost-net",
+    "/dev/vhost-vsock",
+];
+
+/// Lets bubblewrap sandboxes of `policy` open the devices of
+/// [`VM_DEVICES`] that exist on their machine, so they can start virtual
+/// machines and containers of their own. Seatbelt and the Windows launcher
+/// have none of them to give.
+pub fn pass_vm_devices(policy: &mut SandboxPolicy) {
+    if policy.kind == SandboxKind::Bwrap {
+        (policy.devices).extend(VM_DEVICES.iter().map(PathBuf::from));
+    }
+}
 
 /// Lets sandboxes of `policy` reach this machine's container engines and,
 /// inside WSL, Windows. Engines that are not running are left out.
@@ -452,6 +475,19 @@ mod tests {
         let mut policy = self::policy();
         pass_with(&mut policy, &|v| local.get(v).cloned());
         assert!(policy.readable.is_empty());
+    }
+
+    #[test]
+    fn only_bubblewrap_gets_the_devices_of_virtual_machines() {
+        let mut policy = policy();
+        policy.kind = SandboxKind::Bwrap;
+        pass_vm_devices(&mut policy);
+        assert!(policy.devices.contains(&PathBuf::from("/dev/kvm")));
+        assert!(policy.devices.contains(&PathBuf::from("/dev/net/tun")));
+        let mut policy = self::policy();
+        policy.kind = SandboxKind::Seatbelt;
+        pass_vm_devices(&mut policy);
+        assert!(policy.devices.is_empty());
     }
 
     #[test]

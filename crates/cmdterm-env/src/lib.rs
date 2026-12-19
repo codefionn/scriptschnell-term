@@ -70,7 +70,7 @@ pub use custom::{
 };
 pub use dirs::AppDirs;
 pub use display::pass_display;
-pub use engines::{hide_engines, pass_engines};
+pub use engines::{hide_engines, pass_engines, pass_vm_devices};
 pub use host_bridge::{
     HostBridge, HostBridges, host_bridge_wanted, install_host_bridge, takes_host_bridge,
 };

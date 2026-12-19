@@ -119,6 +119,13 @@ Controlled by `sandbox.engines` on **Settings > Sandboxing**:
   host registry certificates. Sidecars stop when the app quits.
 - **`off`**: hides container engine sockets completely.
 
+Each project can also turn containers and VMs off for its own sandboxes with Containers
+and VMs on its Project page (on by default). Off, its sandboxes get no engine and no
+sidecar, whatever `sandbox.engines` says, no `/dev/kvm` or the other devices VMs and
+rootless containers need, and on Linux cannot make user namespaces, so nested sandboxes
+fail too. On, bubblewrap sandboxes also get `/dev/kvm`, `/dev/net/tun`, `/dev/fuse`
+and the vhost devices where they exist.
+
 ## Guards and approvals
 
 Guards pause sensitive outbound actions from sandboxes and show an approval dialog where

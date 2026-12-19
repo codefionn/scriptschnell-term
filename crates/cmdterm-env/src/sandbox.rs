@@ -268,6 +268,12 @@ pub struct SandboxPolicy {
     /// Only bubblewrap applies them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<PathBuf>,
+    /// Programs inside may make user namespaces of their own, which nested
+    /// sandboxes and rootless containers need. Off, bubblewrap on this
+    /// machine starts the sandbox with `--disable-userns` where it can, see
+    /// [`bwrap_disables_userns`]. Other machines and kinds ignore it.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub userns: bool,
     /// The proxy bridge on the sandbox's host, as the command line that
     /// starts it, when that host is not this machine: a scriptschnell-term
     /// server names its own when it hands out a proxy. `None` runs this
@@ -278,6 +284,41 @@ pub struct SandboxPolicy {
 
 fn yes() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Whether this machine's bubblewrap can keep a sandbox from making user
+/// namespaces. `--disable-userns` came with bubblewrap 0.8 and needs one
+/// that is not setuid, on a kernel that lets it make a user namespace
+/// itself. Asked once; where it cannot, the sandbox starts without it and
+/// a warning says so.
+fn bwrap_disables_userns() -> bool {
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        let works = Environment::Local
+            .command("bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--unshare-user",
+                "--disable-userns",
+                "true",
+            ])
+            .stdout()
+            .is_ok();
+        if !works {
+            eprintln!(
+                "cmdterm-env: this bubblewrap cannot start sandboxes with --disable-userns, \
+                 so sandboxes that may not start containers or VMs can still make user \
+                 namespaces"
+            );
+        }
+        works
+    })
 }
 
 /// Parts of a variable name that mark a credential, such as `GITHUB_TOKEN`,
@@ -452,6 +493,7 @@ impl SandboxPolicy {
             strip_credentials: None,
             gui: false,
             devices: Vec::new(),
+            userns: true,
         };
         for path in hidden {
             // bwrap cannot mount over a symlink, so the mount goes on its
@@ -1389,6 +1431,12 @@ impl SandboxTarget {
             args.push(inside.clone().into_os_string());
             args.push(inside.clone().into_os_string());
         }
+        if !self.policy.userns
+            && matches!(*self.host, Environment::Local)
+            && bwrap_disables_userns()
+        {
+            args.extend(["--unshare-user".into(), "--disable-userns".into()]);
+        }
         let mut wrapper: Vec<OsString> = Vec::new();
         if self.policy.isolated() {
             let proxy = self.policy.proxy.as_ref();
@@ -2040,6 +2088,7 @@ mod tests {
             strip_credentials: None,
             gui: false,
             devices: Vec::new(),
+            userns: true,
         };
         let target = SandboxTarget::new(Environment::Local, policy);
         let lowered = target.lower(&Environment::Local.command("ls").arg("-a").cwd("/w"), true);
@@ -2118,6 +2167,7 @@ mod tests {
             strip_credentials: None,
             gui: false,
             devices: Vec::new(),
+            userns: true,
         };
         let target = SandboxTarget::new(Environment::Local, policy);
         let command = Environment::Local
@@ -2316,6 +2366,36 @@ mod tests {
         assert!(!open.contains(window_server), "{open}");
         // The other groups stay.
         assert!(open.contains("(deny lsopen)"), "{open}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandbox_without_user_namespaces_cannot_start_another() {
+        if !bwrap_available() || !bwrap_disables_userns() {
+            return;
+        }
+        let nest = |policy: &SandboxPolicy| {
+            let target = SandboxTarget::new(Environment::Local, policy.clone());
+            let inner = Environment::Local.command("bwrap").args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--unshare-user",
+                "true",
+            ]);
+            target.lower(&inner, false).stdout().is_ok()
+        };
+        let mut policy = SandboxPolicy::local(vec![], &[], false);
+        policy.kind = SandboxKind::Bwrap;
+        assert!(nest(&policy));
+        policy.userns = false;
+        assert!(!nest(&policy));
+        // The setting stays out of saved policies while it is on.
+        assert!(
+            !serde_json::to_string(&SandboxPolicy::local(vec![], &[], false))
+                .unwrap()
+                .contains("userns")
+        );
     }
 
     #[test]

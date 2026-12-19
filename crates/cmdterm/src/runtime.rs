@@ -822,6 +822,13 @@ fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf,
 /// [`cmdterm_env::pass_engines`]; otherwise they are hidden from it. A
 /// running `sidecar` takes their place.
 ///
+/// A project whose sandboxes may start containers and virtual machines
+/// (`nested` in [`crate::state::ProjectSandbox`], the default) gets the
+/// devices they need, see [`cmdterm_env::pass_vm_devices`], on this
+/// machine or the project's. One that may not gets neither the engines nor
+/// a sidecar nor those devices, and on this machine cannot make user
+/// namespaces, so no nested sandbox or rootless container starts either.
+///
 /// On Windows the proxy variables reach the launcher, which sets them for
 /// the command. With `windows_appcontainer` the command runs in an
 /// AppContainer (see [`use_appcontainer`]) and `ports` is a hub whose TCP
@@ -1155,13 +1162,21 @@ pub fn sandbox_env(
             policy.writable.extend(prepared.dirs);
             policy.vars.extend(prepared.vars);
         }
+        let nested = project.sandbox.nested;
         match settings.engines {
-            EngineAccess::Passthrough => cmdterm_env::pass_engines(&mut policy),
-            EngineAccess::Sidecar | EngineAccess::Off => cmdterm_env::hide_engines(&mut policy),
+            EngineAccess::Passthrough if nested => cmdterm_env::pass_engines(&mut policy),
+            EngineAccess::Passthrough | EngineAccess::Sidecar | EngineAccess::Off => {
+                cmdterm_env::hide_engines(&mut policy)
+            }
         }
-        if let Some(sidecar) = sidecar {
+        if let Some(sidecar) = sidecar.filter(|_| nested) {
             policy.sockets.push(sidecar.socket.clone());
             policy.vars.extend(sidecar.vars.iter().cloned());
+        }
+        if nested {
+            cmdterm_env::pass_vm_devices(&mut policy);
+        } else {
+            policy.userns = false;
         }
         if project.sandbox.gui(settings) {
             cmdterm_env::pass_display(&mut policy);
@@ -1239,7 +1254,7 @@ pub fn sandbox_env(
             .collect();
         // Seatbelt and the Windows launcher only run on this machine, so a
         // remote host gets bwrap.
-        SandboxPolicy {
+        let mut policy = SandboxPolicy {
             bridge: None,
             kind: SandboxKind::Bwrap,
             writable,
@@ -1276,7 +1291,12 @@ pub fn sandbox_env(
             // The display is this machine's, which that one cannot reach.
             gui: false,
             devices: Vec::new(),
+            userns: project.sandbox.nested,
+        };
+        if project.sandbox.nested {
+            cmdterm_env::pass_vm_devices(&mut policy);
         }
+        policy
     };
     Environment::Sandbox(Box::new(SandboxTarget::new(project.env.clone(), policy)))
 }
@@ -2043,9 +2063,12 @@ impl Inner {
     }
 
     /// True when sandboxes of `project` run with an engine sidecar. Only
-    /// local projects get one; a remote one's sandbox has no engine.
+    /// local projects get one; a remote one's sandbox has no engine, and
+    /// neither has one that may not start containers.
     fn wants_sidecar(&self, project: &Project) -> bool {
-        self.settings.sandbox.engines == EngineAccess::Sidecar && project.env.is_local()
+        self.settings.sandbox.engines == EngineAccess::Sidecar
+            && project.env.is_local()
+            && project.sandbox.nested
     }
 
     /// The worktrees of project `id` the last VCS snapshot lists, else the
@@ -2528,8 +2551,10 @@ impl Workspace {
                     else {
                         return;
                     };
-                    // The settings may have left sidecars while it started.
-                    if inner.settings.sandbox.engines != EngineAccess::Sidecar {
+                    // The settings may have left sidecars while it started,
+                    // or the project its containers.
+                    let nested = (inner.state.project(id)).is_some_and(|p| p.sandbox.nested);
+                    if inner.settings.sandbox.engines != EngineAccess::Sidecar || !nested {
                         None
                     } else if waiting.iter().all(|path| has_path(&shares, path)) {
                         let ready = SidecarPhase::Ready {
@@ -2615,6 +2640,28 @@ impl Workspace {
         } else {
             self.borrow().spawn_job(stop);
         }
+    }
+
+    /// Stops the engine sidecar of project `id` if it runs, on a worker
+    /// thread. One that is still starting stops when it is ready, if its
+    /// project no longer wants it then.
+    pub fn stop_sidecar_of(&self, id: u64) {
+        let sidecar = {
+            let mut inner = self.borrow_mut();
+            match inner.runtimes.sidecars.remove(&id) {
+                Some(SidecarPhase::Ready { sidecar, .. }) => sidecar,
+                Some(phase) => {
+                    inner.runtimes.sidecars.insert(id, phase);
+                    return;
+                }
+                None => return,
+            }
+        };
+        self.borrow().spawn_job(move || {
+            crate::container::stop_sidecar(&Environment::Local, &sidecar)
+                .map(|()| None)
+                .map_err(|error| error.to_string())
+        });
     }
 
     /// Stops the terminals of a worktree and starts them again from its saved
@@ -4545,6 +4592,73 @@ mod tests {
         assert!(policy.unset.iter().any(|v| v == "DOCKER_HOST"));
         assert!(policy.unset.iter().any(|v| v == "CONTAINER_HOST"));
         assert!(policy.vars.contains(&sidecar.vars[0]));
+    }
+
+    #[test]
+    fn a_project_can_keep_containers_and_vms_out_of_its_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(path("repo")).unwrap();
+        let mut project: Project = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "p", "root": path("repo"), "vcs": "git",
+        }))
+        .unwrap();
+        let sidecar = Sidecar {
+            name: "cmdterm-sidecar-x".into(),
+            engine: "podman".into(),
+            socket: path("sidecar/podman.sock"),
+            vars: vec![("DOCKER_HOST".into(), "unix:///s/podman.sock".into())],
+        };
+        let policy = |settings: &SandboxSettings, project: &Project| {
+            let env = sandbox_env(
+                settings,
+                &SandboxRules::default(),
+                project,
+                &path("repo"),
+                &SandboxDirs {
+                    shell: &path("shell"),
+                    files: &path("files"),
+                    app: &cmdterm_env::AppDirs::under(&path("config")),
+                    agents: None,
+                },
+                None,
+                None,
+                None,
+                Some(&sidecar),
+                None,
+            );
+            let Environment::Sandbox(target) = env else {
+                panic!("not a sandbox");
+            };
+            target.policy
+        };
+        let kvm = PathBuf::from("/dev/kvm");
+        let sidecars = SandboxSettings {
+            engines: EngineAccess::Sidecar,
+            ..SandboxSettings::default()
+        };
+        let allowed = policy(&sidecars, &project);
+        assert!(allowed.userns);
+        assert!(allowed.sockets.contains(&sidecar.socket));
+        let bwrap = allowed.kind == SandboxKind::Bwrap;
+        assert_eq!(allowed.devices.contains(&kvm), bwrap);
+
+        project.sandbox.nested = false;
+        let kept_out = policy(&sidecars, &project);
+        assert!(!kept_out.userns && !kept_out.devices.contains(&kvm));
+        assert!(!kept_out.sockets.contains(&sidecar.socket));
+        assert!(!kept_out.vars.contains(&sidecar.vars[0]));
+        // Passthrough hides the host's engines too.
+        let passthrough = policy(&SandboxSettings::default(), &project);
+        assert!(passthrough.unset.iter().any(|v| v == "DOCKER_HOST"));
+
+        // Another machine's sandbox gets its own devices, or none.
+        project.env = Environment::Ssh(cmdterm_env::SshTarget::new("box"));
+        let remote = policy(&sidecars, &project);
+        assert!(!remote.userns && !remote.devices.contains(&kvm));
+        project.sandbox.nested = true;
+        let remote = policy(&sidecars, &project);
+        assert!(remote.userns && remote.devices.contains(&kvm));
     }
 
     #[test]

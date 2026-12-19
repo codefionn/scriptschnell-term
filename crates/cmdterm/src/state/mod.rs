@@ -181,7 +181,7 @@ pub struct ProjectEnvVar {
 
 /// Folders one project's sandboxes may reach. Paths may start with `~/`,
 /// which only a local project expands.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSandbox {
     /// Bound read-write, like the worktree.
@@ -199,6 +199,25 @@ pub struct ProjectSandbox {
     /// place of [`SandboxSettings::sound`]. `None` follows the setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sound: Option<bool>,
+    /// Whether programs in this project's sandboxes may start containers and
+    /// virtual machines: reach the container engines or a sidecar as
+    /// [`SandboxSettings::engines`] says, open `/dev/kvm` and the other
+    /// devices of `cmdterm_env::pass_vm_devices`, and make user namespaces
+    /// for nested sandboxes. On by default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub nested: bool,
+}
+
+impl Default for ProjectSandbox {
+    fn default() -> Self {
+        Self {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            gui: None,
+            sound: None,
+            nested: true,
+        }
+    }
 }
 
 impl ProjectSandbox {
@@ -207,6 +226,7 @@ impl ProjectSandbox {
             && self.readable.is_empty()
             && self.gui.is_none()
             && self.sound.is_none()
+            && self.nested
     }
 
     /// Whether this project's sandboxes may open windows, with `settings`
@@ -2257,6 +2277,21 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&project).unwrap(),
             r#"{"sound":true}"#
+        );
+        // Containers and VMs are allowed unless a project says otherwise.
+        assert!(ProjectSandbox::default().nested);
+        let chose_gui: ProjectSandbox = serde_json::from_str(r#"{"gui": true}"#).unwrap();
+        assert!(chose_gui.nested);
+        let project = ProjectSandbox {
+            nested: false,
+            ..ProjectSandbox::default()
+        };
+        assert!(!project.is_empty());
+        let json = serde_json::to_string(&project).unwrap();
+        assert_eq!(json, r#"{"nested":false}"#);
+        assert_eq!(
+            serde_json::from_str::<ProjectSandbox>(&json).unwrap(),
+            project
         );
         assert!(!sandbox.windows_appcontainer && !old.windows_appcontainer);
         let container: SandboxSettings =

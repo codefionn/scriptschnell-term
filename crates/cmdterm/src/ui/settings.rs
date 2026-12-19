@@ -331,6 +331,8 @@ pub enum Picker {
     ProjectGui,
     /// Whether the active project's sandboxes may play sound.
     ProjectSound,
+    /// Whether the active project's sandboxes may start containers and VMs.
+    ProjectNested,
     SandboxEngines,
     SidecarEngine,
     AgentControl,
@@ -6118,6 +6120,15 @@ mod tests {
         assert_eq!(saved().sound, Some(false));
         ws.pick_project_sound(id, None);
         assert_eq!(saved().sound, None);
+        assert!(sandbox.nested);
+        assert!(
+            app.find_widget(Role::ComboBox, Some(EN.sandbox_nested))
+                .is_some()
+        );
+        ws.pick_project_nested(id, false);
+        assert!(!saved().nested);
+        ws.pick_project_nested(id, true);
+        assert!(saved().nested);
 
         let mut app = crate::build_app(&ws, VIEWPORT);
         let remove = app

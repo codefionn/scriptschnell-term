@@ -180,6 +180,13 @@ It prints JSON:
   hidden, unless the user turned on `settings.sandbox.sound` or the project's
   `sandbox.sound`. Then both sockets show through. `/dev/snd` stays hidden either way,
   so ALSA's hardware devices (`aplay -D hw:0`) find no sound card.
+- On Linux, `/dev/kvm`, `/dev/net/tun`, `/dev/fuse` and the vhost devices show
+  through where the machine has them, so VMs (QEMU, Firecracker) and rootless containers
+  can start, unless the user turned off Containers and VMs for the project (`nested`
+  in its `sandbox`). Then those devices, the container engines and the engine sidecar
+  are gone, and creating a user namespace fails with `ENOSPC` ("No space left on
+  device"), so `bwrap`, `unshare -U`, rootless podman and Chromium's sandbox do not
+  start: run Chromium with `--no-sandbox`, or ask the user to allow them.
 - On macOS, `open`, `osascript`, `launchctl` and login items fail: the sandbox cannot
   ask LaunchServices, Apple Events or launchd to start a program, since it would run
   outside the sandbox. Unix sockets connect only in the worktree and other writable

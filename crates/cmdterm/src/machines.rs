@@ -2227,6 +2227,28 @@ impl Workspace {
         self.save();
     }
 
+    /// Picks whether programs in the sandboxes of project `id` may start
+    /// containers and virtual machines from the Project page's dropdown,
+    /// and closes it. Forbidding them stops the project's engine sidecar.
+    pub fn pick_project_nested(&self, id: u64, nested: bool) {
+        self.close_picker();
+        {
+            let mut inner = self.borrow_mut();
+            let Some(project) = inner.state.project_mut(id) else {
+                return;
+            };
+            if project.sandbox.nested == nested {
+                return;
+            }
+            project.sandbox.nested = nested;
+            inner.dirty.settings = true;
+        }
+        if !nested {
+            self.stop_sidecar_of(id);
+        }
+        self.save();
+    }
+
     /// Keeps the reference branch typed for project `id`.
     pub fn set_project_base_draft(&self, id: u64, typed: &str) {
         self.borrow_mut().settings_ui.machines.form.project_base = Some((id, typed.to_owned()));

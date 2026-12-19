@@ -681,7 +681,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   and, read-only, the host's registry certificate directories and CA bundle, so private
   registries and CAs work inside. It sees no other host files, but its network is not
   limited to `allowed_hosts`. Sidecars stop when the app quits. They need Linux, because
-  their socket must be on the host's kernel.
+  their socket must be on the host's kernel. A project with `nested` off in its
+  `sandbox` in `state.json` gets no engine, whichever value this has.
 - `sandbox.engines_acknowledged`: `true` once the user keeps `passthrough` on purpose,
   with Keep passthrough on the Sandboxing page or by picking it there. Until then the
   status bar shows a sandboxed worktree as "sandbox · weakened" in the warning color;
@@ -1297,7 +1298,17 @@ uses only its absolute paths, on that machine. The Project page marks folders th
 not apply. Terminals pick changes up when they start. `gui` there is `true` or
 `false` for a project that chose whether its sandboxes may open windows, in place of
 `sandbox.gui` in `settings.json`, and missing for one that follows it. `sound` works the
-same way for `sandbox.sound`.
+same way for `sandbox.sound`. `nested` is `false` for a project whose sandboxes may not
+start containers or virtual machines (Containers and VMs on the Project page), and
+missing for one that may, the default. A project that may gets `sandbox.engines` as set,
+and its bubblewrap sandboxes, here or on the project's machine, get `/dev/kvm`,
+`/dev/net/tun`, `/dev/fuse`, `/dev/vhost-net` and `/dev/vhost-vsock` where they exist,
+for VMs, rootless containers and fuse-overlayfs. One that may not gets none of those, no
+engine and no sidecar, whatever `sandbox.engines` says, and turning it off stops the
+project's sidecar. On Linux its local sandboxes also cannot make user namespaces
+(bubblewrap's `--disable-userns`, which needs bubblewrap 0.8 or later and one that is
+not setuid), so nested sandboxes such as bwrap, rootless podman and Chromium's own
+sandbox fail to start there. Sandboxes on other machines keep their user namespaces.
 `env_vars` on a project holds per-project environment variables edited on the Project
 page of the settings, passed to every newly started terminal of that project's worktrees
 (including sandboxed ones, even when a variable's name looks like a credential). Worktree

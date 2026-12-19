@@ -8,6 +8,15 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Projects choose whether their sandboxes may start containers and virtual machines,
+  with the Containers and VMs dropdown on the Project page (`nested` in a project's
+  `sandbox` in `state.json`). Allowed by default: bubblewrap sandboxes then also get
+  `/dev/kvm`, `/dev/net/tun`, `/dev/fuse`, `/dev/vhost-net` and `/dev/vhost-vsock`
+  where they exist, so QEMU, Firecracker and rootless containers can run inside. Not
+  allowed, a project's sandboxes get none of these devices, no container engine and no
+  sidecar, whatever `sandbox.engines` says, and on Linux they cannot make user
+  namespaces (bubblewrap 0.8 or later), so nested sandboxes fail too. Turning it off
+  stops the project's sidecar.
 - Bubblewrap sandboxes restrict io_uring on Linux 7.0 or later. Programs in them keep
   using it for reads, writes, sockets and timers, but driver commands
   (`IORING_OP_URING_CMD`), zero-copy receive and opcodes newer than Linux 7.1 fail with
