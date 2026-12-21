@@ -811,30 +811,11 @@ fn worktree_menu(
         .text_size(13.0)
         .row_height(28.0)
         .item(project_settings_item(ws, tr, id));
-    let remotes = snapshot.map_or(&[][..], |snapshot| &snapshot.remotes[..]);
-    if !remotes.is_empty() && !worktree.prunable {
-        let path = &worktree.path;
-        menu = menu.item(ContextMenuItem::separator()).item(remote_item(
-            ws,
-            tr.vcs_fetch.to_owned(),
-            id,
-            path,
-            RemoteOp::Fetch,
-        ));
-        if worktree.branch.is_some() {
-            if snapshot.is_some_and(|snapshot| snapshot.repo.can_pull()) {
-                let label = (tr.vcs_pull)(branch);
-                menu = menu.item(remote_item(ws, label, id, path, RemoteOp::Pull));
-            }
-            let label = (tr.vcs_push)(branch);
-            menu = menu.item(remote_item(ws, label, id, path, RemoteOp::Push(None)));
-            if remotes.len() > 1 {
-                for remote in remotes {
-                    let label = (tr.vcs_push_to)(branch, remote);
-                    let op = RemoteOp::Push(Some(remote.clone()));
-                    menu = menu.item(remote_item(ws, label, id, path, op));
-                }
-            }
+    let remote = remote_items(ws, tr, snapshot, id, worktree, branch);
+    if !remote.is_empty() {
+        menu = menu.item(ContextMenuItem::separator());
+        for item in remote {
+            menu = menu.item(item);
         }
     }
     if worktree.is_main {
@@ -860,6 +841,49 @@ fn worktree_menu(
             .on_select(move || remove.remove_worktree(id, &path, false))
     };
     menu.item(item.danger(true))
+}
+
+/// Fetch, pull and push for a worktree's menu where the repository has
+/// remotes, with a push to each remote when there are several. Empty for a
+/// repository without remotes and for a worktree whose folder is gone.
+/// The Agents tab's rows offer the same for their worktree.
+pub(super) fn remote_items(
+    ws: &Workspace,
+    tr: &'static Strings,
+    snapshot: Option<&Snapshot>,
+    id: u64,
+    worktree: &Worktree,
+    branch: &str,
+) -> Vec<ContextMenuItem> {
+    let remotes = snapshot.map_or(&[][..], |snapshot| &snapshot.remotes[..]);
+    let mut items = Vec::new();
+    if remotes.is_empty() || worktree.prunable {
+        return items;
+    }
+    let path = &worktree.path;
+    items.push(remote_item(
+        ws,
+        tr.vcs_fetch.to_owned(),
+        id,
+        path,
+        RemoteOp::Fetch,
+    ));
+    if worktree.branch.is_some() {
+        if snapshot.is_some_and(|snapshot| snapshot.repo.can_pull()) {
+            let label = (tr.vcs_pull)(branch);
+            items.push(remote_item(ws, label, id, path, RemoteOp::Pull));
+        }
+        let label = (tr.vcs_push)(branch);
+        items.push(remote_item(ws, label, id, path, RemoteOp::Push(None)));
+        if remotes.len() > 1 {
+            for remote in remotes {
+                let label = (tr.vcs_push_to)(branch, remote);
+                let op = RemoteOp::Push(Some(remote.clone()));
+                items.push(remote_item(ws, label, id, path, op));
+            }
+        }
+    }
+    items
 }
 
 /// A menu item that runs `op` in worktree `path` of project `id`.

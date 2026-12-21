@@ -5,11 +5,16 @@
 //! merged ones and the earlier sessions, last first, sit in groups that
 //! start collapsed. A click on a running agent
 //! shows its worktree with the agent's tab and pane focused; on an ended
-//! session it resumes the session.
+//! session it resumes the session. A secondary click opens the row's
+//! context menu: mark the session done, which moves it from Finished to a
+//! collapsed Done group until the agent works again, or take the mark
+//! away, and fetch, pull and push the worktree's branch as the
+//! worktree's own menu in the Projects tab does.
 
 use schnellui::layout::EdgeInsets;
 use schnellui::widgets::{
-    Align, Button, Column, ListRow, Pad, Row, Tab, TabAppearance, TabBar, Text, ThemeProvider, View,
+    Align, Button, Column, ContextMenu, ContextMenuItem, ListRow, Pad, Row, Tab, TabAppearance,
+    TabBar, Text, ThemeProvider, View,
 };
 use schnellui_icons_md::{MdIcon, outlined};
 
@@ -142,6 +147,7 @@ pub fn agents(mut list: Column, ws: &Workspace, inner: &Inner) -> Column {
     for (index, group, title) in [
         (0, AgentGroup::Working, tr.agents_working),
         (3, AgentGroup::Empty, tr.agents_empty),
+        (4, AgentGroup::Done, tr.agents_done),
         (1, AgentGroup::Merged, tr.agents_merged),
         (2, AgentGroup::Earlier, tr.agents_earlier),
     ] {
@@ -223,7 +229,7 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
     // An earlier session has no change request of its own, but its record
     // knows whether its commits landed.
     let change = change_label(tr, row).or_else(|| row.merged.then(|| tr.change_merged.to_owned()));
-    if row.attention.wants_user() && row.group != AgentGroup::Merged {
+    if row.attention.wants_user() && !matches!(row.group, AgentGroup::Merged | AgentGroup::Done) {
         let color = scheme.attention_color(row.attention);
         let subtitle = if row.message.is_empty() {
             place
@@ -252,6 +258,9 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
             item = item.trailing(trailing);
         }
     }
+    if let Some(menu) = agent_menu(ws, inner, row) {
+        item = item.context_menu(menu);
+    }
     let mut line = Row::new().align(Align::Center).child(item);
     if discussion {
         line = line.child(super::rail::icon_button(
@@ -268,6 +277,53 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
         left: INDENT,
     })
     .child(line)
+}
+
+/// The context menu of an agent's row: mark its session done, or not
+/// done in the Done group, and fetch, pull and push its worktree's branch.
+/// A working agent, a merged one and one without a kept session have
+/// nothing to mark. `None` when the menu would be empty.
+fn agent_menu(ws: &Workspace, inner: &Inner, row: &AgentRow) -> Option<ContextMenu> {
+    let tr = inner.tr;
+    let mut items = Vec::new();
+    if let Some(session) = &row.session {
+        let done = match row.group {
+            AgentGroup::Done => Some(false),
+            AgentGroup::Working | AgentGroup::Merged => None,
+            AgentGroup::Finished | AgentGroup::Empty | AgentGroup::Earlier => Some(true),
+        };
+        if let Some(done) = done {
+            let label = if done {
+                tr.agent_mark_done
+            } else {
+                tr.agent_mark_not_done
+            };
+            let (mark, id, path, session) =
+                (ws.clone(), row.project, row.path.clone(), session.clone());
+            items.push(
+                ContextMenuItem::new(label)
+                    .on_select(move || mark.set_agent_done(id, &path, &session, done)),
+            );
+        }
+    }
+    let snapshot = inner.snapshots.get(&row.project);
+    let worktree = snapshot.and_then(|s| s.worktrees.iter().find(|w| w.path == row.path));
+    if let Some(worktree) = worktree.filter(|w| !w.bare) {
+        let branch = super::rail::branch_name(worktree);
+        let remote = super::rail::remote_items(ws, tr, snapshot, row.project, worktree, &branch);
+        if !items.is_empty() && !remote.is_empty() {
+            items.push(ContextMenuItem::separator());
+        }
+        items.extend(remote);
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut menu = ContextMenu::new().text_size(13.0).row_height(28.0);
+    for item in items {
+        menu = menu.item(item);
+    }
+    Some(menu)
 }
 
 /// `!12 open`, `!12 merged` or `!12 closed`; `None` without a change request.

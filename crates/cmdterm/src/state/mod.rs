@@ -345,6 +345,11 @@ pub struct AgentRecord {
     /// went away.
     #[serde(default, skip_serializing_if = "is_false")]
     pub merged: bool,
+    /// The user marked the session done in the Agents tab, which then
+    /// lists it under Done instead of Finished. Cleared when the agent
+    /// works again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub done: bool,
 }
 
 /// The commits an agent session's worktree was at while the session ran.
@@ -634,10 +639,23 @@ impl WorktreeConfig {
             seen: now,
             work: Some(AgentWork::default()),
             merged: false,
+            done: false,
         });
         let extra = self.agent_sessions.len().saturating_sub(MAX_AGENT_SESSIONS);
         self.agent_sessions.drain(..extra);
         true
+    }
+
+    /// Marks `agent`'s session done or not. Returns whether that changed
+    /// anything; a session the worktree does not keep changes nothing.
+    pub fn set_agent_done(&mut self, agent: &AgentSession, done: bool) -> bool {
+        match self.agent_sessions.iter_mut().find(|r| r.is(agent)) {
+            Some(record) if record.done != done => {
+                record.done = done;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Saves the tabs and the shown one, dropping the fields of older states.
@@ -2511,9 +2529,15 @@ mod tests {
         }
         assert_eq!(config.agent_sessions.len(), MAX_AGENT_SESSIONS);
         assert_eq!(config.agent_sessions[0].session, "s0");
+        // Marked done, and the mark kept through a save.
+        assert!(config.set_agent_done(&session(Some("s0")), true));
+        assert!(!config.set_agent_done(&session(Some("s0")), true));
+        assert!(!config.set_agent_done(&session(Some("gone")), true));
+        assert!(config.agent_sessions[0].done && !config.agent_sessions[1].done);
         let json = serde_json::to_string(&config).unwrap();
         let back: WorktreeConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.agent_sessions, config.agent_sessions);
+        assert!(config.set_agent_done(&session(Some("s0")), false));
     }
 
     #[test]

@@ -986,9 +986,10 @@ pub struct Inner {
     pub tab_window: std::cell::Cell<Option<usize>>,
     /// What the rail lists: projects or agents.
     pub rail_tab: RailTab,
-    /// Whether the Agents tab shows its working worktrees, its merged ones
-    /// and its earlier sessions.
-    pub agents_expanded: [bool; 4],
+    /// Whether the Agents tab shows its working worktrees, its merged ones,
+    /// its earlier, empty and done sessions, by
+    /// [`Workspace::toggle_agent_group`]'s index.
+    pub agents_expanded: [bool; 5],
     /// Busy terminals per project at the last attention change, see
     /// `Workspace::refresh_agent_projects`.
     busy_agents: HashMap<u64, usize>,
@@ -1202,7 +1203,7 @@ impl Workspace {
             rail_auto_hidden: false,
             tab_window: std::cell::Cell::new(None),
             rail_tab: RailTab::Projects,
-            agents_expanded: [false; 4],
+            agents_expanded: [false; 5],
             busy_agents: HashMap::new(),
             forges,
             project_env,
@@ -4043,7 +4044,9 @@ impl Workspace {
                         };
                         let title = Some(terminal.agent_title())
                             .filter(|t| !t.is_empty() && !crate::agents::generic_title(t));
-                        found.push((*project, path.clone(), agent.clone(), title));
+                        // An agent at work again is no longer done.
+                        let working = terminal.session.attention() == Attention::Busy;
+                        found.push((*project, path.clone(), agent.clone(), title, working));
                     }
                 }
             }
@@ -4054,13 +4057,16 @@ impl Workspace {
             let mut inner = self.0.borrow_mut();
             let mut listed = false;
             let mut projects = Vec::new();
-            for (project, path, agent, title) in found {
+            for (project, path, agent, title, working) in found {
                 let config = inner
                     .state
                     .project_mut(project)
                     .and_then(|project| project.worktrees.iter_mut().find(|c| c.path == path));
                 if let Some(config) = config {
                     listed |= config.note_agent_session(&agent, title.as_deref(), now);
+                    if working {
+                        listed |= config.set_agent_done(&agent, false);
+                    }
                 }
                 if !projects.contains(&project) {
                     projects.push(project);
@@ -4075,6 +4081,31 @@ impl Workspace {
                 changed = true;
             }
         }
+        if changed {
+            self.save();
+        }
+    }
+
+    /// Marks `agent`'s session in worktree `path` of project `id` done, which
+    /// moves its row of the Agents tab from Finished to Done, or takes the
+    /// mark away.
+    pub fn set_agent_done(
+        &self,
+        id: u64,
+        path: &Path,
+        agent: &crate::state::AgentSession,
+        done: bool,
+    ) {
+        let changed = {
+            let mut inner = self.0.borrow_mut();
+            let config = (inner.state.project_mut(id))
+                .and_then(|project| project.worktrees.iter_mut().find(|c| c.path == path));
+            let changed = config.is_some_and(|config| config.set_agent_done(agent, done));
+            if changed {
+                inner.dirty.sidebar = true;
+            }
+            changed
+        };
         if changed {
             self.save();
         }
@@ -4508,7 +4539,8 @@ impl Workspace {
     }
 
     /// Expands or collapses the working (0) or merged (1) worktrees, the
-    /// earlier sessions (2) or the empty sessions (3) of the Agents tab.
+    /// earlier sessions (2), the empty sessions (3) or the sessions marked
+    /// done (4) of the Agents tab.
     pub fn toggle_agent_group(&self, group: usize) {
         let mut inner = self.0.borrow_mut();
         if let Some(open) = inner.agents_expanded.get_mut(group) {

@@ -216,7 +216,9 @@ branch is not merged on top, working and merged ones in collapsed groups. Forge
 extensions (`github`, `gitlab`, `bitbucket`, `forgejo`, `gitea`, `azure-devops`) tell it which
 branches are merged. The button beside a row with a change request opens its comments in
 a read-only panel, with each code comment placed on the worktree's current head, also
-after force pushes.
+after force pushes. A row's context menu marks its session done, which moves it into a
+collapsed Done group until the agent works again, and fetches, pulls and pushes the
+worktree's branch like the worktree's menu on the Projects tab.
 
 ### Sandboxes and containers
 

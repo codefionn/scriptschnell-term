@@ -85,6 +85,8 @@ pub enum AgentGroup {
     /// The agent is not working and left nothing to merge: no commit and
     /// no uncommitted change that the main branch lacks.
     Empty,
+    /// The user marked the session done, see [`AgentRecord::done`].
+    Done,
     /// The branch's change request is merged, or the agent's commits were
     /// merged or pushed into the main branch.
     Merged,
@@ -115,6 +117,9 @@ pub struct AgentRow {
     pub resume: Option<AgentSession>,
     /// The terminal the agent runs in; `None` without a live agent.
     pub panel: Option<u64>,
+    /// The agent session the row stands for, when the worktree keeps a
+    /// record of it, which marking it done changes.
+    pub session: Option<AgentSession>,
     /// When an earlier session was seen last, in seconds since the Unix
     /// epoch; 0 for the other rows.
     pub seen: u64,
@@ -754,6 +759,8 @@ impl Inner {
                             AgentGroup::Merged
                         } else if attention == Attention::Busy {
                             AgentGroup::Working
+                        } else if record.is_some_and(|r| r.done) {
+                            AgentGroup::Done
                         } else if !pending && !open && record.is_some_and(AgentRecord::is_empty) {
                             AgentGroup::Empty
                         } else {
@@ -783,6 +790,7 @@ impl Inner {
                             discussions,
                             resume: None,
                             panel: None,
+                            session: record.map(AgentRecord::resume),
                             seen: 0,
                             earlier: false,
                             merged: record.is_some_and(|r| r.merged),
@@ -832,7 +840,9 @@ impl Inner {
                         branch: branch.map(str::to_owned),
                         attention: Attention::None,
                         message: String::new(),
-                        group: if record.is_empty() {
+                        group: if record.done {
+                            AgentGroup::Done
+                        } else if record.is_empty() {
                             AgentGroup::Empty
                         } else {
                             AgentGroup::Earlier
@@ -841,6 +851,7 @@ impl Inner {
                         discussions: false,
                         resume: Some(record.resume()),
                         panel: None,
+                        session: Some(record.resume()),
                         seen: record.seen,
                         earlier: true,
                         merged: record.merged,

@@ -8,6 +8,12 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Rows of the rail's Agents tab have a context menu. "Mark as done" moves a finished
+  agent's session into a collapsed Done group, which the Agents tab's count leaves out,
+  until the agent works again; "Mark as not done" takes the mark back. The menu also
+  fetches, pulls and pushes the worktree's branch, to each remote by name when there are
+  several, like the worktree's menu on the Projects tab. The mark is saved with the
+  session in `state.json`.
 - Going from the settings search to a page scrolls that page to the first setting the
   search found there and puts it in a band. Clicking the page in the nav, Up and Down
   in the find field and Enter there all do it. The page scrolls once per jump, so it

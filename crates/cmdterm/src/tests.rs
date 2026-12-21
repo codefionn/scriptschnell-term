@@ -6067,6 +6067,7 @@ fn empty_sessions_wait_apart_and_merged_sessions_stay_merged() {
             changed: false,
         }),
         merged: false,
+        done: false,
     };
     let id = ws.borrow().state.projects[0].id;
     {
@@ -6132,6 +6133,220 @@ fn empty_sessions_wait_apart_and_merged_sessions_stay_merged() {
     assert!(json.contains("Empty sessions (2)"), "{json}");
     assert!(json.contains("Write the feature"), "{json}");
     assert!(json.contains("merged"), "{json}");
+}
+
+/// A finished agent's row offers to mark its session done, which moves it
+/// into the collapsed Done group until the mark is taken away, and to
+/// fetch and push its worktree's branch like the worktree's own menu.
+#[test]
+fn agent_rows_mark_sessions_done_and_push_their_branch() {
+    use crate::forges::AgentGroup;
+    use crate::i18n::EN;
+    use crate::state::{AgentRecord, AgentWork};
+    use schnellui::a11y::Role;
+    use schnellui::a11y::accesskit_reexport::{Action, ActionRequest, TreeId};
+    use schnellui::a11y::to_access_id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let bare = dir.path().join("origin.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let path = dir.path().join("feature-work");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature-work",
+            path.to_str().unwrap(),
+        ],
+    );
+    let path = cmdterm_env::canonicalize(&path).unwrap();
+    std::fs::write(path.join("feature"), "x\n").unwrap();
+    git(&path, &["add", "feature"]);
+    git(&path, &["commit", "-qm", "feature"]);
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    wait_until(|| {
+        ws.poll();
+        let inner = ws.borrow();
+        (inner.snapshots.values())
+            .any(|s| s.worktrees.len() == 2 && s.landed.len() == 2 && s.remotes.len() == 1)
+    });
+    let id = ws.borrow().state.projects[0].id;
+    ws.borrow_mut()
+        .state
+        .project_mut(id)
+        .unwrap()
+        .worktree_mut(&path)
+        .agent_sessions = vec![AgentRecord {
+        agent: "claude".into(),
+        session: "s1".into(),
+        title: Some("Write the feature".into()),
+        seen: 1,
+        work: Some(AgentWork {
+            start: Some("a".into()),
+            head: Some("b".into()),
+            changed: false,
+        }),
+        merged: false,
+        done: false,
+    }];
+    let group = |ws: &Workspace| ws.borrow().agent_rows()[0].group;
+    assert_eq!(group(&ws), AgentGroup::Finished);
+
+    ws.set_rail_tab(crate::workspace::RailTab::Agents);
+    crate::fit_grid(&ws, VIEWPORT);
+    let open_menu = |app: &mut schnellui::App| {
+        let row = app
+            .find_widget(Role::Button, Some("Write the feature"))
+            .unwrap();
+        assert!(app.dispatch_action(&ActionRequest {
+            action: Action::ShowContextMenu,
+            target_tree: TreeId::ROOT,
+            target_node: to_access_id(row),
+            data: None,
+        }));
+        assert!(app.context_menu_is_open());
+    };
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    open_menu(&mut app);
+    for item in [
+        EN.vcs_fetch.to_owned(),
+        (EN.vcs_pull)("feature-work"),
+        (EN.vcs_push)("feature-work"),
+    ] {
+        assert!(
+            app.find_widget(Role::MenuItem, Some(&item)).is_some(),
+            "{item}"
+        );
+    }
+    let item = app
+        .find_widget(Role::MenuItem, Some(EN.agent_mark_done))
+        .unwrap();
+    app.activate_context_menu_item(item).unwrap();
+    assert_eq!(group(&ws), AgentGroup::Done);
+    let saved = ws.borrow().state.projects[0]
+        .worktree(&path)
+        .unwrap()
+        .agent_sessions[0]
+        .done;
+    assert!(saved);
+
+    // Done waits collapsed, and the Agents tab counts nothing finished.
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let json = app.a11y_json();
+    assert!(json.contains("Done (1)"), "{json}");
+    assert!(json.contains("No finished agents"), "{json}");
+    assert!(!json.contains("Write the feature"), "{json}");
+
+    // Expanded, the row takes the mark away and pushes its branch.
+    ws.toggle_agent_group(4);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    open_menu(&mut app);
+    assert!(
+        app.find_widget(Role::MenuItem, Some(EN.agent_mark_done))
+            .is_none()
+    );
+    let item = app
+        .find_widget(Role::MenuItem, Some(&(EN.vcs_push)("feature-work")))
+        .unwrap();
+    app.activate_context_menu_item(item).unwrap();
+    let pushed = (EN.vcs_pushed)("feature-work", "origin");
+    wait_until(|| {
+        ws.poll();
+        ws.borrow()
+            .notices
+            .iter()
+            .any(|notice| notice.text == pushed)
+    });
+    git(
+        &bare,
+        &["show-ref", "-q", "--verify", "refs/heads/feature-work"],
+    );
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    open_menu(&mut app);
+    let item = app
+        .find_widget(Role::MenuItem, Some(EN.agent_mark_not_done))
+        .unwrap();
+    app.activate_context_menu_item(item).unwrap();
+    assert_eq!(group(&ws), AgentGroup::Finished);
+}
+
+/// A session marked done comes back among the finished agents once its
+/// agent works again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_marked_done_is_finished_again_when_its_agent_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    // Names its session and reports its turn done, then busy for every
+    // line it reads.
+    let script = repo.join("bin/cmdterm-test-agent");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         printf '\\033]1337;SetUserVar=cmdterm_session=%s\\007' \"$(printf test-agent:s1 | base64)\"\n\
+         printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf done | base64)\"\n\
+         while read line; do\n\
+         printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf busy | base64)\"\n\
+         done\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    crate::fit_grid(&ws, VIEWPORT);
+    let first = ws.with_active(|live| live.unwrap().focused_panel().unwrap().0);
+    ws.close_panel(first);
+    ws.open_terminal(None, None);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    let agent = ws.active_terminal().unwrap();
+    let id = ws.borrow().state.projects[0].id;
+    // Typed once the shell drew its prompt.
+    crate::agents::resume_in(
+        agent.session.input(),
+        "test-agent",
+        Some(script.display().to_string()),
+        false,
+        None,
+    );
+    let done = |ws: &Workspace| {
+        let inner = ws.borrow();
+        let config = inner.state.projects[0].worktree(&repo)?;
+        Some(config.agent_sessions.first()?.done)
+    };
+    wait_until(|| {
+        ws.poll();
+        app.frame();
+        agent.session.attention() == crate::term::Attention::Done && done(&ws).is_some()
+    });
+    let session = agent.agent_session.borrow().clone().unwrap();
+    ws.set_agent_done(id, &repo, &session, true);
+    assert_eq!(done(&ws), Some(true));
+
+    let typed =
+        app.dispatch_focused_input(FocusedInputEvent::Ime(RawImeEvent::Commit("go\r".into())));
+    assert!(typed.is_handled());
+    wait_until(|| {
+        ws.poll();
+        app.frame();
+        done(&ws) == Some(false)
+    });
 }
 
 #[test]
