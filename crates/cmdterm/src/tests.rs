@@ -498,10 +498,10 @@ fn palette_fixture(dir: &Path) -> (Workspace, schnellui::App) {
 }
 
 fn palette_input_is_focused(app: &schnellui::App) -> bool {
-    use crate::ui::{InputMode, PALETTE_INPUT, PALETTE_PANEL_INPUT};
+    use crate::ui::{InputMode, PALETTE_INPUT, PALETTE_LOGIN_INPUT, PALETTE_PANEL_INPUT};
     let focused = app.focused_widget();
     focused.is_some()
-        && [PALETTE_INPUT, PALETTE_PANEL_INPUT]
+        && [PALETTE_INPUT, PALETTE_PANEL_INPUT, PALETTE_LOGIN_INPUT]
             .into_iter()
             .chain(InputMode::ALL.map(InputMode::input_name))
             .any(|name| app.find_widget(schnellui::a11y::Role::TextInput, Some(name)) == focused)
@@ -617,6 +617,74 @@ fn configured_agents_can_be_started_from_both_palette_lists() {
     ws.close_palette();
     ws.open_palette(None);
     assert_eq!(starts(&ws), expected);
+}
+
+#[test]
+fn log_in_to_agents_starts_the_machines_agents_in_a_global_session() {
+    use crate::agents::Agent;
+    use crate::ui::{LoginTarget, PaletteAction, palette_entries};
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _app) = palette_fixture(dir.path());
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let home = cmdterm_env::canonicalize(&home).unwrap();
+
+    // The palette's row lists the machines, this one first, and Escape
+    // goes back to the actions.
+    ws.open_palette(None);
+    ws.set_palette_query("Log in to agents");
+    ws.palette_enter();
+    let first = palette_entries(&ws.borrow()).into_iter().next().unwrap();
+    assert_eq!(first.label, "This machine");
+    assert!(matches!(first.action, PaletteAction::LoginAgentsOn(_)));
+    ws.palette_escape();
+    assert!(ws.palette_is_open());
+    assert!(ws.borrow().palette.login.is_none());
+    ws.close_palette();
+
+    let target = LoginTarget {
+        label: "This machine".into(),
+        location: home.to_str().unwrap().into(),
+    };
+    let settled = |ws: &Workspace| {
+        wait_until(|| {
+            ws.poll();
+            ws.borrow().pending_projects.is_empty()
+        });
+    };
+    // Without agents set up there it says so.
+    (ws.borrow().settings_ui.agents).set_configured(cmdterm_env::Environment::Local, Vec::new());
+    ws.login_agents_on(&target);
+    settled(&ws);
+    let notice = "No agents are set up on This machine. Set them up on the Agents settings page.";
+    assert!(ws.borrow().notices.iter().any(|n| n.text == notice));
+    let global = {
+        let inner = ws.borrow();
+        let global = inner.state.projects.iter().find(|p| p.is_global()).unwrap();
+        assert!(global.temporary);
+        assert_eq!(inner.state.active_project, Some(global.id));
+        global.id
+    };
+    let before = panel_titles(&ws).len();
+
+    // With agents, each starts in the session, also when another project
+    // was shown meanwhile.
+    let other = (ws.borrow().state.projects.iter())
+        .find(|p| !p.is_global())
+        .unwrap()
+        .id;
+    ws.select_project(other);
+    (ws.borrow().settings_ui.agents).set_configured(
+        cmdterm_env::Environment::Local,
+        vec![Agent::ClaudeCode, Agent::Pi],
+    );
+    ws.login_agents_on(&target);
+    settled(&ws);
+    assert_eq!(ws.borrow().state.active_project, Some(global));
+    let titles = panel_titles(&ws);
+    assert_eq!(titles.len(), before + 2);
+    assert!(titles.iter().any(|t| t == "Claude Code"), "{titles:?}");
+    assert!(titles.iter().any(|t| t == "pi"), "{titles:?}");
 }
 
 #[test]

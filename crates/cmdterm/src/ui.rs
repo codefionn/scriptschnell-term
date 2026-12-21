@@ -34,8 +34,9 @@ pub use palette::first_clone_target;
 #[cfg(test)]
 pub use palette::{Action as PaletteAction, entries as palette_entries};
 pub use palette::{
-    CloneTarget, InputMode, PALETTE_BRANCH_INPUT, PALETTE_INPUT, PALETTE_PANEL_INPUT,
-    PALETTE_VM_INPUT, PaletteState, footer as palette_footer, list as palette_list, palette,
+    CloneTarget, InputMode, LoginTarget, PALETTE_BRANCH_INPUT, PALETTE_INPUT, PALETTE_LOGIN_INPUT,
+    PALETTE_PANEL_INPUT, PALETTE_VM_INPUT, PaletteState, footer as palette_footer,
+    list as palette_list, palette,
 };
 pub use panel::{pane_titles, panel};
 #[cfg(test)]

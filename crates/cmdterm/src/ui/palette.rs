@@ -39,6 +39,9 @@ pub const PALETTE_INPUT: &str = "Command palette";
 pub const PALETTE_BRANCH_INPUT: &str = "Worktree branch";
 /// Accessible name of the field of the new panel menu.
 pub const PALETTE_PANEL_INPUT: &str = "Find a panel";
+/// Accessible name of the field of the list of machines to log in to
+/// agents on.
+pub const PALETTE_LOGIN_INPUT: &str = "Find a machine";
 /// Accessible name of the VM name input of [`InputMode::Clone`].
 pub const PALETTE_VM_INPUT: &str = "Clone VM name";
 /// Folder a clone goes into until the user types another.
@@ -248,6 +251,9 @@ pub struct PaletteState {
     /// A row whose action cannot be undone, after its first Enter or click:
     /// the second one runs it.
     pub armed: Option<usize>,
+    /// Lists the machines Log in to agents can start the agents on
+    /// instead of every action, while `Some`.
+    pub login: Option<Vec<LoginTarget>>,
     /// How far the list is scrolled, in pixels.
     pub offset: f32,
     /// The user scrolled the list since the highlight last moved, so a
@@ -312,6 +318,16 @@ impl CloneTarget {
     }
 }
 
+/// A machine to log in to agents on: a global session opens there and
+/// every agent set up on it starts in a tab of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginTarget {
+    pub label: String,
+    /// Where the session opens, as [`Workspace::open_global_session`]
+    /// takes it.
+    pub location: String,
+}
+
 /// The target the clone dialog highlights first: the one cloned to last
 /// time, else the first remote machine, else this machine.
 pub fn first_clone_target(targets: &[CloneTarget], last: Option<&str>) -> usize {
@@ -350,6 +366,11 @@ pub enum Action {
     StartAgent(Agent),
     /// Starts the default agent in a new terminal.
     NewAgent,
+    /// Lists the machines to log in to agents on.
+    LoginAgents,
+    /// Opens a global session on a machine and starts every agent set up
+    /// there, so the user can log in to each.
+    LoginAgentsOn(LoginTarget),
     Files,
     Explore,
     Review,
@@ -516,6 +537,8 @@ pub enum Group {
     Worktrees,
     Runtime,
     Extensions,
+    /// The machines of the Log in to agents list.
+    Machines,
 }
 
 impl Group {
@@ -530,6 +553,7 @@ impl Group {
             Group::Worktrees => tr.palette_group_worktrees,
             Group::Runtime => tr.palette_group_runtime,
             Group::Extensions => tr.palette_group_extensions,
+            Group::Machines => tr.palette_group_machines,
         }
     }
 }
@@ -592,6 +616,13 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
     let start_agents = agents
         .into_iter()
         .map(|agent| plain(&(tr.start_agent)(agent.name()), Action::StartAgent(agent)));
+    if let Some(targets) = &inner.palette.login {
+        let mut out: Vec<Entry> = (targets.iter())
+            .map(|target| plain(&target.label, Action::LoginAgentsOn(target.clone())))
+            .collect();
+        group(&mut out, 0, Group::Machines);
+        return out;
+    }
     if inner.palette.new_panel {
         // Headed like the palette's own list: shells, agents, then panels.
         let mut out = vec![plain(tr.new_shell, Action::NewShell)];
@@ -643,6 +674,7 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
     let agents = out.len();
     out.push(plain(tr.new_agent, Action::NewAgent));
     out.extend(start_agents);
+    out.push(plain(tr.login_agents_ask, Action::LoginAgents));
     group(&mut out, agents, Group::Agents);
     let panels = out.len();
     out.push(plain(tr.new_shell, Action::NewShell));
@@ -1124,6 +1156,14 @@ impl Workspace {
         inner.dirty.palette = true;
     }
 
+    /// The palette listing the machines to log in to agents on: this one,
+    /// its VMs and the trusted remote machines.
+    pub fn open_login_list(&self) {
+        let targets = self.login_targets();
+        self.show_palette(None, false);
+        self.borrow_mut().palette.login = Some(targets);
+    }
+
     /// Checks which coding agents the active project's machine has an
     /// integration for, once per machine, so the lists can offer to start
     /// them. The rows appear when the check is done.
@@ -1440,6 +1480,8 @@ impl Workspace {
             Action::NewShellWith { name, argv } => self.open_terminal(Some(argv), Some(name)),
             Action::StartAgent(agent) => self.start_agent(agent),
             Action::NewAgent => self.open_default_agent(),
+            Action::LoginAgents => self.open_login_list(),
+            Action::LoginAgentsOn(target) => self.login_agents_on(&target),
             Action::Files if new_panel => self.open(crate::state::PanelSpec::Files { file: None }),
             Action::Files => self.open_files(),
             Action::Explore => self.open_explore(false),
@@ -1616,16 +1658,19 @@ impl Workspace {
     /// The rail opens [`InputMode::WorktreeFrom`], so Escape closes it.
     /// [`InputMode::Clone`] goes back to the project input with the URL.
     pub fn palette_escape(&self) {
-        let (input, new_panel, from_add, url) = {
+        let (input, new_panel, from_add, url, login) = {
             let palette = &self.borrow().palette;
             (
                 palette.input,
                 palette.new_panel,
                 palette.from_add,
                 palette.clone_url.clone(),
+                palette.login.is_some(),
             )
         };
-        if input == Some(InputMode::Clone) {
+        if login {
+            self.show_palette(None, false);
+        } else if input == Some(InputMode::Clone) {
             self.show_palette(Some(InputMode::Project), false);
             self.borrow_mut().palette.query = url;
         } else if input.is_some() && input != Some(InputMode::WorktreeFrom) {
@@ -1649,6 +1694,7 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     let empty = query.trim().is_empty();
     let mode = inner.palette.input;
     let new_panel = inner.palette.new_panel;
+    let login = inner.palette.login.is_some();
     let regions = inner.regions;
     let scheme = inner.scheme;
     let tr = inner.tr;
@@ -1668,6 +1714,8 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     let typed = ws.clone();
     let list_prompt = if new_panel {
         tr.prompt_panel
+    } else if login {
+        tr.prompt_login_machine
     } else {
         tr.prompt_command
     };
@@ -1695,6 +1743,7 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
             match mode {
                 Some(mode) => mode.input_name(),
                 None if new_panel => PALETTE_PANEL_INPUT,
+                None if login => PALETTE_LOGIN_INPUT,
                 None => PALETTE_INPUT,
             }
             .into(),
@@ -1830,6 +1879,8 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     Box::new(
         Dialog::new(if new_panel {
             tr.new_panel
+        } else if login {
+            tr.login_agents_ask.trim_end_matches('…')
         } else {
             tr.command_palette
         })
@@ -2088,7 +2139,10 @@ fn clone_body(ws: &Workspace, body: Column, folder_input: impl View + 'static) -
 /// places to clone to. Clicking a place picks it; Enter clones. The rows
 /// scroll under the wheel; the arrow keys scroll the highlight into view.
 pub fn list(ws: &Workspace) -> impl View + use<> {
-    let lists_panels = ws.borrow().palette.new_panel;
+    let (lists_panels, lists_machines) = {
+        let palette = &ws.borrow().palette;
+        (palette.new_panel, palette.login.is_some())
+    };
     let (rows, keys, highlight, armed, headed, wheeled, offset, regions, scheme, tr) = {
         let inner = ws.borrow();
         let rows = if inner.palette.input == Some(InputMode::Clone) {
@@ -2273,6 +2327,8 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
             Scroll::new()
                 .label(if lists_panels {
                     tr.new_panel
+                } else if lists_machines {
+                    tr.login_agents_ask.trim_end_matches('…')
                 } else {
                     tr.command_palette
                 })

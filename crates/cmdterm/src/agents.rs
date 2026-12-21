@@ -37,7 +37,7 @@
 
 mod custom;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -3809,6 +3809,8 @@ pub struct AgentSetup {
     /// so the palette can offer to start them. An entry exists from the
     /// first check of that environment on.
     configured: Arc<Mutex<HashMap<Environment, Vec<Agent>>>>,
+    /// The environments a [`Self::probe`] still checks.
+    probing: Arc<Mutex<HashSet<Environment>>>,
     /// Installs and removals that finished since the UI last looked.
     finished: Arc<Mutex<Vec<AgentChange>>>,
     /// The [`custom_revision`] the probes in `configured` saw. Extension
@@ -3854,6 +3856,15 @@ impl AgentSetup {
             .unwrap_or_default()
     }
 
+    /// The agents set up on `env` once a check of it finished, `None`
+    /// before or while it runs.
+    pub fn checked(&self, env: &Environment) -> Option<Vec<Agent>> {
+        if self.probing.lock().ok()?.contains(env) {
+            return None;
+        }
+        self.configured.lock().ok()?.get(env).cloned()
+    }
+
     /// Checks every agent on `env` unless an earlier check covered it.
     pub fn probe(&self, env: &Environment, wake: Arc<OnceLock<RedrawSignal>>) {
         let Ok(mut configured) = self.configured.lock() else {
@@ -3867,6 +3878,9 @@ impl AgentSetup {
             return;
         }
         configured.insert(env.clone(), Vec::new());
+        if let Ok(mut probing) = self.probing.lock() {
+            probing.insert(env.clone());
+        }
         drop(configured);
         let setup = self.clone();
         let env = env.clone();
@@ -3877,6 +3891,9 @@ impl AgentSetup {
                 for agent in Agent::all() {
                     let status = check(&home, agent).unwrap_or_else(Status::Failed);
                     setup.note_configured(agent, &env, &status);
+                }
+                if let Ok(mut probing) = setup.probing.lock() {
+                    probing.remove(&env);
                 }
                 setup.signal(&wake);
             });

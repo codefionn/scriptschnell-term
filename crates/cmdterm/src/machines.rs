@@ -21,7 +21,7 @@ use cmdterm_remote::{Paths, image};
 use schnellui::RedrawSignal;
 use serde_json::Value;
 
-use crate::ui::{CloneTarget, InputMode};
+use crate::ui::{CloneTarget, InputMode, LoginTarget};
 use crate::workspace::Workspace;
 
 /// What the pages show, read again when a page opens and after each change.
@@ -1389,6 +1389,33 @@ impl Workspace {
                 devcontainer: true,
             });
             targets.push(CloneTarget::MachineVm(address));
+        }
+        targets
+    }
+
+    /// Where Log in to agents can start the agents: this machine, its VMs
+    /// and the hosts of the remote machines it trusts, each in its home.
+    pub fn login_targets(&self) -> Vec<LoginTarget> {
+        let tr = self.tr();
+        let mut targets = vec![LoginTarget {
+            label: tr.login_here.to_owned(),
+            location: "~".to_owned(),
+        }];
+        for target in self.clone_targets() {
+            match target {
+                CloneTarget::Vm(name) => targets.push(LoginTarget {
+                    label: (tr.login_in_vm)(&name),
+                    location: format!("vm://{name}/~"),
+                }),
+                CloneTarget::Machine {
+                    address,
+                    devcontainer: false,
+                } => targets.push(LoginTarget {
+                    label: (tr.login_on)(&address),
+                    location: format!("cmdterm://{address}/~"),
+                }),
+                _ => {}
+            }
         }
         targets
     }

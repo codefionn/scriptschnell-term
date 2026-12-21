@@ -8,6 +8,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- "Log in to agents…" in the command palette lists this machine, its VMs and the
+  trusted remote machines. Picking one opens a temporary global session in that
+  machine's home and starts every agent set up there in a tab of its own, so you can
+  run each agent's login flow. Without set up agents a notice points to the Agents
+  settings page.
 - Rows of the rail's Agents tab have a context menu. "Mark as done" moves a finished
   agent's session into a collapsed Done group, which the Agents tab's count leaves out,
   until the agent works again; "Mark as not done" takes the mark back. The menu also

@@ -812,9 +812,13 @@ fn build_app(ws: &Workspace, viewport: Size) -> App {
             key == UiKey::Escape && keys.refocus_panel()
         });
     }
-    let palette_fields = [ui::PALETTE_INPUT, ui::PALETTE_PANEL_INPUT]
-        .into_iter()
-        .chain(ui::InputMode::ALL.map(ui::InputMode::input_name));
+    let palette_fields = [
+        ui::PALETTE_INPUT,
+        ui::PALETTE_PANEL_INPUT,
+        ui::PALETTE_LOGIN_INPUT,
+    ]
+    .into_iter()
+    .chain(ui::InputMode::ALL.map(ui::InputMode::input_name));
     for name in palette_fields {
         let keys = ws.clone();
         app.register_focused_key_handler(Role::TextInput, Some(name), move |key| {

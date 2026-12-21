@@ -840,6 +840,16 @@ pub enum FolderTarget {
 /// A folder from the native folder chooser and the input it goes into.
 pub type PickedFolder = (FolderTarget, PathBuf);
 
+/// A Log in to agents run, see [`Workspace::login_agents_on`].
+struct PendingLogin {
+    /// The location its global session opens in.
+    input: String,
+    /// The machine, as the list of machines named it.
+    label: String,
+    /// The session, once it opened.
+    session: Option<u64>,
+}
+
 pub struct Inner {
     pub state: AppState,
     store: StateStore,
@@ -863,6 +873,9 @@ pub struct Inner {
     force_remove_armed: Option<(u64, PathBuf)>,
     /// The ones of `pending_projects` that open as local sessions.
     temporary_inputs: Vec<String>,
+    /// The Log in to agents run waiting for its global session to open
+    /// and for the check of the agents set up on its machine.
+    pending_login: Option<PendingLogin>,
     pub ext: ExtensionHost,
     requests: Vec<Request>,
     vcs: VcsWorker,
@@ -1187,6 +1200,7 @@ impl Workspace {
             tasks: crate::tasks::Schedule::default(),
             control: None,
             control_seen: 0,
+            pending_login: None,
             launches: Vec::new(),
             unloaded_launches: Vec::new(),
             launches_allowed: Vec::new(),
@@ -1549,6 +1563,60 @@ impl Workspace {
             env,
             path,
         });
+    }
+
+    /// Opens a global session in the home of `target` and starts every
+    /// agent set up on that machine in a tab of its own, where the user
+    /// logs in to each. The agents start once the session opened and the
+    /// check of the machine's agents finished.
+    pub fn login_agents_on(&self, target: &crate::ui::LoginTarget) {
+        self.0.borrow_mut().pending_login = Some(PendingLogin {
+            input: target.location.clone(),
+            label: target.label.clone(),
+            session: None,
+        });
+        self.open_global_session(&target.location);
+    }
+
+    /// Starts the agents of the pending Log in to agents run, once its
+    /// session is open and its machine's agents were checked.
+    fn start_login_agents(&self) {
+        let (id, env, label) = {
+            let mut inner = self.0.borrow_mut();
+            let Some(PendingLogin {
+                session: Some(id),
+                label,
+                ..
+            }) = &inner.pending_login
+            else {
+                return;
+            };
+            let (id, label) = (*id, label.clone());
+            let Some(env) = inner.state.project(id).map(|p| p.env.clone()) else {
+                inner.pending_login = None;
+                return;
+            };
+            (id, env, label)
+        };
+        let setup = self.0.borrow().settings_ui.agents.clone();
+        // Tests mark the agents they want as set up instead.
+        if !cfg!(test) {
+            setup.probe(&env, self.redraw_handle());
+        }
+        let Some(agents) = setup.checked(&env) else {
+            return;
+        };
+        self.0.borrow_mut().pending_login = None;
+        if agents.is_empty() {
+            self.notify((self.tr().login_no_agents)(&label));
+            return;
+        }
+        if self.0.borrow().state.active_project != Some(id) {
+            self.select_project(id);
+        }
+        for agent in agents {
+            self.start_agent(agent);
+        }
     }
 
     /// Keeps a local or global session: it is saved from now on and comes
@@ -3348,6 +3416,7 @@ impl Workspace {
             }
         }
         self.check_waiting();
+        let agents_checked;
         {
             let mut inner = self.0.borrow_mut();
             if inner.settings_ui.machines.folders.changed() && inner.palette.open {
@@ -3386,6 +3455,7 @@ impl Workspace {
             if agents && inner.palette.open && inner.palette.input.is_none() {
                 inner.dirty.palette_list = true;
             }
+            agents_checked = agents;
             if inner.notifications.changed() {
                 // Results that arrive while the overlay is open, such as an
                 // update it ran, are read on arrival.
@@ -3397,6 +3467,10 @@ impl Workspace {
                 inner.dirty.sidebar = true;
                 inner.dirty.notifications |= inner.notifications_open;
             }
+        }
+        // A check of the agents of a Log in to agents run's machine ended.
+        if agents_checked && self.0.borrow().pending_login.is_some() {
+            self.start_login_agents();
         }
         let due = self.0.borrow().notifications.take_due();
         if due && self.0.borrow().settings.check_updates {
@@ -3807,6 +3881,16 @@ impl Workspace {
                     .add_global_session(name, env, root);
                 self.select_project(id);
                 self.save();
+                let login = match &mut self.0.borrow_mut().pending_login {
+                    Some(login) if login.input == input => {
+                        login.session = Some(id);
+                        true
+                    }
+                    _ => false,
+                };
+                if login {
+                    self.start_login_agents();
+                }
             }
             Reply::DiscoverFailed {
                 input,
@@ -3814,6 +3898,12 @@ impl Workspace {
                 global,
             } => {
                 let temporary = self.clear_pending(&input);
+                {
+                    let mut inner = self.0.borrow_mut();
+                    if (inner.pending_login.as_ref()).is_some_and(|login| login.input == input) {
+                        inner.pending_login = None;
+                    }
+                }
                 let address = parse_location(&input)
                     .and_then(|(env, _)| crate::machines::remote_address(&env).map(str::to_owned));
                 // A remote machine's refusal says what to do about it, and

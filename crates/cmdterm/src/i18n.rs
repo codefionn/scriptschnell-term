@@ -1075,6 +1075,16 @@ pub struct Strings {
     /// Palette entries for each trusted remote machine.
     pub palette_open_on: fn(&str) -> String,
     pub palette_add_machine: &'static str,
+    /// Opens the list of machines to start every set up agent on, for
+    /// their login flows.
+    pub login_agents_ask: &'static str,
+    pub prompt_login_machine: &'static str,
+    pub palette_group_machines: &'static str,
+    pub login_here: &'static str,
+    pub login_in_vm: fn(&str) -> String,
+    pub login_on: fn(&str) -> String,
+    /// No agent has an integration on the machine picked for the login.
+    pub login_no_agents: fn(&str) -> String,
     /// The project prompt's folders on another machine.
     pub folders_loading: &'static str,
     pub folder_named: fn(&str) -> String,
@@ -2795,6 +2805,15 @@ pub static EN: Strings = Strings {
     key_fingerprint_named: |name, fingerprint| format!("Key fingerprint of {name} {fingerprint}"),
     palette_open_on: |address| format!("Open project on remote machine {address}…"),
     palette_add_machine: "Add remote machine…",
+    login_agents_ask: "Log in to agents…",
+    prompt_login_machine: "Machine to log in on",
+    palette_group_machines: "Machines",
+    login_here: "This machine",
+    login_in_vm: |name| format!("VM {name} on this machine"),
+    login_on: |address| format!("Remote machine {address}"),
+    login_no_agents: |machine| {
+        format!("No agents are set up on {machine}. Set them up on the Agents settings page.")
+    },
     folders_loading: "Listing folders…",
     folder_named: |name| format!("Folder {name}"),
     folders_failed: |why| format!("Cannot list its folders: {why}"),
@@ -4359,6 +4378,17 @@ pub static DE: Strings = Strings {
     },
     palette_open_on: |address| format!("Projekt auf entferntem Rechner {address} öffnen…"),
     palette_add_machine: "Entfernten Rechner hinzufügen…",
+    login_agents_ask: "Bei Agenten anmelden…",
+    prompt_login_machine: "Rechner für die Anmeldung",
+    palette_group_machines: "Rechner",
+    login_here: "Dieser Rechner",
+    login_in_vm: |name| format!("VM {name} auf diesem Rechner"),
+    login_on: |address| format!("Entfernter Rechner {address}"),
+    login_no_agents: |machine| {
+        format!(
+            "Auf {machine} sind keine Agenten eingerichtet. Richte sie auf der Einstellungsseite Agenten ein."
+        )
+    },
     folders_loading: "Ordner werden gelistet…",
     folder_named: |name| format!("Ordner {name}"),
     folders_failed: |why| format!("Ordner nicht lesbar: {why}"),
