@@ -249,14 +249,7 @@ fn switch_row(
                 Column::new()
                     .width(text_width)
                     .gap(2.0)
-                    .child(ThemeProvider::new(
-                        title_theme,
-                        if super::settings::found_color(title).is_some() {
-                            Text::new(title).size(13.0).bold()
-                        } else {
-                            Text::new(title).size(13.0)
-                        },
-                    ))
+                    .child(found_title(title_theme, title))
                     .child(ThemeProvider::new(
                         scheme.muted_theme(),
                         Text::new(subtitle).size(12.5).wrap(WrapMode::Word),
@@ -281,14 +274,7 @@ fn slider_row(scheme: &Scheme, title: &'static str, subtitle: String, slider: Sl
     Column::new()
         .width(switch_row_width())
         .gap(2.0)
-        .child(ThemeProvider::new(
-            title_theme,
-            if super::settings::found_color(title).is_some() {
-                Text::new(title).size(13.0).bold()
-            } else {
-                Text::new(title).size(13.0)
-            },
-        ))
+        .child(found_title(title_theme, title))
         .child(ThemeProvider::new(
             scheme.muted_theme(),
             Text::new(subtitle).size(12.5).wrap(WrapMode::Word),
@@ -297,6 +283,19 @@ fn slider_row(scheme: &Scheme, title: &'static str, subtitle: String, slider: Sl
             scheme.switch_theme(),
             slider.fill().name(title),
         ))
+}
+
+/// The title of a switch or slider row: bold, and in a band when the user
+/// went to it from the settings search, if the search found it.
+fn found_title(theme: schnellui::widgets::Theme, title: &'static str) -> Box<dyn View> {
+    if super::settings::found_color(title).is_some() {
+        Box::new(super::settings::FoundMark::title(ThemeProvider::new(
+            theme,
+            Text::new(title).size(13.0).bold(),
+        )))
+    } else {
+        Box::new(ThemeProvider::new(theme, Text::new(title).size(13.0)))
+    }
 }
 
 /// Room at a row's end for its switch.

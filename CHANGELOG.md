@@ -8,6 +8,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Going from the settings search to a page scrolls that page to the first setting the
+  search found there and puts it in a band. Clicking the page in the nav, Up and Down
+  in the find field and Enter there all do it. The page scrolls once per jump, so it
+  stays where you scroll it afterwards, and the band goes away with another page or
+  another search.
 - Agents read and search the settings through the control socket. `GET /v1/settings`
   (`control settings [KEY...]`) answers `settings.json` or only the keys named, and
   `GET /v1/settings/search?q=` (`control settings-search WORDS`) finds keys by name and

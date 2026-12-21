@@ -24,8 +24,8 @@ use schnellui::layout::EdgeInsets;
 use schnellui::scene::{Color, Point, Size};
 use schnellui::widgets::{
     Align, Badge, Button, ButtonAppearance, Column, ComboBox, ComboBoxOption, Dialog,
-    DialogPosition, Dropdown, DropdownOption, Justify, ListRow, LoadingSpinner, Pad, PasswordInput,
-    Row, Scroll, Switch, Text, TextInput, Theme, ThemeProvider, View, WrapMode,
+    DialogPosition, Dropdown, DropdownOption, Justify, ListRow, LoadingSpinner, Pad, Panel,
+    PasswordInput, Row, Scroll, Switch, Text, TextInput, Theme, ThemeProvider, View, WrapMode,
 };
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,104 @@ thread_local! {
     /// marks their titles there.
     static FOUND: std::cell::RefCell<(Vec<String>, Option<Theme>)> =
         const { std::cell::RefCell::new((Vec::new(), None)) };
+    /// The band for the found setting the user went to from the nav, taken
+    /// by the first [`FoundMark`] the overlay builds.
+    static JUMP: std::cell::Cell<Option<Jump>> = const { std::cell::Cell::new(None) };
+}
+
+/// How [`FoundMark`] marks the setting the user went to.
+#[derive(Clone, Copy)]
+struct Jump {
+    /// The band behind the setting.
+    band: Color,
+    /// Whether the page scrolls to it in this build.
+    reveal: bool,
+    /// The page's height, so the setting scrolls to the top of the page
+    /// rather than just into view at its bottom edge.
+    height: f32,
+}
+
+/// Room kept above the setting a page scrolls to.
+const JUMP_AIR: f32 = 8.0;
+
+/// A setting the search found, in a band when it is the first such setting
+/// on the page the user went to from the nav. The page scrolls to the band
+/// once after the jump. Which setting is first is decided when the overlay
+/// is built, in the order the page shows them.
+pub(super) struct FoundMark<V> {
+    view: V,
+    insets: EdgeInsets,
+}
+
+impl<V: View> FoundMark<V> {
+    /// A found setting's title: the band leaves some room around its text.
+    pub(super) fn title(view: V) -> Self {
+        Self {
+            view,
+            insets: EdgeInsets {
+                left: 6.0,
+                right: 6.0,
+                top: 2.0,
+                bottom: 2.0,
+            },
+        }
+    }
+
+    /// A found row: the band lies right behind it.
+    fn row(view: V) -> Self {
+        Self {
+            view,
+            insets: EdgeInsets::default(),
+        }
+    }
+}
+
+impl<V: View> View for FoundMark<V> {
+    fn build(
+        self: Box<Self>,
+        ctx: &mut schnellui::widgets::BuildCtx,
+        parent: Option<schnellui::scene::WidgetId>,
+    ) -> schnellui::scene::WidgetId {
+        let FoundMark { view, insets } = *self;
+        let Some(jump) = JUMP.with(std::cell::Cell::take) else {
+            return Box::new(view).build(ctx, parent);
+        };
+        let band = Panel::new()
+            .surface(jump.band)
+            .no_outline()
+            .radius(4.0)
+            .insets(insets)
+            .child(view);
+        let id = Box::new(band).build(ctx, parent);
+        if jump.reveal {
+            // A box out of flow from a step above the band down a page's
+            // height: showing it puts the band at the top of the page.
+            use schnellui::layout::{Container, ContainerStyle};
+            let probe = ctx
+                .scene
+                .insert(schnellui::scene::WidgetKind::Pad, Some(id));
+            let mut style = ContainerStyle::new(Container::Pad(EdgeInsets::default()));
+            style.anchor = Some(Point {
+                x: 0.0,
+                y: -JUMP_AIR,
+            });
+            style.width = Some(1.0);
+            style.height = Some(jump.height);
+            ctx.layout.set_container(probe, style);
+            schnellui::widgets::request_reveal(&ctx.runtime, probe);
+        }
+        id
+    }
+}
+
+/// `row`, the row of a setting titled `title`, in a [`FoundMark`] when the
+/// search found it.
+fn found_mark(title: &str, row: impl View) -> Box<dyn View> {
+    if found_theme(title).is_some() {
+        Box::new(FoundMark::row(row))
+    } else {
+        Box::new(row)
+    }
 }
 
 /// The color that marks a setting titled `title` as one the search found,
@@ -388,6 +486,14 @@ pub struct SettingsState {
     pub page_query: String,
     /// Whether that field is being typed in, so a rebuild keeps focus in it.
     pub finding_page: bool,
+    /// The user went from the search to the shown page, by its row in the
+    /// nav, Up or Down in the find field or Enter there: the first setting
+    /// the search found on it shows in a band until the page or the search
+    /// changes.
+    pub found_jump: bool,
+    /// The next build scrolls the page to that setting. Set once per jump,
+    /// so a later rebuild leaves the page where the user scrolled it.
+    pub found_reveal: bool,
     /// A typed extension setting changed; the extensions reload when the
     /// user leaves the page.
     pub extensions_stale: bool,
@@ -735,6 +841,8 @@ impl Workspace {
             // over from the last time, and with focus in the find field, so
             // typing searches at once.
             inner.settings_ui.page_query.clear();
+            inner.settings_ui.found_jump = false;
+            inner.settings_ui.found_reveal = false;
             inner.settings_ui.finding_page = true;
             inner.settings_ui.finding_extension = false;
             inner.settings_ui.finding_log = false;
@@ -909,6 +1017,8 @@ impl Workspace {
             }
             inner.settings_ui.page_query.clear();
             inner.settings_ui.page_query.push_str(query);
+            inner.settings_ui.found_jump = false;
+            inner.settings_ui.found_reveal = false;
             inner.dirty.settings = true;
             let tr = inner.tr;
             let no_shells = inner.shells.is_empty();
@@ -984,7 +1094,24 @@ impl Workspace {
         };
         self.switch_settings_section(next);
         self.find_page_focused();
+        self.go_to_found_setting();
         true
+    }
+
+    /// Marks the first setting the search found on the shown page and
+    /// scrolls the page to it with the next build. Nothing when the search
+    /// found no setting by name there.
+    fn go_to_found_setting(&self) {
+        let mut inner = self.borrow_mut();
+        let inner = &mut *inner;
+        let ui = &mut inner.settings_ui;
+        let query = ui.page_query.trim().to_lowercase();
+        let found = !matching_settings(ui.section, &query, inner.tr).is_empty();
+        ui.found_jump = found;
+        ui.found_reveal = found;
+        if found {
+            inner.dirty.settings = true;
+        }
     }
 
     /// Up and Down on a page's row in the nav: shows the page above or
@@ -1030,6 +1157,8 @@ impl Workspace {
         }
         inner.settings_ui.finding_page = false;
         inner.dirty.settings = true;
+        drop(inner);
+        self.go_to_found_setting();
         true
     }
 
@@ -1120,6 +1249,7 @@ impl Workspace {
         // A page picked in the nav takes focus from the find field.
         self.borrow_mut().settings_ui.finding_page = false;
         self.switch_settings_section(section);
+        self.go_to_found_setting();
     }
 
     /// Shows `section` without putting the page it leaves on the back
@@ -1129,6 +1259,8 @@ impl Workspace {
         let mut inner = self.borrow_mut();
         if inner.settings_ui.section != section {
             inner.settings_ui.section = section;
+            inner.settings_ui.found_jump = false;
+            inner.settings_ui.found_reveal = false;
             inner.settings_ui.machines.form.filtering_hosts = false;
             inner.settings_ui.machines.form.removed_host = None;
             inner.settings_ui.machines.form.typing_key = false;
@@ -1350,9 +1482,23 @@ pub fn settings(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     let (top, body) = body_layout(viewport.height);
     BODY.with(|cell| cell.set(body));
     SURFACE.with(|cell| cell.set(surface_for(viewport.width)));
+    // A jump from the nav scrolls the page once; its band stays.
+    let jump = {
+        let mut inner = ws.borrow_mut();
+        let ui = &mut inner.settings_ui;
+        let reveal = std::mem::take(&mut ui.found_reveal);
+        (ui.open && ui.found_jump).then_some(reveal)
+    };
     let inner = ws.borrow();
     // The scheme the chosen segments take their tint from.
     CHOSEN.with(|cell| cell.set(Some(inner.scheme)));
+    JUMP.with(|cell| {
+        cell.set(jump.map(|reveal| Jump {
+            band: inner.scheme.tinted(inner.scheme.lanes[0]),
+            reveal,
+            height: body,
+        }));
+    });
     if !inner.settings_ui.open {
         return Box::new(Closed);
     }
@@ -1884,7 +2030,7 @@ pub(super) fn section_title<T: Into<std::borrow::Cow<'static, str>>>(
     // A step under the page's title in the breadcrumb.
     let title = Text::new(text).size(14.5).bold();
     let title: Box<dyn View> = match found {
-        Some(theme) => Box::new(ThemeProvider::new(theme, title)),
+        Some(theme) => Box::new(FoundMark::title(ThemeProvider::new(theme, title))),
         None => Box::new(title),
     };
     Pad::insets(EdgeInsets {
@@ -2460,6 +2606,7 @@ fn keyboard_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         } else {
             Box::new(row)
         };
+        let row = found_mark(&title, row);
         if changed {
             let reset = ws.clone();
             list = list.child(
@@ -3891,7 +4038,8 @@ fn login_sources(mut page: Column, ws: &Workspace, scheme: &Scheme) -> Column {
             Row::new()
                 .width(account_width())
                 .align(Align::Center)
-                .child(
+                .child(found_mark(
+                    &logins.title,
                     found_row(list_row(logins.title.clone()), &logins.title)
                         .value(status.clone())
                         // An empty dot as light as a control's frame, so it still shows.
@@ -3902,7 +4050,7 @@ fn login_sources(mut page: Column, ws: &Workspace, scheme: &Scheme) -> Column {
                         })
                         .height(28.0)
                         .width(account_width() - LOGINS_BUTTON),
-                )
+                ))
                 .child(
                     Button::new((tr.logins_extension_for)(&ext.name))
                         .display(tr.logins_extension)
@@ -6440,6 +6588,61 @@ mod tests {
             app.find_widget(Role::Label, Some(&(EN.settings_no_match)("zzz")))
                 .is_some()
         );
+    }
+
+    /// Clicking a page the settings search found scrolls it to the setting
+    /// found there and puts that setting in a band. The page scrolls once
+    /// per click, so a later rebuild leaves it where the user scrolled it.
+    #[test]
+    fn a_found_page_opens_at_the_setting_the_search_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        ws.open_settings();
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        let _ = ws.take_dirty();
+        // A heading far down the Sandboxing page.
+        let heading = |app: &schnellui::App| {
+            app.find_widget(Role::Label, Some(EN.sandbox_engines))
+                .expect("Container engines heading")
+        };
+        // Whether the whole heading shows in the page.
+        let in_view = |app: &schnellui::App| {
+            let scene = app.scene();
+            let id = heading(app);
+            let page = schnellui::widgets::enclosing_scroll(scene, id).unwrap();
+            let metrics = schnellui::widgets::scroll_metrics(scene, page).unwrap();
+            let rect = scene.layout(id).unwrap().rect;
+            let top = metrics.viewport.y + metrics.offset;
+            rect.y >= top && rect.bottom() <= top + metrics.viewport.height
+        };
+        ws.set_settings_query("Container engines");
+        rebuild(&ws, &mut app);
+        assert_eq!(ws.borrow().settings_ui.section, SettingsSection::Sandboxing);
+        // Typing shows the page from its top, where the heading is out of
+        // view.
+        assert!(!in_view(&app));
+        assert!(!ws.borrow().settings_ui.found_jump);
+        let row = app
+            .find_widget(Role::Button, Some(EN.section_sandboxing))
+            .unwrap();
+        app.dispatch_click(row);
+        rebuild(&ws, &mut app);
+        assert!(ws.borrow().settings_ui.found_jump);
+        assert!(in_view(&app));
+        // Scrolled back up, the page stays there through a rebuild.
+        let page = schnellui::widgets::enclosing_scroll(app.scene(), heading(&app)).unwrap();
+        app.dispatch_scroll(page, -10_000.0);
+        ws.borrow_mut().dirty.settings = true;
+        rebuild(&ws, &mut app);
+        assert!(!in_view(&app));
+        // Another search takes the band away.
+        ws.set_settings_query("Container");
+        assert!(!ws.borrow().settings_ui.found_jump);
     }
 
     /// The Sandboxing page's slider sets the memory each sandboxed terminal
