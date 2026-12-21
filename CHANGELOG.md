@@ -54,8 +54,9 @@ All notable changes to scriptschnell-term are in this file. The format is
   learning and staggering off (`estimates.enabled`), where the model runs
   (`estimates.device`: automatic, CPU or GPU), how many commands the table holds, and a
   button that deletes it.
-- The AppImage and the Windows install bundle the all-MiniLM-L6-v2 model, which the
-  Licenses page lists.
+- The AppImage and the Windows install bundle the all-MiniLM-L6-v2 model with its
+  licenses: Apache-2.0 for the model and MIT for Microsoft's MiniLM, which it was
+  trained from. The Licenses page lists both.
 - Agents that work on a turn get a message in their inbox when memory runs short. The app
   reads the machine's memory and swap and every sandboxed terminal's scope every five
   seconds and estimates from the last minute when each runs out. A short machine warns

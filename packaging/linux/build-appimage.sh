@@ -39,7 +39,7 @@ fi
 if [ -n "${MODEL:-}" ]; then
   models="$appdir/usr/share/scriptschnell-term/models/all-MiniLM-L6-v2"
   mkdir -p "$models"
-  for file in model.safetensors vocab.txt LICENSE; do
+  for file in model.safetensors vocab.txt LICENSE LICENSE-MiniLM; do
     install -m 644 "$MODEL/$file" "$models/$file"
   done
 fi

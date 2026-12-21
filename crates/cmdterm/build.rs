@@ -52,20 +52,27 @@ fn main() {
         Vec::new()
     });
     // The embedding model the estimates of `control run` use ships with
-    // the app too (packaging/models).
-    let model_license = manifest_dir.join("../../packaging/models/LICENSE");
-    println!("cargo:rerun-if-changed={}", model_license.display());
-    if let Ok(text) = std::fs::read_to_string(&model_license) {
-        let at = texts.iter().position(|t| *t == text).unwrap_or_else(|| {
-            texts.push(text);
-            texts.len() - 1
-        });
+    // the app too (packaging/models): all-MiniLM-L6-v2 under Apache-2.0,
+    // trained from Microsoft's MiniLM, whose MIT notice it carries along.
+    let mut model_texts = Vec::new();
+    for name in ["LICENSE", "LICENSE-MiniLM"] {
+        let path = manifest_dir.join("../../packaging/models").join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let at = texts.iter().position(|t| *t == text).unwrap_or_else(|| {
+                texts.push(text);
+                texts.len() - 1
+            });
+            model_texts.push(at);
+        }
+    }
+    if !model_texts.is_empty() {
         crates.push(Crate {
             name: "all-MiniLM-L6-v2".into(),
             version: "1110a24".into(),
-            license: "Apache-2.0".into(),
+            license: "Apache-2.0 AND MIT".into(),
             repository: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2".into(),
-            texts: vec![at],
+            texts: model_texts,
         });
         crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     }

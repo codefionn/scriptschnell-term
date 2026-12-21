@@ -487,6 +487,7 @@ jobs:
           cp "$RUNNER_TEMP/model/model.safetensors" "$out/all-MiniLM-L6-v2.safetensors"
           cp "$RUNNER_TEMP/model/vocab.txt" "$out/all-MiniLM-L6-v2.vocab.txt"
           cp "$RUNNER_TEMP/model/LICENSE" "$out/all-MiniLM-L6-v2.LICENSE.txt"
+          cp "$RUNNER_TEMP/model/LICENSE-MiniLM" "$out/all-MiniLM-L6-v2.LICENSE-MiniLM.txt"
 
       # The released installer is built by sign-release.sh from the signed
       # programs. This build only finds a broken installer script at tag time.

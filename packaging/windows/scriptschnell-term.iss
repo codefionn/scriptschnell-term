@@ -68,3 +68,5 @@ Filename: "{app}\scriptschnell-term.exe"; Description: "{cm:LaunchProgram,script
 ; What self-updates leave behind (see crates/cmdterm-update).
 Type: files; Name: "{app}\*.update-old"
 Type: files; Name: "{app}\*.update-new"
+; Model files that an update added after this install.
+Type: files; Name: "{app}\all-MiniLM-L6-v2.*"
