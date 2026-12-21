@@ -137,6 +137,11 @@ pub struct Project {
     /// allow in this project".
     #[serde(default, skip_serializing_if = "is_false")]
     pub allows_launches: bool,
+    /// `settings.json` keys, as dotted paths, that agents in this project
+    /// may change without asking, from the settings dialog's "Always allow
+    /// in this project". A key covers the keys inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_settings: Vec<String>,
     /// Whether the app reads this project as a Jujutsu repository where it
     /// has one, in place of [`Settings::jj`]. `None` follows the setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -824,6 +829,7 @@ impl AppState {
             always_allowed: Vec::new(),
             always_blocked: Vec::new(),
             allows_launches: false,
+            allowed_settings: Vec::new(),
             jj: None,
             base: None,
             runtime: None,

@@ -232,7 +232,12 @@ sh ~/.local/share/cmdterm/control suggest /tmp/suggest.json
 ```
 
 - `add` and `remove` take list items; `set` replaces a value, such as
-  `{"set": {"sandbox.intercept_tls": true}}`.
+  `{"set": {"sandbox.intercept_tls": true}}`, or `control set sandbox.intercept_tls true
+  REASON` for one value.
+- `control settings-search WORDS` finds a key by what it does, with its value and its
+  documentation; `control settings KEY...` reads values.
+- The user may allow a suggestion's keys for the project, for the session or for good.
+  Later suggestions of only those keys then apply without a dialog.
 - Prefer the narrowest change: one host over `*.domain`, an allowed host over turning
   `restrict_network` off, a `writable` cache directory over the whole home.
 - Exit status 1 with "the user denied the change" means no. Do not ask again for the

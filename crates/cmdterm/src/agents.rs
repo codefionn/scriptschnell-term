@@ -410,6 +410,14 @@ Usage: control COMMAND [ARGS]
                         sandbox's own localhost
   unexpose-host HOST_PORT
                         stop that
+  settings [KEY...]     the app's settings.json as JSON, or only each KEY,
+                        a dotted path such as sandbox.allowed_hosts
+  settings-search [--limit N] WORDS...
+                        the settings keys that match WORDS, best first,
+                        with their value, what the documentation says
+                        about them and whether you may suggest them
+  set KEY JSON REASON   suggest setting KEY to the JSON value JSON, such
+                        as true, 3 or '"podman"'
   allow-host HOST REASON
                         suggest one more allowed host to the user
   suggest FILE          suggest a settings change: a JSON file with
@@ -515,6 +523,8 @@ A suggestion file looks like
   {"reason": "pip needs the index",
    "add": {"sandbox.allowed_hosts": ["pypi.org"]},
    "set": {"sandbox.intercept_tls": true}}
+The user may allow a suggestion's keys for this project, for the session
+or for good; later suggestions of only those keys then apply at once.
 On Linux the hard limits use systemd-run --user when it works; without it
 --cpus needs taskset, --max-ram limits address space (ulimit -v), and
 --cpu-quota and --max-tasks fail. Elsewhere only --reserve-ram and
@@ -629,6 +639,34 @@ case $command in
     post_json /settings "{\"reason\": \"$(json "$2")\", \"add\": {\"sandbox.allowed_hosts\": [\"$1\"]}}"
     ;;
   suggest) need 1 $#; post_json /settings "@$1" ;;
+  settings)
+    keys=
+    for key in "$@"; do
+      case $key in *[!A-Za-z0-9_.-]*|'') fail "bad key $key" ;; esac
+      keys="$keys,$key"
+    done
+    if [ -z "$keys" ]; then call GET /settings; else call GET "/settings?keys=${keys#,}"; fi
+    ;;
+  settings-search)
+    limit=
+    if [ "${1:-}" = --limit ]; then
+      need 2 $#
+      case $2 in *[!0-9]*|'') fail "bad limit $2" ;; esac
+      limit=$2
+      shift 2
+    fi
+    need 1 $#
+    if [ -n "$limit" ]; then
+      call GET /settings/search -G --data-urlencode "q=$*" --data-urlencode "limit=$limit"
+    else
+      call GET /settings/search -G --data-urlencode "q=$*"
+    fi
+    ;;
+  set)
+    need 3 $#
+    case $1 in *[!A-Za-z0-9_.-]*|'') fail "bad key $1" ;; esac
+    post_json /settings "{\"reason\": \"$(json "$3")\", \"set\": {\"$1\": $2}}"
+    ;;
   list) call GET /extensions ;;
   show) need 1 $#; call GET "/extensions/$1" ;;
   cat) need 2 $#; call GET "/extensions/$1/files/$2" ;;
@@ -4898,6 +4936,93 @@ mod tests {
     fn install_helpers(home: &Home) {
         home.write(HELPER_PATH, HELPER, true).unwrap();
         home.write(CONTROL_PATH, CONTROL, true).unwrap();
+    }
+
+    /// `control settings`, `settings-search` and `set` read, search and
+    /// suggest settings through the control socket.
+    #[test]
+    fn the_control_client_reads_searches_and_suggests_settings() {
+        let curl = Environment::Local.command("curl").arg("--version").output();
+        if !curl.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: no curl");
+            return;
+        }
+        let (dir, home) = home();
+        install_helpers(&home);
+        let server =
+            crate::control::start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        let settings = serde_json::to_value(crate::state::Settings::default()).unwrap();
+        control.publish_settings(settings.clone(), serde_json::json!({}), None);
+        let token = control.register(crate::control::Terminal {
+            project_id: Some(1),
+            project: "app".into(),
+            worktree: "/src/app".into(),
+            machine: "local".into(),
+            kind: "local",
+        });
+        let socket = control.socket().to_string_lossy().into_owned();
+        let run = |args: &[&str]| {
+            let vars = [
+                ("SCRIPTSCHNELL_TERM_SOCKET", socket.as_str()),
+                ("SCRIPTSCHNELL_TERM_TOKEN", token.as_str()),
+            ];
+            let out = run_helper(dir.path(), CONTROL_PATH, args, &vars);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), text, stderr)
+        };
+        let (code, out, err) = run(&["settings", "font_size", "sandbox.network"]);
+        assert_eq!(code, Some(0), "{err}");
+        let read: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(read["font_size"], settings["font_size"]);
+        assert_eq!(read["sandbox.network"], settings["sandbox"]["network"]);
+        let (code, out, err) = run(&["settings"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            settings
+        );
+        assert_eq!(run(&["settings", "bad key"]).0, Some(2));
+
+        let (code, out, err) = run(&["settings-search", "--limit", "3", "allowed", "hosts"]);
+        assert_eq!(code, Some(0), "{err}");
+        let found: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(found["results"][0]["key"], "sandbox.allowed_hosts", "{out}");
+        assert!(found["results"].as_array().unwrap().len() <= 3);
+
+        std::thread::scope(|scope| {
+            let suggest = scope.spawn(|| {
+                run(&[
+                    "set",
+                    "sandbox.intercept_tls",
+                    "false",
+                    "the \"tool\" pins its CA",
+                ])
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let pending = loop {
+                if let Some(pending) = control.pending_suggestion() {
+                    break pending;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no suggestion arrived"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(pending.reason, "the \"tool\" pins its CA");
+            assert_eq!(
+                pending.ops,
+                [crate::control::SettingOp::Set(
+                    "sandbox.intercept_tls".into(),
+                    serde_json::json!(false)
+                )]
+            );
+            control.take_suggestion(pending.id).unwrap();
+            control.finish(pending.id, crate::control::Outcome::Denied);
+            assert_eq!(suggest.join().unwrap().0, Some(1));
+        });
     }
 
     /// `control spawn` opens agents in a new tab of this worktree, or with

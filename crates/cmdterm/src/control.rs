@@ -32,7 +32,12 @@
 //! /v1/settings` suggests a change to `settings.json`, such as one more
 //! allowed host, which the overlay shows key by key before the UI thread
 //! applies it. Keys that widen the app's trust in agents or other machines
-//! (`AGENT_LOCKED`) cannot be suggested.
+//! (`AGENT_LOCKED`) cannot be suggested. The overlay can allow the keys
+//! of a suggestion for the terminal's project until the app quits or for
+//! good; later suggestions that change only those keys apply without a
+//! question. `GET /v1/settings` reads `settings.json`, all of it or the
+//! keys `?keys=` names, and `GET /v1/settings/search?q=` finds keys by
+//! name and by what `CONFIGURATION.md` says about them ([`settings`]).
 //!
 //! `GET /v1/ports` lists the ports that servers in the terminal's worktree
 //! listen on inside their sandboxes, with the host port each is exposed on.
@@ -91,6 +96,7 @@ mod bus;
 mod changes;
 mod memory;
 mod runs;
+mod settings;
 #[cfg(windows)]
 mod windows;
 
@@ -696,6 +702,11 @@ impl Control {
         self.lock().suggestions.first().cloned()
     }
 
+    /// Every settings suggestion waiting for the user, oldest first.
+    pub fn pending_suggestions(&self) -> Vec<Suggestion> {
+        self.lock().suggestions.clone()
+    }
+
     /// Takes suggestion `id` off the list, if it still waits.
     pub fn take_suggestion(&self, id: u64) -> Option<Suggestion> {
         let mut state = self.lock();
@@ -1119,6 +1130,30 @@ impl Control {
                 }
             }
             ("POST", ["v1", "settings"]) => self.suggest(terminal, &request.body),
+            ("GET", ["v1", "settings"]) => {
+                let current = self.lock().settings.clone();
+                match request.query("keys").or_else(|| request.query("key")) {
+                    None => Response::json(200, &current),
+                    Some(keys) => match settings::read(&current, &keys) {
+                        Ok(values) => Response::json(200, &values),
+                        Err(message) => Response::error(400, &message),
+                    },
+                }
+            }
+            ("GET", ["v1", "settings", "search"]) => {
+                let query = request.query("q").unwrap_or_default();
+                if query.trim().is_empty() {
+                    return Response::error(400, "say what to look for in q=");
+                }
+                let limit = match request.query("limit").map(|n| n.parse::<usize>()) {
+                    None => settings::DEFAULT_RESULTS,
+                    Some(Ok(n)) if n > 0 => n.min(settings::MAX_RESULTS),
+                    Some(_) => return Response::error(400, "limit is a whole number above 0"),
+                };
+                let current = self.lock().settings.clone();
+                let found = settings::search(&current, &query, limit);
+                Response::json(200, &json!({ "results": found }))
+            }
             ("POST", ["v1", "worktrees"]) => self.launch(terminal, &request.body, true),
             ("POST", ["v1", "agents"]) => self.launch(terminal, &request.body, false),
             ("GET", ["v1", "agents"]) => self.agents(token, &terminal, request),
@@ -3289,6 +3324,43 @@ mod tests {
         control.take_suggestion(pending.id).unwrap();
         control.finish(pending.id, Outcome::Denied);
         assert_eq!(request.join().unwrap().0, 403);
+    }
+
+    #[test]
+    fn settings_can_be_read_whole_or_by_key_and_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        let settings = serde_json::to_value(crate::state::Settings::default()).unwrap();
+        control.publish_settings(settings.clone(), json!({}), None);
+        let (socket, token) = (control.socket().to_path_buf(), control.register(terminal()));
+        let get = |path: &str| {
+            let (status, body) = call(&socket, "GET", path, &token, b"");
+            let value = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            (status, value, body)
+        };
+        let (status, whole, body) = get("/v1/settings");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(whole, settings);
+        let (status, some, body) = get("/v1/settings?keys=sandbox.network,font_size");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            some,
+            json!({
+                "sandbox.network": settings["sandbox"]["network"],
+                "font_size": settings["font_size"],
+            })
+        );
+        assert_eq!(get("/v1/settings?keys=a..b").0, 400);
+        let (status, found, body) = get("/v1/settings/search?q=allowed+hosts&limit=2");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            found["results"][0]["key"], "sandbox.allowed_hosts",
+            "{body}"
+        );
+        assert!(found["results"].as_array().unwrap().len() <= 2);
+        assert_eq!(get("/v1/settings/search").0, 400);
+        assert_eq!(get("/v1/settings/search?q=x&limit=0").0, 400);
     }
 
     #[test]

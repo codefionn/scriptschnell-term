@@ -1274,6 +1274,9 @@ process the app starts for it, where other users of this machine can read them w
 so keep secrets out of them. On Unix the app writes `state.json` and `settings.json` with
 mode 0600. `allows_launches` is true for a project whose agents
 may create worktrees and start agents through the control socket without asking.
+`allowed_settings` lists the `settings.json` keys, as dotted paths such as
+`sandbox.allowed_hosts`, that a project's agents may change through the control socket
+without asking. A key covers the keys inside it.
 `always_allowed` and `always_blocked` hold a project's guarded requests answered for good,
 each entry a `guard` id and a `host` (or a keyring secret's label).
 `jj` is `true` or `false` for a project that chose for itself whether it reads its jj
@@ -1537,7 +1540,15 @@ terminal per agent there, in the worktree's runtime.
 A settings suggestion shows the agent's reason and each key it changes, before and after.
 On Allow the app changes `settings.json` as the settings overlay would, and the change
 applies at once. Agents cannot suggest `agent_control`, `extension_permissions`,
-`remote` or `debug_browser`.
+`remote` or `debug_browser`. For an agent in a project the dialog also has "Allow in
+this session" and "Always allow in this project". Both let the project's agents change
+the suggestion's keys again without a dialog: the first until the app quits, the second
+for good, saved in `state.json` (`allowed_settings`). A later suggestion applies at once
+when every key it changes is allowed this way, and the bell notes it. Settings,
+Extensions, scriptschnell-term lists the keys allowed for good under "Always allowed",
+where Remove takes one back. Agents can read the settings (`control settings KEY...`)
+and search the keys this file documents (`control settings-search WORDS`) without
+asking.
 
 When the sandbox proxy refuses a host, its 403 says so and names the `control allow-host`
 command, and the app remembers the last 32 refused hosts for `GET /v1/sandbox`. The
@@ -1767,7 +1778,9 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `GET /host-ports` | The host ports forwarded into this terminal's worktree's sandboxes, as `{"host_ports": [{"host_port": 5432, "port": 5432}]}`, where `port` is the one inside the sandbox. 404 when the worktree's sandboxes share the host's network |
 | `POST /host-ports/PORT/expose` | Forward this machine's port `PORT` on 127.0.0.1 to the sandboxes, so a process in one reaches it on the sandbox's own `localhost`. Optional body `{"port": 80}` for a different port inside the sandbox; without it the same number. Returns `{"host_port": 5432, "port": 5432}`, 409 when either port is already taken, 400 for a bad body |
 | `POST /host-ports/PORT/unexpose` | Stop forwarding the host's `PORT` into the sandboxes. Open connections finish. Returns `{"host_port": 5432, "port": null}` |
-| `POST /settings` | Body `{"reason": "...", "set": {"sandbox.intercept_tls": true}, "add": {"sandbox.allowed_hosts": ["pypi.org"]}, "remove": {...}}`, keys as dotted paths into `settings.json`: ask the user and apply. Returns the changed keys' new values, 403 when denied, 400 for a locked key, a missing reason or a result that is no valid `settings.json` |
+| `GET /settings` | `settings.json` as the app holds it. `?keys=sandbox.allowed_hosts,font_size` answers only those keys, as `{"sandbox.allowed_hosts": [...], "font_size": 14.0}`, with `null` for a key the settings do not have; 400 for a malformed key path |
+| `GET /settings/search` | `?q=WORDS` finds settings keys by their name and by what this file says about them, best first, as `{"results": [{"key": "sandbox.allowed_hosts", "value": [...], "section": "Sandboxes and containers", "doc": "...", "locked": false}]}`. Half of the words have to match. `value` is missing for a key the settings do not have, and `locked` is true for keys agents cannot suggest. `&limit=N` (default 10, at most 50) |
+| `POST /settings` | Body `{"reason": "...", "set": {"sandbox.intercept_tls": true}, "add": {"sandbox.allowed_hosts": ["pypi.org"]}, "remove": {...}}`, keys as dotted paths into `settings.json`: ask the user and apply. Returns the changed keys' new values, 403 when denied, 400 for a locked key, a missing reason or a result that is no valid `settings.json`. Applies without asking when the user allowed every key it changes for this terminal's project |
 | `GET /extensions` | Every extension with `loaded`, `turned_off`, `error`, `permissions`, `missing_permissions` and `shipped` |
 | `GET /extensions/NAME` | One extension: its status, files and what this terminal staged |
 | `GET /extensions/NAME/files` | Its files, one per line |

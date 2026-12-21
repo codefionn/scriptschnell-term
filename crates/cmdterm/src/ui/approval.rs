@@ -3,9 +3,10 @@
 //! a change to an extension an agent asked for through the control socket
 //! (`control.rs`), with Allow and Deny, a settings change an agent
 //! suggests, such as one more allowed host, or a new worktree and agents to
-//! start there, which an agent asked for the same way. A guarded request
-//! and a launch can be allowed for the project until the app quits or for
-//! good, and a guarded request blocked for good. It is its own region and shows the
+//! start there, which an agent asked for the same way. A guarded request,
+//! a launch and the keys of a settings suggestion can be allowed for the
+//! project until the app quits or for good, and a guarded request blocked
+//! for good. It is its own region and shows the
 //! oldest question, guards first; answering it shows the next one.
 //! Dismissing it refuses, and so does Enter, since the refusing button has
 //! the focus. A change a coding agent made to its settings in a sandbox
@@ -244,6 +245,90 @@ impl Workspace {
             id,
             Outcome::Applied(serde_json::json!({ "applied": true, "settings": changed })),
         );
+    }
+
+    /// Allows settings suggestion `id`, and later suggestions from the
+    /// same project that change only its keys: until the app quits, or with
+    /// `for_good` in the project's state. A suggestion from a terminal
+    /// outside a project is only allowed.
+    pub fn allow_settings(&self, id: u64, for_good: bool) {
+        let suggestion = (self.pending_suggestions().into_iter()).find(|s| s.id == id);
+        if let Some(suggestion) = suggestion
+            && let Some(project) = suggestion.terminal.project_id
+        {
+            let mut inner = self.borrow_mut();
+            let inner = &mut *inner;
+            for key in suggestion_keys(&suggestion) {
+                if for_good {
+                    let Some(state) = inner.state.project_mut(project) else {
+                        break;
+                    };
+                    if !state.allowed_settings.iter().any(|k| covers(k, &key)) {
+                        state.allowed_settings.retain(|k| !covers(&key, k));
+                        state.allowed_settings.push(key);
+                    }
+                    inner.dirty.settings = true;
+                } else if !(inner.settings_allowed.iter())
+                    .any(|(p, k)| *p == project && covers(k, &key))
+                {
+                    inner.settings_allowed.push((project, key));
+                }
+            }
+        }
+        if for_good {
+            self.save();
+        }
+        self.answer_suggestion(id, true);
+        self.allow_suggestions_without_asking();
+    }
+
+    /// Takes back that agents of project `project` may change `key`
+    /// without asking, for good and for this session.
+    pub fn revoke_allowed_setting(&self, project: u64, key: &str) {
+        self.borrow_mut()
+            .settings_allowed
+            .retain(|(p, k)| *p != project || k != key);
+        self.change_project_answers(project, |project| {
+            let before = project.allowed_settings.len();
+            project.allowed_settings.retain(|k| k != key);
+            project.allowed_settings.len() != before
+        });
+    }
+
+    /// Applies the waiting settings suggestions whose every key the
+    /// terminal's project allowed for this session or for good.
+    pub(crate) fn allow_suggestions_without_asking(&self) {
+        let pending = self.pending_suggestions();
+        if pending.is_empty() {
+            return;
+        }
+        let allowed: Vec<u64> = {
+            let inner = self.borrow();
+            (pending.iter())
+                .filter(|suggestion| {
+                    let Some(project) = suggestion.terminal.project_id else {
+                        return false;
+                    };
+                    let lasting =
+                        (inner.state.project(project)).map_or(&[][..], |p| &p.allowed_settings[..]);
+                    suggestion.ops.iter().all(|op| {
+                        let path = op_path(op);
+                        lasting.iter().any(|key| covers(key, path))
+                            || (inner.settings_allowed.iter())
+                                .any(|(p, key)| *p == project && covers(key, path))
+                    })
+                })
+                .map(|suggestion| suggestion.id)
+                .collect()
+        };
+        for id in allowed {
+            self.answer_suggestion(id, true);
+        }
+    }
+
+    fn pending_suggestions(&self) -> Vec<crate::control::Suggestion> {
+        let control = self.borrow().running_control();
+        control.map_or_else(Vec::new, |control| control.pending_suggestions())
     }
 
     /// Answers launch `id`. Allow creates the worktree, or switches to the
@@ -1056,6 +1141,25 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+/// Whether allowing key path `allowed` covers `path`: the same key or
+/// one inside it.
+fn covers(allowed: &str, path: &str) -> bool {
+    path.strip_prefix(allowed)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// The keys suggestion `suggestion` changes, each once, in its order.
+fn suggestion_keys(suggestion: &crate::control::Suggestion) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for op in &suggestion.ops {
+        let path = op_path(op);
+        if !keys.iter().any(|key| key == path) {
+            keys.push(path.to_owned());
+        }
+    }
+    keys
+}
+
 fn op_path(op: &SettingOp) -> &str {
     match op {
         SettingOp::Set(path, _) | SettingOp::Add(path, _) | SettingOp::Remove(path, _) => path,
@@ -1080,6 +1184,10 @@ fn suggestion(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     };
     let current = serde_json::to_value(&inner.settings).unwrap_or_default();
     let (scheme, tr, focus) = (inner.scheme, inner.tr, inner.regions.approval_focus);
+    // Only a suggestion from a known project can be allowed beyond itself.
+    let project = (suggestion.terminal.project_id)
+        .and_then(|id| inner.state.project(id))
+        .map(|project| project.name.clone());
     drop(inner);
     let width = content_width(viewport);
     let id = suggestion.id;
@@ -1116,12 +1224,29 @@ fn suggestion(ws: &Workspace, viewport: Size) -> Box<dyn View> {
             &suggestion.reason,
             300,
         ))))
-        .child(steps)
-        .child(note(scheme, tr.control_settings_note));
+        .child(steps);
+    let mut lasting = Vec::new();
+    let body = match &project {
+        Some(name) => {
+            let keys = suggestion_keys(&suggestion).join(", ");
+            let (session, always) = (ws.clone(), ws.clone());
+            lasting.push(lasting_button(tr.control_allow_session, move || {
+                session.allow_settings(id, false)
+            }));
+            lasting.push(lasting_button(tr.approval_always, move || {
+                always.allow_settings(id, true)
+            }));
+            let lasting_note =
+                (tr.control_settings_lasting)(&truncate(name, LONG), &truncate(&keys, LONG));
+            body.child(note(scheme, lasting_note))
+        }
+        None => body,
+    };
+    let body = body.child(note(scheme, tr.control_settings_note));
     let (allow, deny, dismiss) = (ws.clone(), ws.clone(), ws.clone());
     let footer = footer(
         width,
-        Vec::new(),
+        lasting,
         refuse_button(tr.control_deny, move || deny.answer_suggestion(id, false)).with_ref(focus),
         allow_button(tr.approval_allow, move || allow.answer_suggestion(id, true)),
     );

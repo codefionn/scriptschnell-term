@@ -954,6 +954,10 @@ pub struct Inner {
     /// Projects whose launches pass without a question until the app quits,
     /// from the launch dialog's "Allow in this session".
     pub(crate) launches_allowed: Vec<u64>,
+    /// `settings.json` keys agents of a project may change without a
+    /// question until the app quits, from the settings dialog's "Allow in
+    /// this session", as (project id, dotted key path).
+    pub(crate) settings_allowed: Vec<(u64, String)>,
     /// Per SSH host, whether it forwards the control socket: `None` while
     /// the check runs. See [`Inner::forwards_to`].
     forwarding: Arc<Mutex<HashMap<Environment, Option<bool>>>>,
@@ -1185,6 +1189,7 @@ impl Workspace {
             launches: Vec::new(),
             unloaded_launches: Vec::new(),
             launches_allowed: Vec::new(),
+            settings_allowed: Vec::new(),
             forwarding: Arc::default(),
             debug_status_seen: 0,
             debug_title_seen: 0,
@@ -3442,6 +3447,7 @@ impl Workspace {
         };
         if control_changed {
             self.allow_launches_without_asking();
+            self.allow_suggestions_without_asking();
         }
         let commands_changed = {
             let inner = self.0.borrow();

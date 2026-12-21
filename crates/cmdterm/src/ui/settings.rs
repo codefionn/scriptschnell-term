@@ -3091,13 +3091,14 @@ fn builtin_page(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             .child(heading(tr.always_heading))
             .child(label(scheme, tr.always_note));
     }
-    for (project, index, title, subtitle) in always {
+    for (project, allowed, title, subtitle) in always {
         let remove = ws.clone();
         // Each Remove names its entry, so they differ for assistive tools.
         let name = format!("{} ({subtitle}): {}", tr.always_remove, title);
-        let revoke = move || match index {
-            Some(index) => remove.revoke_always_allowed(project, index),
-            None => remove.revoke_launches(project),
+        let revoke = move || match &allowed {
+            Allowed::Guard(index) => remove.revoke_always_allowed(project, *index),
+            Allowed::Launches => remove.revoke_launches(project),
+            Allowed::Setting(key) => remove.revoke_allowed_setting(project, key),
         };
         page = page.child(
             Row::new()
@@ -3120,10 +3121,18 @@ fn builtin_page(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     page
 }
 
-/// What projects allowed for good, as (project id, index in
-/// `always_allowed` or `None` for launches, title, project name), with the
-/// guard's title where a guard of that id is known.
-fn always_allowed(ws: &Workspace) -> Vec<(u64, Option<usize>, String, String)> {
+/// An entry of what a project allowed for good.
+enum Allowed {
+    /// Index in the project's `always_allowed`.
+    Guard(usize),
+    Launches,
+    /// A key of `allowed_settings`.
+    Setting(String),
+}
+
+/// What projects allowed for good, as (project id, entry, title, project
+/// name), with the guard's title where a guard of that id is known.
+fn always_allowed(ws: &Workspace) -> Vec<(u64, Allowed, String, String)> {
     let inner = ws.borrow();
     let guards = crate::runtime::all_guards(inner.ext.sandbox_rules());
     let mut rows = Vec::new();
@@ -3133,11 +3142,21 @@ fn always_allowed(ws: &Workspace) -> Vec<(u64, Option<usize>, String, String)> {
                 .find(|g| g.id == entry.guard)
                 .map_or(entry.guard.as_str(), |g| g.title.as_str());
             let title = truncate(&(inner.tr.always_entry)(title, &entry.host), 72);
-            rows.push((project.id, Some(index), title, project.name.clone()));
+            rows.push((
+                project.id,
+                Allowed::Guard(index),
+                title,
+                project.name.clone(),
+            ));
         }
         if project.allows_launches {
             let title = inner.tr.always_launches.to_owned();
-            rows.push((project.id, None, title, project.name.clone()));
+            rows.push((project.id, Allowed::Launches, title, project.name.clone()));
+        }
+        for key in &project.allowed_settings {
+            let title = truncate(&(inner.tr.always_setting)(key), 72);
+            let entry = Allowed::Setting(key.clone());
+            rows.push((project.id, entry, title, project.name.clone()));
         }
     }
     rows

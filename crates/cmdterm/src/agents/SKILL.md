@@ -45,8 +45,11 @@ it shows how to find what the sandbox blocks and how to suggest a settings chang
   `{docs}/CONFIGURATION.md`, `{docs}/extensions/` and `{config}/extensions/`, which are
   read-only. Change extensions through the control socket (below), and suggest settings
   with `control suggest FILE`: a JSON file with a `reason` and `set`, `add` or `remove`
-  on dotted keys such as `sandbox.allowed_hosts`. The user sees each key before and
-  after and allows it. Without the socket, write the change to a file in the worktree
+  on dotted keys such as `sandbox.allowed_hosts`, or `control set KEY JSON REASON` for
+  one value. The user sees each key before and after and allows it, and may allow the
+  keys for the project so later changes to them apply without a dialog. Find a key with
+  `control settings-search WORDS` and read its value with `control settings KEY`
+  before you suggest a change. Without the socket, write the change to a file in the worktree
   and tell the user where to put it.
 
 ## Extensions

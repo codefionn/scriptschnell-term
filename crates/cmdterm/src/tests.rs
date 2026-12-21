@@ -4853,6 +4853,101 @@ fn launches_can_be_allowed_for_the_session_or_the_project() {
     assert_eq!(request.join().unwrap().0, 403);
 }
 
+/// "Allow in this session" on a settings suggestion lets the project's
+/// later suggestions of the same keys apply without a question; "Always
+/// allow in this project" keeps the keys in the state. Other keys still
+/// ask, and so does a key whose allowance was taken back.
+#[test]
+fn settings_keys_can_be_allowed_for_the_session_or_the_project() {
+    use crate::control::call;
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    let control = ws.borrow_mut().control().unwrap();
+    let project_id = ws.borrow().state.active_project;
+    let token = control.register(crate::control::Terminal {
+        project_id,
+        project: "app".into(),
+        worktree: repo.clone(),
+        machine: "local".into(),
+        kind: "local",
+    });
+    let socket = control.socket().to_path_buf();
+    let suggest = |body: String| {
+        let (socket, token) = (socket.clone(), token.clone());
+        std::thread::spawn(move || call(&socket, "POST", "/v1/settings", &token, body.as_bytes()))
+    };
+    let add_host = |host: &str| {
+        suggest(format!(
+            r#"{{"reason": "needs it", "add": {{"sandbox.allowed_hosts": ["{host}"]}}}}"#
+        ))
+    };
+    let click = |name: &str| {
+        wait_until(|| {
+            ws.poll();
+            ws.approval_is_open()
+        });
+        ws.take_dirty();
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        app.frame();
+        let button = app.find_widget(Role::Button, Some(name)).unwrap();
+        app.dispatch_click(button);
+    };
+    let finish = |request: std::thread::JoinHandle<(u16, String)>| {
+        wait_until(|| {
+            ws.poll();
+            request.is_finished()
+        });
+        request.join().unwrap()
+    };
+    let deny = |request: std::thread::JoinHandle<(u16, String)>| {
+        wait_until(|| {
+            ws.poll();
+            ws.approval_is_open()
+        });
+        let pending = ws.borrow().pending_suggestion().unwrap();
+        ws.answer_suggestion(pending.id, false);
+        assert_eq!(finish(request).0, 403);
+    };
+    let allowed =
+        |host: &str| (ws.borrow().settings.sandbox.allowed_hosts.iter()).any(|known| known == host);
+    let saved = || std::fs::read_to_string(dir.path().join("cfg/state.json")).unwrap();
+
+    let request = add_host("a.example");
+    click(crate::i18n::EN.control_allow_session);
+    assert_eq!(finish(request).0, 200);
+    let (status, body) = finish(add_host("b.example"));
+    assert_eq!(status, 200, "{body}");
+    assert!(allowed("a.example") && allowed("b.example"));
+    assert!(!saved().contains("allowed_settings"), "{}", saved());
+
+    ws.borrow_mut().settings_allowed.clear();
+    let request = add_host("c.example");
+    click(crate::i18n::EN.approval_always);
+    assert_eq!(finish(request).0, 200);
+    let (status, body) = finish(add_host("d.example"));
+    assert_eq!(status, 200, "{body}");
+    assert!(allowed("d.example"));
+    assert!(saved().contains(r#""allowed_settings": ["#), "{}", saved());
+    assert!(
+        saved().contains(r#""sandbox.allowed_hosts""#),
+        "{}",
+        saved()
+    );
+
+    // A key the project did not allow still asks.
+    deny(suggest(
+        r#"{"reason": "x", "set": {"sandbox.intercept_tls": false}}"#.to_owned(),
+    ));
+
+    ws.revoke_allowed_setting(project_id.unwrap(), "sandbox.allowed_hosts");
+    assert!(!saved().contains("allowed_settings"), "{}", saved());
+    deny(add_host("e.example"));
+    assert!(!allowed("e.example"));
+}
+
 /// An agent starts agents in another project: the dialog always asks,
 /// even where its own project allowed its launches, and Allow shows that
 /// project, waiting for its repository when it was not loaded.

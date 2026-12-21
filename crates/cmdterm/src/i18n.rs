@@ -344,6 +344,9 @@ pub struct Strings {
     pub control_allow_session: &'static str,
     /// Entry of the "Always allowed" list for a project's launches.
     pub always_launches: &'static str,
+    /// Entry of the "Always allowed" list for a settings key agents of a
+    /// project may change.
+    pub always_setting: fn(&str) -> String,
     pub control_settings_dialog: &'static str,
     pub control_settings_question: &'static str,
     pub control_reason: fn(&str) -> String,
@@ -353,6 +356,9 @@ pub struct Strings {
     pub control_setting_remove: fn(&str, &str) -> String,
     pub control_settings_note: &'static str,
     pub control_settings_applied: &'static str,
+    /// What the lasting buttons of the settings dialog allow: project name
+    /// and the keys the suggestion changes.
+    pub control_settings_lasting: fn(&str, &str) -> String,
     pub reload_extensions: &'static str,
     pub agent_on: fn(&str, &str) -> String,
     pub working: &'static str,
@@ -2013,6 +2019,11 @@ pub static EN: Strings = Strings {
     control_setting_remove: |path, items| format!("{path}: remove {items}"),
     control_settings_note: "Allowing writes settings.json immediately. You can revert this in Settings (Ctrl+,).",
     control_settings_applied: "An agent changed the settings",
+    control_settings_lasting: |project, keys| {
+        format!(
+            "Allow in this session and Always allow in this project let agents of {project} change {keys} again without asking."
+        )
+    },
     control_launch_dialog: "Start agents",
     control_new_worktree: |branch, project| {
         format!("An agent wants to create the worktree {branch} in {project}")
@@ -2031,6 +2042,7 @@ pub static EN: Strings = Strings {
     control_launch_note: "Agents start in new terminals for that worktree, using its configured environment (host, sandbox, or devcontainer).",
     control_allow_session: "Allow in this session",
     always_launches: "Create worktrees and start agents",
+    always_setting: |key| format!("Change setting {key}"),
     reload_extensions: "Reload extensions",
     agent_on: |agent, env| format!("{agent} on {env}"),
     working: "working…",
@@ -3531,6 +3543,11 @@ pub static DE: Strings = Strings {
     control_setting_remove: |path, items| format!("{path}: {items} entfernen"),
     control_settings_note: "Mit „Erlauben“ wird settings.json sofort geschrieben. Du kannst dies in den Einstellungen (Strg+,) rückgängig machen.",
     control_settings_applied: "Ein Agent hat die Einstellungen geändert",
+    control_settings_lasting: |project, keys| {
+        format!(
+            "Mit „In dieser Sitzung erlauben“ und „In diesem Projekt immer erlauben“ ändern Agenten von {project} {keys} künftig ohne Rückfrage."
+        )
+    },
     control_launch_dialog: "Agenten starten",
     control_new_worktree: |branch, project| {
         format!("Ein Agent möchte den Worktree {branch} in {project} anlegen")
@@ -3549,6 +3566,7 @@ pub static DE: Strings = Strings {
     control_launch_note: "Die Agenten starten in neuen Terminals dieses Worktrees in dessen konfigurierter Umgebung (Host, Sandbox oder Devcontainer).",
     control_allow_session: "In dieser Sitzung erlauben",
     always_launches: "Worktrees anlegen und Agenten starten",
+    always_setting: |key| format!("Einstellung {key} ändern"),
     reload_extensions: "Erweiterungen neu laden",
     agent_on: |agent, env| format!("{agent} auf {env}"),
     working: "arbeitet…",

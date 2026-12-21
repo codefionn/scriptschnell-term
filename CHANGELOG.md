@@ -8,6 +8,16 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Agents read and search the settings through the control socket. `GET /v1/settings`
+  (`control settings [KEY...]`) answers `settings.json` or only the keys named, and
+  `GET /v1/settings/search?q=` (`control settings-search WORDS`) finds keys by name and
+  by what `CONFIGURATION.md` says about them, with each key's value and whether agents
+  may suggest it. `control set KEY JSON REASON` suggests one value. The settings dialog
+  gains "Allow in this session" and "Always allow in this project": later suggestions
+  from that project that change only the allowed keys apply without a dialog. Keys
+  allowed for good are saved per project (`allowed_settings` in `state.json`) and
+  listed under "Always allowed" on the scriptschnell-term extension page, where Remove
+  takes one back.
 - Projects choose whether their sandboxes may start containers and virtual machines,
   with the Containers and VMs dropdown on the Project page (`nested` in a project's
   `sandbox` in `state.json`). Allowed by default: bubblewrap sandboxes then also get
