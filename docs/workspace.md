@@ -35,6 +35,16 @@ Pass project locations on the command line or open them from the command palette
 - **Extension schemes**: e.g. `k8s://pod/path` and `coder://workspace/path` from the
   shipped `kubernetes` and `coder` extensions
 
+Instead of typing the machine, pick it in the Environment dropdown above the folder input
+of "Open project…", "Open project temporarily…" and "New global session…". It lists this
+machine (the default), its VMs, the trusted remote machines and the SSH hosts of your
+projects and of `~/.ssh/config`. The field then takes the path on that machine, and an
+empty or relative one starts in the home there. Under the field a folder explorer lists
+the folders there: a click moves into one, Up moves to the folder above, and New folder
+creates a folder and moves into it. On this machine Browse… opens the system's folder
+chooser, or the same explorer where the system has none. A picked machine also comes
+first among the clone targets when the input holds a repository URL.
+
 A repository URL (`https://`, `git://`, `file://`, `git@host:org/repo.git`, or an
 `ssh://` URL with user `git` or `hg` or a path ending in `.git`) clones instead. The
 palette asks for the destination folder (default `~`) and where the clone goes: this

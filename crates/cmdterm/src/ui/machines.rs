@@ -2853,7 +2853,7 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
                         .width(BUTTON_WIDTH)
                         .tooltip(tr.choose_a_folder)
                         .on_click(move || {
-                            choose.choose_folder(title, FolderTarget::ProjectSandbox)
+                            choose.choose_folder(title, FolderTarget::ProjectSandbox);
                         }),
                 ),
         ) as Box<dyn View>

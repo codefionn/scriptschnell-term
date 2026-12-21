@@ -833,6 +833,9 @@ pub struct Regions {
 pub enum FolderTarget {
     /// The command palette's project input.
     Palette,
+    /// The command palette's folder explorer, which moves into the
+    /// location: a folder it just created.
+    PaletteExplorer,
     /// The folder input on the settings' Project page.
     ProjectSandbox,
 }
@@ -5402,6 +5405,11 @@ fn measure(shaper: &mut TextShaper, settings: &Settings) -> TerminalCellMetrics 
 }
 
 impl Inner {
+    /// The ssh executable new SSH locations run, when not `ssh`.
+    pub(crate) fn ssh_program(&self) -> Option<&str> {
+        self.ssh_program.as_deref()
+    }
+
     pub fn system_dark(&self) -> bool {
         self.system_dark.load(Ordering::Acquire)
     }

@@ -314,7 +314,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(location) = &cli.project_prompt {
             ws.open_palette(Some(ui::InputMode::Project));
-            ws.set_palette_query(location);
+            ws.set_palette_location(location);
             let extra = Instant::now() + Duration::from_secs(10);
             while ws.borrow().settings_ui.machines.folders.get().loading && Instant::now() < extra {
                 std::thread::sleep(Duration::from_millis(20));
@@ -884,6 +884,21 @@ fn build_app(ws: &Workspace, viewport: Size) -> App {
         }
         true
     });
+    // The folder explorer's new folder input: Enter creates the folder,
+    // Escape puts the input away.
+    let keys = ws.clone();
+    app.register_focused_key_handler(
+        Role::TextInput,
+        Some(ui::PALETTE_NEW_FOLDER_INPUT),
+        move |key| {
+            match key {
+                UiKey::Enter => keys.create_palette_folder(),
+                UiKey::Escape => keys.toggle_palette_new_folder(),
+                _ => return false,
+            }
+            true
+        },
+    );
     for name in [ui::PALETTE_BRANCH_INPUT, ui::PALETTE_VM_INPUT] {
         let keys = ws.clone();
         app.register_focused_key_handler(Role::TextInput, Some(name), move |key| {

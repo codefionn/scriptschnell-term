@@ -6128,7 +6128,12 @@ mod tests {
             .unwrap();
         app.dispatch_click(open);
         assert!(!ws.settings_is_open());
-        assert_eq!(ws.borrow().palette.query, "vm://dev/~/");
+        // The VM is picked in the environment dropdown, its home in the field.
+        assert_eq!(ws.borrow().palette.location(), "vm://dev/~/");
+        assert_eq!(
+            *ws.borrow().palette.env_choice(),
+            crate::ui::EnvChoice::Vm("dev".into())
+        );
         ws.close_palette();
         ws.open_settings();
 

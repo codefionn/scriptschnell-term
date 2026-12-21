@@ -21,7 +21,7 @@ use cmdterm_remote::{Paths, image};
 use schnellui::RedrawSignal;
 use serde_json::Value;
 
-use crate::ui::{CloneTarget, InputMode, LoginTarget};
+use crate::ui::{CloneTarget, EnvChoice, InputMode, LoginTarget};
 use crate::workspace::Workspace;
 
 /// What the pages show, read again when a page opens and after each change.
@@ -371,8 +371,9 @@ pub struct Reopen {
     pub temporary: bool,
 }
 
-/// The folders in one directory on another machine, for the project
-/// prompt's suggestions.
+/// The folders in one directory on another machine, or on this one when
+/// it has no folder chooser, for the folder explorer under the project
+/// prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folders {
     /// The location of the directory, as typed up to its last `/`.
@@ -381,6 +382,10 @@ pub struct Folders {
     pub loading: bool,
     /// Why the folders could not be listed, as the remote client said it.
     pub problem: Option<String>,
+    /// The directory's absolute path there, so Up leaves `~` too.
+    pub absolute: Option<String>,
+    /// The directory is not there.
+    pub missing: bool,
 }
 
 /// What checking a trusted machine found.
@@ -590,6 +595,153 @@ fn vm_form(paths: &Paths, config: &ServerConfig) -> Vec<String> {
             "1800".into(),
         ],
     }
+}
+
+/// The VMs of this machine: the ones set up and the built images, which
+/// start one on first use.
+fn vm_names(paths: &Paths) -> Vec<String> {
+    let mut vms: Vec<String> = ServerConfig::load(paths)
+        .ok()
+        .and_then(|config| config.firecracker)
+        .map(|fc| {
+            local::local_vms(&fc)
+                .into_iter()
+                .map(|vm| vm.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    for preset in &image::PRESETS {
+        if image::rootfs_path(paths, preset).is_file() && !vms.iter().any(|n| n == preset.name) {
+            vms.push(preset.name.to_owned());
+        }
+    }
+    vms
+}
+
+/// The hosts an `ssh_config` names in its `Host` lines, without the
+/// patterns, which name no one host.
+fn ssh_config_hosts(config: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in config.lines() {
+        let line = line.trim();
+        let Some((key, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        for host in rest.split(|c: char| c.is_whitespace() || c == '=') {
+            let host = host.trim_matches('"');
+            if host.is_empty()
+                || host.contains(['*', '?', '!'])
+                || !cmdterm_env::valid_ssh_destination(host)
+                || hosts.iter().any(|known| known == host)
+            {
+                continue;
+            }
+            hosts.push(host.to_owned());
+        }
+    }
+    hosts
+}
+
+/// Lists the folders of `path` in `env` through its shell, with the
+/// directory's absolute path first.
+fn list_folders(env: &cmdterm_env::Environment, path: &std::path::Path) -> Folders {
+    // `~` is the home there, which only a shell there knows. A folder that
+    // is not there exits with 3.
+    let script = r#"p=$1; case $p in "~"*) p="$HOME${p#"~"}";; esac; cd -- "$p" 2>/dev/null || exit 3; pwd -P; ls -1Ap"#;
+    let output = env
+        .command("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(path.as_os_str())
+        .output();
+    match output {
+        // The client exits with 255 when it cannot reach or log in to the
+        // machine.
+        Ok(out) if out.status.code() == Some(255) => Folders {
+            problem: Some(String::from_utf8_lossy(&out.stderr).into_owned()),
+            ..Folders::default()
+        },
+        Ok(out) if out.status.code() == Some(3) => Folders {
+            missing: true,
+            ..Folders::default()
+        },
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut lines = text.lines();
+            // A folder name has no `/`, so only the path starts with one.
+            let absolute = (lines.clone().next())
+                .filter(|line| line.starts_with('/'))
+                .map(str::to_owned);
+            if absolute.is_some() {
+                lines.next();
+            }
+            Folders {
+                names: (lines.filter_map(|line| line.strip_suffix('/')))
+                    .map(str::to_owned)
+                    .collect(),
+                absolute,
+                ..Folders::default()
+            }
+        }
+        Err(error) => Folders {
+            problem: Some(error.to_string()),
+            ..Folders::default()
+        },
+    }
+}
+
+/// Lists the folders of `path` on this machine.
+fn list_local_folders(path: &std::path::Path) -> Folders {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Folders {
+                missing: true,
+                ..Folders::default()
+            };
+        }
+        Err(error) => {
+            return Folders {
+                problem: Some(error.to_string()),
+                ..Folders::default()
+            };
+        }
+    };
+    Folders {
+        names: (entries.flatten())
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+        absolute: (std::fs::canonicalize(path).ok())
+            .map(|path| path.to_string_lossy().into_owned()),
+        ..Folders::default()
+    }
+}
+
+/// Creates the folder `path` and the ones above it in `env`.
+fn make_folder(env: &cmdterm_env::Environment, path: &std::path::Path) -> Result<(), String> {
+    let script = r#"p=$1; case $p in "~"*) p="$HOME${p#"~"}";; esac; mkdir -p -- "$p""#;
+    let out = env
+        .command("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(path.as_os_str())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let why = why
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    Err(without_os_error(why.trim()).to_owned())
 }
 
 fn wake_up(wake: &Arc<OnceLock<RedrawSignal>>) {
@@ -1198,11 +1350,18 @@ impl Workspace {
     }
 
     /// Lists the folders of the directory `typed` names up to its last
-    /// `/`, on a thread, when it is a location on another machine: the
-    /// project prompt suggests them, since the file chooser only sees this
-    /// one. Cold: runs when the typed directory changes.
+    /// `/`, on a thread, when it is a location on another machine, or on
+    /// this one while the palette's folder explorer stands in for a missing
+    /// folder chooser. Cold: runs when the typed directory changes.
     pub fn browse_folders(&self, typed: &str) {
-        let slot = self.borrow().settings_ui.machines.folders.clone();
+        let (slot, explore, ssh_program) = {
+            let inner = self.borrow();
+            (
+                inner.settings_ui.machines.folders.clone(),
+                inner.palette.explore,
+                inner.ssh_program().map(str::to_owned),
+            )
+        };
         let Some((dir, _)) = typed.trim().rsplit_once('/') else {
             return;
         };
@@ -1210,72 +1369,100 @@ impl Workspace {
         if slot.get().dir == dir {
             return;
         }
-        let Some((env, path)) = crate::workspace::parse_location(&dir) else {
+        let Some((mut env, path)) = crate::workspace::parse_location(&dir) else {
             return;
         };
-        if env.is_local() {
+        if env.is_local() && !explore {
             return;
+        }
+        if let (cmdterm_env::Environment::Ssh(target), Some(program)) = (&mut env, ssh_program) {
+            target.program = Some(program);
         }
         slot.set(Folders {
             dir: dir.clone(),
-            names: Vec::new(),
             loading: true,
-            problem: None,
+            ..Folders::default()
         });
         let wake = self.redraw_handle();
         std::thread::spawn(move || {
-            // `~` is the home there, which only a shell there knows.
-            let script = r#"p=$1; case $p in "~"*) p="$HOME${p#"~"}";; esac; cd -- "$p" 2>/dev/null && ls -1Ap"#;
-            let output = env
-                .command("sh")
-                .arg("-c")
-                .arg(script)
-                .arg("sh")
-                .arg(path.as_os_str())
-                .output();
-            // The client exits with 255 when it cannot reach or log in to
-            // the machine; a folder that is missing lists nothing.
-            let (mut names, problem): (Vec<String>, Option<String>) = match output {
-                Ok(out) if out.status.code() == Some(255) => (
-                    Vec::new(),
-                    Some(String::from_utf8_lossy(&out.stderr).into_owned()),
-                ),
-                Ok(out) => (
-                    String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .filter_map(|line| line.strip_suffix('/'))
-                        .map(str::to_owned)
-                        .collect(),
-                    None,
-                ),
-                Err(error) => (Vec::new(), Some(error.to_string())),
+            let mut found = if env.is_local() {
+                list_local_folders(&path)
+            } else {
+                list_folders(&env, &path)
             };
-            names.sort_by_key(|name| (name.starts_with('.'), name.to_lowercase()));
-            names.truncate(500);
+            found.dir = dir;
+            found
+                .names
+                .sort_by_key(|name| (name.starts_with('.'), name.to_lowercase()));
+            found.names.truncate(500);
             slot.update(|folders| {
                 // A newer directory was typed meanwhile: it has its own.
-                if folders.dir == dir {
-                    *folders = Folders {
-                        dir,
-                        names,
-                        loading: false,
-                        problem,
-                    };
+                if folders.dir == found.dir {
+                    *folders = found;
                 }
             });
             wake_up(&wake);
         });
     }
 
-    /// Puts `location` into the project prompt, as a click on a suggested
-    /// folder does, and lists that folder's own folders.
-    pub fn complete_folder(&self, location: &str) {
-        {
-            let mut inner = self.borrow_mut();
-            inner.palette.query = location.to_owned();
-            inner.dirty.palette = true;
+    /// Creates the folder named in the palette's new folder input inside
+    /// the folder the explorer shows, on a thread, and moves the explorer
+    /// into it once it is there. A failure shows as a notice.
+    pub fn create_palette_folder(&self) {
+        let (location, name, ssh_program) = {
+            let inner = self.borrow();
+            let Some(name) = inner.palette.new_folder.as_deref() else {
+                return;
+            };
+            (
+                inner.palette.location(),
+                name.trim().to_owned(),
+                inner.ssh_program().map(str::to_owned),
+            )
+        };
+        if crate::ui::folder_name_problem(&name, self.tr()).is_some() || name.is_empty() {
+            return;
         }
-        self.browse_folders(location);
+        let Some((dir, _)) = location.rsplit_once('/') else {
+            return;
+        };
+        let target = format!("{dir}/{name}");
+        let Some((mut env, path)) = crate::workspace::parse_location(&target) else {
+            return;
+        };
+        if let (cmdterm_env::Environment::Ssh(ssh), Some(program)) = (&mut env, ssh_program) {
+            ssh.program = Some(program);
+        }
+        let (sender, failures, wake) = {
+            let inner = self.borrow();
+            (
+                inner.picked_folders.0.clone(),
+                inner.open_failures.0.clone(),
+                self.redraw_handle(),
+            )
+        };
+        let tr = self.tr();
+        std::thread::spawn(move || {
+            let made = if env.is_local() {
+                std::fs::create_dir_all(&path).map_err(|error| error.to_string())
+            } else {
+                make_folder(&env, &path)
+            };
+            let sent = match made {
+                Ok(()) => sender
+                    .send((
+                        crate::workspace::FolderTarget::PaletteExplorer,
+                        std::path::PathBuf::from(format!("{target}/")),
+                    ))
+                    .is_ok(),
+                Err(why) => failures
+                    .send((tr.folder_create_failed)(&name, &why))
+                    .is_ok(),
+            };
+            if sent {
+                wake_up(&wake);
+            }
+        });
     }
 
     /// Reads which machines this one trusts, for the palette's entries.
@@ -1338,7 +1525,7 @@ impl Workspace {
     pub fn open_project_at(&self, location: &str) {
         self.close_settings();
         self.open_palette(Some(InputMode::Project));
-        self.set_palette_query(location);
+        self.set_palette_location(location);
     }
 
     /// Opens a temporary global session in the home directory of the
@@ -1355,22 +1542,7 @@ impl Workspace {
     /// images start one on first use) and the remote machines it trusts.
     pub fn clone_targets(&self) -> Vec<CloneTarget> {
         let paths = self.remote_paths();
-        let mut vms: Vec<String> = ServerConfig::load(&paths)
-            .ok()
-            .and_then(|config| config.firecracker)
-            .map(|fc| {
-                local::local_vms(&fc)
-                    .into_iter()
-                    .map(|vm| vm.name)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for preset in &image::PRESETS {
-            if image::rootfs_path(&paths, preset).is_file() && !vms.iter().any(|n| n == preset.name)
-            {
-                vms.push(preset.name.to_owned());
-            }
-        }
+        let vms = vm_names(&paths);
         let hosts = keys::known_hosts_list(&paths.known_hosts()).unwrap_or_default();
         let mut targets = vec![
             CloneTarget::Here {
@@ -1391,6 +1563,43 @@ impl Workspace {
             targets.push(CloneTarget::MachineVm(address));
         }
         targets
+    }
+
+    /// Where the palette's environment dropdown can open a project or a
+    /// session: this machine, its VMs, the remote machines it trusts and
+    /// the SSH hosts of projects and of `~/.ssh/config`. Cold: once per
+    /// opening of a folder input.
+    pub fn env_choices(&self) -> Vec<EnvChoice> {
+        let paths = self.remote_paths();
+        let mut choices = vec![EnvChoice::Here];
+        choices.extend(vm_names(&paths).into_iter().map(EnvChoice::Vm));
+        choices.extend(
+            (keys::known_hosts_list(&paths.known_hosts()).unwrap_or_default())
+                .into_iter()
+                .map(|(address, _)| EnvChoice::Machine(address)),
+        );
+        let mut hosts: Vec<String> = (self.borrow().state.projects.iter())
+            .filter_map(|project| match &project.env {
+                cmdterm_env::Environment::Ssh(target) if target.port.is_none() => {
+                    Some(target.destination.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !cfg!(test)
+            && let Some(home) = std::env::var_os("HOME")
+            && let Ok(config) =
+                std::fs::read_to_string(std::path::Path::new(&home).join(".ssh").join("config"))
+        {
+            hosts.extend(ssh_config_hosts(&config));
+        }
+        for host in hosts {
+            let choice = EnvChoice::Ssh(host);
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+        choices
     }
 
     /// Where Log in to agents can start the agents: this machine, its VMs
@@ -2596,6 +2805,13 @@ mod tests {
             SettingsStore::new(root.join("cfg/settings.json")),
             &root.join("cfg/extensions"),
         )
+    }
+
+    #[test]
+    fn ssh_config_hosts_leave_out_patterns() {
+        let config = "Host *\n  User me\nHost box dev.example *.internal\n\
+                      host=gpu\nMatch host x\nHost !bad box\n  HostName 10.0.0.1\n";
+        assert_eq!(ssh_config_hosts(config), ["box", "dev.example", "gpu"]);
     }
 
     #[test]

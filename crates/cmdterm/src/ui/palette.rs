@@ -2,8 +2,11 @@
 //! button at the right of the tab strip or the rail's `+` button. It lists
 //! actions with their key bindings, filters them as the user types and runs
 //! the highlighted one on Enter. Three actions ask for one line of text first
-//! (input modes). The project input has an Open button beside it that fills
-//! the input from the native folder chooser. The `+` on a rail worktree row
+//! (input modes). The project and session inputs have an environment
+//! dropdown above them that picks the machine, and a folder explorer under
+//! them for a location on another machine. The project input has an Open
+//! button beside it that fills the input from the native folder chooser,
+//! or shows the explorer on this machine where there is none. The `+` on a rail worktree row
 //! opens a fourth mode with two inputs: a name and an optional branch. The
 //! `+` after the last tab opens a short list of the panels that can be opened
 //! instead of the actions. Both lists offer to start the coding agents whose
@@ -18,10 +21,10 @@ use std::path::{Path, PathBuf};
 use crate::state::{Runtime, SplitAxis, WindowFrame, WorktreeTitles};
 use cmdterm_env::{Environment, RemoteTarget, VmTarget};
 use schnellui::layout::EdgeInsets;
-use schnellui::scene::{Color, Point, Size};
+use schnellui::scene::{Color, ComponentRef, Point, Size};
 use schnellui::widgets::{
-    Align, Button, ButtonAppearance, Column, Dialog, DialogPosition, Justify, ListRow, Pad, Row,
-    Scroll, Text, TextInput, Theme, ThemeProvider, View,
+    Align, Button, ButtonAppearance, Column, Dialog, DialogPosition, Dropdown, DropdownOption,
+    Justify, ListRow, Pad, Row, Scroll, Text, TextInput, Theme, ThemeProvider, View,
 };
 
 use super::rail::branch_name;
@@ -30,7 +33,7 @@ use super::{Closed, Fill, Named, tail_path, truncate};
 use crate::agents::Agent;
 use crate::i18n::Strings;
 use crate::keymap;
-use crate::workspace::{FolderTarget, Inner, Workspace, clone_url};
+use crate::workspace::{FolderTarget, Inner, Workspace, clone_url, parse_location};
 
 /// Accessible name of the palette's text input. English in every language:
 /// `build_app` finds the input by it.
@@ -44,6 +47,8 @@ pub const PALETTE_PANEL_INPUT: &str = "Find a panel";
 pub const PALETTE_LOGIN_INPUT: &str = "Find a machine";
 /// Accessible name of the VM name input of [`InputMode::Clone`].
 pub const PALETTE_VM_INPUT: &str = "Clone VM name";
+/// Accessible name of the folder explorer's new folder input.
+pub const PALETTE_NEW_FOLDER_INPUT: &str = "New folder name";
 /// Folder a clone goes into until the user types another.
 const CLONE_FOLDER: &str = "~";
 /// Width of the palette surface.
@@ -154,6 +159,15 @@ impl InputMode {
         matches!(self, InputMode::Project | InputMode::TemporaryProject)
     }
 
+    /// Whether the input names a folder on a machine the environment
+    /// dropdown beside it picks, with the folder explorer under it.
+    pub fn takes_env(self) -> bool {
+        matches!(
+            self,
+            InputMode::Project | InputMode::TemporaryProject | InputMode::GlobalSession
+        )
+    }
+
     /// The command that asked for the line, shown as the palette's title
     /// while it waits for it.
     pub fn title(self, tr: &Strings) -> &'static str {
@@ -176,11 +190,7 @@ impl InputMode {
         let text = text.trim();
         match self {
             InputMode::Worktree if !branch_name_ok(text) => Some(tr.bad_branch_name),
-            InputMode::WorktreeFrom
-                if text.contains(['/', '\\']) || text == "." || text == ".." =>
-            {
-                Some(tr.bad_folder_name)
-            }
+            InputMode::WorktreeFrom => folder_name_problem(text, tr),
             _ => None,
         }
     }
@@ -262,6 +272,150 @@ pub struct PaletteState {
     /// The first row in view, the end of the rows in view and the number of
     /// rows, for the footer.
     pub window: (usize, usize, usize),
+    /// Where a folder input's location is, for the modes that
+    /// [`InputMode::takes_env`]; the first is this machine.
+    pub envs: Vec<EnvChoice>,
+    /// The picked entry of `envs`.
+    pub env: usize,
+    /// The environment dropdown's list is open.
+    pub env_open: bool,
+    /// The folder explorer lists this machine's folders too, as this
+    /// system has no folder chooser.
+    pub explore: bool,
+    /// The folder explorer's new folder input, while it shows.
+    pub new_folder: Option<String>,
+}
+
+impl PaletteState {
+    /// The picked environment; this machine in modes without the dropdown.
+    pub fn env_choice(&self) -> &EnvChoice {
+        self.envs.get(self.env).unwrap_or(&EnvChoice::Here)
+    }
+
+    /// The location the folder input names in the picked environment, as
+    /// [`Workspace::add_project`] takes it.
+    pub fn location(&self) -> String {
+        self.env_choice().location(&self.query)
+    }
+}
+
+/// `location` as a project or a session opens it: without the `/` the
+/// explorer leaves at its end, except on the root and the home.
+fn submitted_location(location: &str) -> String {
+    let (_, path) = split_location(location);
+    if path.len() > 1 && path != "~/" {
+        location.trim_end_matches('/').to_owned()
+    } else {
+        location.to_owned()
+    }
+}
+
+/// What is wrong with `name` as the name of one folder, or None.
+pub(crate) fn folder_name_problem(name: &str, tr: &Strings) -> Option<&'static str> {
+    (name.contains(['/', '\\']) || name == "." || name == "..").then_some(tr.bad_folder_name)
+}
+
+/// Where a folder input's location is: this machine, one of its VMs, a
+/// trusted remote machine or an SSH host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvChoice {
+    Here,
+    Vm(String),
+    Machine(String),
+    Ssh(String),
+}
+
+impl EnvChoice {
+    pub fn label(&self, tr: &Strings) -> String {
+        match self {
+            EnvChoice::Here => tr.clone_here.to_owned(),
+            EnvChoice::Vm(name) => (tr.clone_in_vm)(name),
+            EnvChoice::Machine(address) => (tr.clone_on)(address),
+            EnvChoice::Ssh(host) => (tr.env_ssh)(host),
+        }
+    }
+
+    /// What a location here starts with, before its path.
+    pub fn prefix(&self) -> String {
+        match self {
+            EnvChoice::Here => String::new(),
+            EnvChoice::Vm(name) => format!("vm://{name}/"),
+            EnvChoice::Machine(address) => format!("cmdterm://{address}/"),
+            EnvChoice::Ssh(host) => format!("{host}:"),
+        }
+    }
+
+    /// The location `typed` names here. This machine takes it as typed,
+    /// and so does any other for a whole location or a repository URL. A
+    /// relative path is relative to the home there, and an empty one is
+    /// the home.
+    pub fn location(&self, typed: &str) -> String {
+        let typed = typed.trim();
+        if *self == EnvChoice::Here
+            || typed.contains("://")
+            || clone_url(typed).is_some()
+            || parse_location(typed).is_some_and(|(env, _)| !env.is_local())
+        {
+            return typed.to_owned();
+        }
+        let path = if typed.starts_with(['/', '~']) {
+            typed.to_owned()
+        } else {
+            format!("~/{typed}")
+        };
+        join_location(&self.prefix(), &path)
+    }
+}
+
+/// `location` split into what names its machine and its path: `~/src`
+/// or `/srv`. This machine's locations have an empty prefix.
+pub(crate) fn split_location(location: &str) -> (String, String) {
+    if let Some(at) = location.find("://") {
+        let rest = &location[at + 3..];
+        let Some(slash) = rest.find('/') else {
+            return (format!("{location}/"), "/".to_owned());
+        };
+        let (prefix, path) = location.split_at(at + 3 + slash + 1);
+        let path = if path.starts_with('~') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        return (prefix.to_owned(), path);
+    }
+    if let Some((host, path)) = location.split_once(':')
+        && !host.is_empty()
+        && !host.contains(['/', '\\'])
+        && !(cfg!(windows) && host.len() == 1)
+        && path.starts_with(['/', '~'])
+    {
+        return (format!("{host}:"), path.to_owned());
+    }
+    (String::new(), location.to_owned())
+}
+
+/// The location of `path` on the machine `prefix` names, the reverse of
+/// [`split_location`].
+pub(crate) fn join_location(prefix: &str, path: &str) -> String {
+    if prefix.ends_with('/') {
+        format!("{prefix}{}", path.trim_start_matches('/'))
+    } else {
+        format!("{prefix}{path}")
+    }
+}
+
+/// The folder above the folder `dir`, which ends in `/`. Above `~` is
+/// the folder above `absolute`, the home's absolute path. None at the
+/// root, and above a relative folder.
+pub(crate) fn parent_dir(dir: &str, absolute: Option<&str>) -> Option<String> {
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    if trimmed == "~" {
+        let absolute = absolute?.trim_end_matches('/');
+        let (parent, _) = absolute.rsplit_once('/')?;
+        return Some(format!("{parent}/"));
+    }
+    let (parent, _) = trimmed.rsplit_once(['/', '\\'])?;
+    Some(format!("{parent}/"))
 }
 
 /// Where a cloned repository goes.
@@ -1146,14 +1300,138 @@ impl Workspace {
         if input.is_none() && !new_panel {
             self.load_known_machines();
         }
+        let envs = if input.is_some_and(InputMode::takes_env) {
+            self.env_choices()
+        } else {
+            Vec::new()
+        };
         let mut inner = self.borrow_mut();
         inner.palette = PaletteState {
             open: true,
             input,
             new_panel,
+            envs,
             ..PaletteState::default()
         };
         inner.dirty.palette = true;
+    }
+
+    /// Opens or closes the list of the environment dropdown.
+    pub fn toggle_palette_env(&self) {
+        let mut inner = self.borrow_mut();
+        inner.palette.env_open = !inner.palette.env_open;
+        inner.dirty.palette = true;
+    }
+
+    /// Picks entry `index` of the environment dropdown. Another machine
+    /// starts in its home, with the explorer listing its folders.
+    pub fn pick_palette_env(&self, index: usize) {
+        let location = {
+            let mut inner = self.borrow_mut();
+            let palette = &mut inner.palette;
+            if index >= palette.envs.len() {
+                return;
+            }
+            palette.env = index;
+            palette.env_open = false;
+            palette.new_folder = None;
+            palette.highlight = 0;
+            let here = *palette.env_choice() == EnvChoice::Here;
+            if here && palette.query.trim() == "~/" {
+                palette.query.clear();
+            } else if !here && palette.query.trim().is_empty() {
+                palette.query = "~/".to_owned();
+            }
+            inner.dirty.palette = true;
+            inner.palette.location()
+        };
+        self.browse_folders(&location);
+    }
+
+    /// Puts `location` into the folder input. Its machine goes into the
+    /// environment dropdown when the dropdown has it, and its path into
+    /// the field.
+    pub fn set_palette_location(&self, location: &str) {
+        let (prefix, path) = split_location(location.trim());
+        let index = if prefix.is_empty() {
+            None
+        } else {
+            let palette = &self.borrow().palette;
+            (palette.envs.iter()).position(|env| env.prefix() == prefix)
+        };
+        match index {
+            Some(index) => {
+                self.borrow_mut().palette.env = index;
+                self.set_palette_query(&path);
+            }
+            None => self.set_palette_query(location),
+        }
+        self.borrow_mut().dirty.palette = true;
+    }
+
+    /// Moves the folder explorer to the folder `path` on the machine
+    /// `prefix` names: the field takes the path alone while that machine
+    /// is the picked environment.
+    pub fn palette_browse_to(&self, prefix: &str, path: &str) {
+        let location = {
+            let mut inner = self.borrow_mut();
+            let palette = &mut inner.palette;
+            let env = palette.env_choice();
+            palette.query = if *env != EnvChoice::Here && env.prefix() == prefix {
+                path.to_owned()
+            } else {
+                join_location(prefix, path)
+            };
+            palette.new_folder = None;
+            palette.highlight = 0;
+            inner.dirty.palette = true;
+            inner.palette.location()
+        };
+        self.browse_folders(&location);
+    }
+
+    /// Moves the folder explorer to the folder above the one it shows.
+    pub fn palette_folder_up(&self) {
+        let location = self.borrow().palette.location();
+        let Some((dir, _)) = location.rsplit_once('/') else {
+            return;
+        };
+        let (prefix, path) = split_location(&format!("{dir}/"));
+        let absolute = self.borrow().settings_ui.machines.folders.get().absolute;
+        if let Some(parent) = parent_dir(&path, absolute.as_deref()) {
+            self.palette_browse_to(&prefix, &parent);
+        }
+    }
+
+    /// Shows or hides the folder explorer's new folder input.
+    pub fn toggle_palette_new_folder(&self) {
+        let mut inner = self.borrow_mut();
+        let palette = &mut inner.palette;
+        palette.new_folder = match palette.new_folder {
+            Some(_) => None,
+            None => Some(String::new()),
+        };
+        inner.dirty.palette = true;
+    }
+
+    /// Replaces the text of the new folder input. The overlay rebuilds only
+    /// when its Create button turns on or off, or a problem shows or goes.
+    pub fn set_palette_new_folder(&self, value: &str) {
+        let mut inner = self.borrow_mut();
+        let tr = inner.tr;
+        let Some(name) = inner.palette.new_folder.as_mut() else {
+            return;
+        };
+        let before = (name.trim().is_empty(), folder_name_problem(name.trim(), tr));
+        name.clear();
+        name.push_str(value);
+        let after = (
+            value.trim().is_empty(),
+            folder_name_problem(value.trim(), tr),
+        );
+        if before != after {
+            inner.dirty.palette = true;
+        }
     }
 
     /// The palette listing the machines to log in to agents on: this one,
@@ -1246,16 +1524,19 @@ impl Workspace {
         }
         // A location on another machine lists its folders under the field,
         // filtered by what is typed after the last `/`.
-        let browses = matches!(
-            inner.palette.input,
-            Some(InputMode::Project | InputMode::TemporaryProject | InputMode::GlobalSession)
-        ) && (value.contains("://") || was_remote);
+        let browses = inner.palette.input.is_some_and(InputMode::takes_env)
+            && (value.contains("://")
+                || was_remote
+                || inner.palette.explore
+                || *inner.palette.env_choice() != EnvChoice::Here
+                || split_location(value.trim()).0.ends_with(':'));
         if browses {
             inner.dirty.palette = true;
         }
+        let location = inner.palette.location();
         drop(inner);
         if browses {
-            self.browse_folders(value);
+            self.browse_folders(&location);
         }
     }
 
@@ -1317,11 +1598,25 @@ impl Workspace {
     }
 
     /// Asks where to clone `url`.
-    fn ask_clone_target(&self, url: &str) {
+    fn ask_clone_target(&self, url: &str, env: &EnvChoice) {
         let targets = self.clone_targets();
         let mut inner = self.borrow_mut();
         let last = inner.state.last_clone.clone().unwrap_or_default();
-        let highlight = first_clone_target(&targets, Some(last.target.as_str()));
+        // A machine picked in the environment dropdown comes first.
+        let picked = match env {
+            EnvChoice::Vm(name) => Some(CloneTarget::Vm(name.clone()).key()),
+            EnvChoice::Machine(address) => Some(
+                CloneTarget::Machine {
+                    address: address.clone(),
+                    devcontainer: false,
+                }
+                .key(),
+            ),
+            EnvChoice::Here | EnvChoice::Ssh(_) => None,
+        };
+        let picked = picked.filter(|key| targets.iter().any(|target| target.key() == *key));
+        let highlight =
+            first_clone_target(&targets, Some(picked.as_deref().unwrap_or(&last.target)));
         // The folder and VM name typed last time go with their target only.
         let same = targets
             .get(highlight)
@@ -1398,7 +1693,7 @@ impl Workspace {
 
     /// Enter: runs the highlighted row, or submits the input mode's text.
     pub fn palette_enter(&self) {
-        let (mode, query, highlight, source, branch) = {
+        let (mode, query, highlight, source, branch, location, env) = {
             let inner = self.borrow();
             (
                 inner.palette.input,
@@ -1406,12 +1701,14 @@ impl Workspace {
                 inner.palette.highlight,
                 inner.palette.source.clone(),
                 inner.palette.branch.clone(),
+                submitted_location(&inner.palette.location()),
+                inner.palette.env_choice().clone(),
             )
         };
         match mode {
             Some(InputMode::Clone) => self.palette_clone(),
             Some(InputMode::Project) if clone_url(&query).is_some() => {
-                self.ask_clone_target(&query);
+                self.ask_clone_target(&query, &env);
             }
             Some(InputMode::ReviewBase) => {
                 self.close_palette();
@@ -1419,7 +1716,12 @@ impl Workspace {
             }
             Some(InputMode::GlobalSession) => {
                 self.close_palette();
-                self.open_global_session(&query);
+                // An empty line is this machine's home, else the home there.
+                if env == EnvChoice::Here {
+                    self.open_global_session(&query);
+                } else {
+                    self.open_global_session(&location);
+                }
             }
             Some(mode) => {
                 if query.is_empty() || mode.problem(&query, self.tr()).is_some() {
@@ -1427,8 +1729,8 @@ impl Workspace {
                 }
                 self.close_palette();
                 match mode {
-                    InputMode::Project => self.add_project(&query),
-                    InputMode::TemporaryProject => self.add_temporary_project(&query),
+                    InputMode::Project => self.add_project(&location),
+                    InputMode::TemporaryProject => self.add_temporary_project(&location),
                     InputMode::Worktree => self.add_worktree(&query),
                     InputMode::WorktreeFrom => {
                         if let Some((project, path)) = source {
@@ -1569,14 +1871,27 @@ impl Workspace {
     }
 
     /// Opens the native folder chooser. The chosen folder replaces the
-    /// project input's text on the next poll.
+    /// project input's text on the next poll. Without one, the folder
+    /// explorer under the input lists this machine's folders instead.
     pub fn choose_project_folder(&self) {
-        self.choose_folder(self.tr().open_project, FolderTarget::Palette);
+        if self.choose_folder(self.tr().open_project, FolderTarget::Palette) {
+            return;
+        }
+        let location = {
+            let mut inner = self.borrow_mut();
+            inner.palette.explore = true;
+            if inner.palette.query.trim().is_empty() {
+                inner.palette.query = "~/".to_owned();
+            }
+            inner.dirty.palette = true;
+            inner.palette.location()
+        };
+        self.browse_folders(&location);
     }
 
     /// Opens the native folder chooser titled `title`. The chosen folder
     /// replaces the text of `target` on the next poll.
-    pub(crate) fn choose_folder(&self, title: &str, target: FolderTarget) {
+    pub(crate) fn choose_folder(&self, title: &str, target: FolderTarget) -> bool {
         let (sender, wake) = {
             let inner = self.borrow();
             (inner.picked_folders.0.clone(), self.redraw_handle())
@@ -1589,9 +1904,10 @@ impl Workspace {
                 signal.request_redraw();
             }
         });
-        if !shown {
+        if !shown && target != FolderTarget::Palette {
             self.notify(self.tr().no_folder_chooser);
         }
+        shown
     }
 
     /// Opens the shown worktree's folder in the system's file manager, on
@@ -1637,8 +1953,20 @@ impl Workspace {
     pub(crate) fn apply_picked_folder(&self) {
         let picked = self.borrow().picked_folders.1.try_recv();
         let Ok((target, folder)) = picked else { return };
+        if target == FolderTarget::PaletteExplorer {
+            let shown = {
+                let palette = &self.borrow().palette;
+                palette.open && palette.input.is_some_and(InputMode::takes_env)
+            };
+            if shown {
+                let (prefix, path) = split_location(&folder.to_string_lossy());
+                self.palette_browse_to(&prefix, &path);
+            }
+            return;
+        }
         let mut inner = self.borrow_mut();
         match target {
+            FolderTarget::PaletteExplorer => {}
             FolderTarget::Palette => {
                 let mode = inner.palette.input;
                 if inner.palette.open && mode.is_some_and(InputMode::takes_folder) {
@@ -1699,6 +2027,12 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     let scheme = inner.scheme;
     let tr = inner.tr;
     let problem = mode.and_then(|mode| mode.problem(&query, tr));
+    let location = inner.palette.location();
+    let picks_env = mode.is_some_and(InputMode::takes_env) && !inner.palette.envs.is_empty();
+    let elsewhere = *inner.palette.env_choice() != EnvChoice::Here;
+    // The field takes focus unless the environment list is open or a new
+    // folder is being named.
+    let field_focus = !inner.palette.env_open && inner.palette.new_folder.is_none();
     // Where a worktree or a review starts, named beside the title.
     let place = match (mode, inner.state.active()) {
         (Some(InputMode::Worktree | InputMode::ReviewBase), Some(project)) => {
@@ -1719,12 +2053,15 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     } else {
         tr.prompt_command
     };
-    let prompt = mode.map_or(list_prompt, |mode| mode.prompt(tr));
+    let prompt = match mode {
+        Some(_) if picks_env && elsewhere => tr.prompt_env_folder,
+        _ => mode.map_or(list_prompt, |mode| mode.prompt(tr)),
+    };
     let project = mode.is_some_and(InputMode::takes_folder);
     // The folder chooser sees only this machine: for a location on
-    // another one the folders listed under the field take its place.
-    let browse = project
-        && !crate::workspace::parse_location(query.trim()).is_some_and(|(env, _)| !env.is_local());
+    // another one the folder explorer under the field takes its place.
+    let browse =
+        project && !parse_location(location.trim()).is_some_and(|(env, _)| !env.is_local());
     let input_width = if browse {
         PALETTE_WIDTH - PAD * 2.0 - OPEN_WIDTH - GAP
     } else {
@@ -1751,7 +2088,11 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
                 .width(input_width)
                 .on_input(move |value| typed.set_palette_query(value)),
         )
-        .with_ref(regions.palette_input),
+        .with_ref(if field_focus {
+            regions.palette_input
+        } else {
+            ComponentRef::new()
+        }),
     );
 
     let dismiss = ws.clone();
@@ -1778,10 +2119,19 @@ pub fn palette(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     } else {
         body = body.child(input);
     }
-    if matches!(
-        mode,
-        Some(InputMode::Project | InputMode::TemporaryProject | InputMode::GlobalSession)
-    ) && let Some(folders) = folder_suggestions(ws)
+    if picks_env {
+        let focus = if ws.borrow().palette.env_open {
+            regions.palette_input
+        } else {
+            ComponentRef::new()
+        };
+        body = Column::new()
+            .gap(GAP * 2.0)
+            .child(env_picker(ws, focus))
+            .child(body);
+    }
+    if mode.is_some_and(InputMode::takes_env)
+        && let Some(folders) = folder_explorer(ws, regions.palette_input)
     {
         body = body.child(folders);
     }
@@ -1950,67 +2300,195 @@ fn worktree_from_body(ws: &Workspace, body: Column, name_input: impl View + 'sta
         .child(muted((tr.creates_next_to)(&repo)))
 }
 
-/// Most folders the project prompt suggests at once.
+/// Most folders the folder explorer shows before it scrolls.
 const FOLDER_ROWS: usize = 8;
+/// Height of a folder row of the explorer.
+const FOLDER_ROW_HEIGHT: f32 = 26.0;
+/// Width of the environment dropdown.
+const ENV_WIDTH: f32 = 300.0;
 
-/// The folders of the directory a remote location in the prompt names,
-/// filtered by the part after its last `/`. A click puts one into the
-/// field. `None` for a local location, which has its folder chooser.
-fn folder_suggestions(ws: &Workspace) -> Option<impl View + use<>> {
+/// The environment dropdown above the folder input: this machine, its VMs,
+/// the trusted remote machines and the SSH hosts. `focus` is the
+/// palette's focus ref while its list is open.
+fn env_picker(ws: &Workspace, focus: ComponentRef) -> impl View + use<> {
     let inner = ws.borrow();
     let tr = inner.tr;
     let scheme = inner.scheme;
-    let query = inner.palette.query.trim().to_owned();
+    let palette = &inner.palette;
+    let toggle = ws.clone();
+    let mut dropdown = Dropdown::new(tr.project_environment)
+        .min_width(ENV_WIDTH)
+        .min_height(30.0)
+        .text_size(13.0)
+        .open(palette.env_open)
+        .on_toggle(move || toggle.toggle_palette_env());
+    for (index, env) in palette.envs.iter().enumerate() {
+        let pick = ws.clone();
+        dropdown = dropdown.option(
+            DropdownOption::new(env.label(tr))
+                .selected(index == palette.env)
+                .on_select(move || pick.pick_palette_env(index)),
+        );
+    }
+    Row::new()
+        .gap(8.0)
+        .align(Align::Center)
+        .child(
+            Pad::insets(EdgeInsets {
+                left: 4.0,
+                ..EdgeInsets::default()
+            })
+            .child(ThemeProvider::new(
+                scheme.muted_theme(),
+                Text::new(tr.project_environment).size(12.5),
+            )),
+        )
+        .child(ThemeProvider::new(
+            scheme.control_theme(),
+            dropdown.with_ref(focus),
+        ))
+}
+
+/// The folder explorer under the folder input: the folders of the
+/// directory the location names, filtered by the part after its last `/`,
+/// with Up, New folder and a row per folder that moves into it. Shown for
+/// a location on another machine, and on this one when it has no folder
+/// chooser. `focus` is the palette's focus ref, which the new folder input
+/// takes while it shows.
+fn folder_explorer(ws: &Workspace, focus: ComponentRef) -> Option<impl View + use<>> {
+    let inner = ws.borrow();
+    let tr = inner.tr;
+    let scheme = inner.scheme;
+    let location = inner.palette.location();
+    let explore = inner.palette.explore;
+    let new_folder = inner.palette.new_folder.clone();
+    let env_open = inner.palette.env_open;
     let folders = inner.settings_ui.machines.folders.get();
     drop(inner);
-    let (dir, partial) = query.rsplit_once('/')?;
-    if folders.dir != format!("{dir}/") {
+    let (dir, partial) = location.rsplit_once('/')?;
+    let dir = format!("{dir}/");
+    if folders.dir != dir {
         return None;
     }
+    let (prefix, path) = split_location(&dir);
+    if prefix.is_empty() && !explore {
+        return None;
+    }
+    let width = PALETTE_WIDTH - PAD * 2.0;
     let partial = partial.to_lowercase();
-    let mut column = Column::new().width(PALETTE_WIDTH - PAD * 2.0).gap(2.0);
     // The machine and the folder, which a long location scrolls out of
     // the field.
-    let (machine, path) = (folders.dir.split_once("://"))
-        .map(|(_, rest)| rest.split_once('/').unwrap_or((rest, "")))
-        .unwrap_or_default();
-    // `~/` stays as typed; an absolute path gets back its `/`. A long one
-    // keeps its end, the folder being listed.
-    let path = if path.starts_with('~') {
-        path.to_owned()
+    let machine = if prefix.is_empty() {
+        tr.clone_here.to_owned()
     } else {
-        format!("/{path}")
+        (prefix
+            .split_once("://")
+            .map_or(prefix.as_str(), |(_, rest)| rest))
+        .trim_end_matches(['/', ':'])
+        .to_owned()
     };
-    let path = match path.chars().count() {
-        n if n > 56 => format!("…{}", path.chars().skip(n - 55).collect::<String>()),
-        _ => path,
+    // A long path keeps its end, the folder being listed.
+    let shown_path = match path.chars().count() {
+        n if n > 48 => format!("…{}", path.chars().skip(n - 47).collect::<String>()),
+        _ => path.clone(),
     };
+    let up = parent_dir(&path, folders.absolute.as_deref());
+    let danger = Theme {
+        text: scheme.lanes[3],
+        ..scheme.theme()
+    };
+    let mut column = Column::new().width(width).gap(4.0);
+
+    // Up, where the explorer is, and New folder.
+    let (go_up, add) = (ws.clone(), ws.clone());
+    let up_width = super::text_button_width(tr.folder_up, 12.5).max(56.0);
+    let new_width = super::text_button_width(tr.new_folder, 12.5);
     column = column.child(
-        Pad::insets(EdgeInsets {
-            left: 4.0,
-            bottom: 2.0,
-            ..EdgeInsets::default()
-        })
-        .child(ThemeProvider::new(
-            scheme.muted_theme(),
-            Text::new((tr.folders_in)(machine, &path))
-                .size(12.0)
-                .ellipsis(),
-        )),
-    );
-    if folders.loading {
-        return Some(
-            column.child(
-                Pad::insets(EdgeInsets {
-                    left: 4.0,
-                    ..EdgeInsets::default()
-                })
-                .child(ThemeProvider::new(
-                    scheme.muted_theme(),
-                    Text::new(tr.folders_loading).size(12.5),
-                )),
+        Row::new()
+            .width(width)
+            .gap(6.0)
+            .align(Align::Center)
+            .child(
+                Button::new(tr.parent_folder)
+                    .display(tr.folder_up)
+                    .appearance(ButtonAppearance::Outline)
+                    .width(up_width)
+                    .height(FOLDER_ROW_HEIGHT)
+                    .text_size(12.5)
+                    .disabled(up.is_none())
+                    .on_click(move || go_up.palette_folder_up()),
+            )
+            .child(
+                Column::new()
+                    .width(width - up_width - new_width - 12.0)
+                    .child(ThemeProvider::new(
+                        scheme.muted_theme(),
+                        Text::new((tr.folders_in)(&machine, &shown_path))
+                            .size(12.0)
+                            .ellipsis(),
+                    )),
+            )
+            .child(
+                Button::new(tr.new_folder)
+                    .appearance(ButtonAppearance::Outline)
+                    .width(new_width)
+                    .height(FOLDER_ROW_HEIGHT)
+                    .text_size(12.5)
+                    .on_click(move || add.toggle_palette_new_folder()),
             ),
+    );
+
+    // The new folder's name, with the buttons that create it or not.
+    if let Some(name) = new_folder {
+        let problem = folder_name_problem(name.trim(), tr);
+        let empty = name.trim().is_empty();
+        let (typed, cancel, create) = (ws.clone(), ws.clone(), ws.clone());
+        let buttons = OPEN_WIDTH * 2.0 - 16.0 + GAP * 2.0;
+        column = column.child(
+            Row::new()
+                .gap(GAP)
+                .align(Align::Center)
+                .child(ThemeProvider::new(
+                    scheme.field_theme(),
+                    Named(
+                        PALETTE_NEW_FOLDER_INPUT.into(),
+                        TextInput::new(name)
+                            .hint(tr.new_folder_hint)
+                            .height(30.0)
+                            .width(width - buttons)
+                            .on_input(move |value| typed.set_palette_new_folder(value)),
+                    )
+                    .with_ref(if env_open {
+                        ComponentRef::new()
+                    } else {
+                        focus
+                    }),
+                ))
+                .child(
+                    Button::new(tr.cancel)
+                        .appearance(ButtonAppearance::Outline)
+                        .width(OPEN_WIDTH - 16.0)
+                        .height(28.0)
+                        .text_size(13.0)
+                        .on_click(move || cancel.toggle_palette_new_folder()),
+                )
+                .child(
+                    Button::new(tr.palette_create)
+                        .appearance(ButtonAppearance::Solid)
+                        .disabled(empty || problem.is_some())
+                        .width(OPEN_WIDTH)
+                        .height(28.0)
+                        .text_size(13.0)
+                        .on_click(move || create.create_palette_folder()),
+                ),
         );
+        if let Some(problem) = problem {
+            column = column.child(note(danger, problem));
+        }
+    }
+
+    if folders.loading {
+        return Some(column.child(note(scheme.muted_theme(), tr.folders_loading)));
     }
     if let Some(problem) = &folders.problem {
         let text = match crate::machines::Trouble::of(problem) {
@@ -2019,79 +2497,82 @@ fn folder_suggestions(ws: &Workspace) -> Option<impl View + use<>> {
                 problem.lines().next().unwrap_or_default().trim(),
             )),
         };
-        let mut column = column.child(
-            Pad::insets(EdgeInsets {
-                left: 4.0,
-                ..EdgeInsets::default()
-            })
-            .child(ThemeProvider::new(
-                Theme {
-                    text: scheme.lanes[3],
-                    ..scheme.theme()
-                },
-                Text::new(text)
-                    .size(12.5)
-                    .wrap(schnellui::widgets::WrapMode::Word),
-            )),
-        );
+        column = column.child(note(danger, text));
         // A machine not trusted yet: the way to compare its key and trust it.
         if matches!(
             crate::machines::Trouble::of(problem),
             Some(crate::machines::Trouble::Untrusted)
         ) {
             let trust = ws.clone();
-            let address = machine.to_owned();
             column = column.child(
-                Button::new((tr.trust_machine_named)(machine))
+                Button::new((tr.trust_machine_named)(&machine))
                     .display(tr.trust_machine)
                     .appearance(ButtonAppearance::Outline)
                     .text_size(13.0)
                     .height(28.0)
                     .width(super::text_button_width(tr.trust_machine, 13.0).max(96.0))
-                    .on_click(move || trust.compare_machine_key(&address)),
+                    .on_click(move || trust.compare_machine_key(&machine)),
             );
         }
         return Some(column);
+    }
+    if folders.missing {
+        return Some(column.child(note(scheme.muted_theme(), tr.folder_missing)));
     }
     // Hidden folders only once a `.` asks for them.
     let shown: Vec<&String> = (folders.names.iter())
         .filter(|name| partial.starts_with('.') || !name.starts_with('.'))
         .filter(|name| name.to_lowercase().starts_with(&partial))
-        .take(FOLDER_ROWS)
         .collect();
     if shown.is_empty() {
-        return Some(
-            column.child(
-                Pad::insets(EdgeInsets {
-                    left: 4.0,
-                    ..EdgeInsets::default()
-                })
-                .child(ThemeProvider::new(
-                    scheme.muted_theme(),
-                    Text::new(if partial.is_empty() {
-                        tr.folders_none
-                    } else {
-                        tr.folders_none_match
-                    })
-                    .size(12.5),
-                )),
-            ),
-        );
+        let text = if partial.is_empty() {
+            tr.folders_none
+        } else {
+            tr.folders_none_match
+        };
+        return Some(column.child(note(scheme.muted_theme(), text)));
     }
+    let count = shown.len();
+    let mut rows = Column::new().width(width).gap(2.0);
     for name in shown {
         let pick = ws.clone();
-        let location = format!("{}{name}/", folders.dir);
+        let (prefix, target) = (prefix.clone(), format!("{path}{name}/"));
         // Rows set flush left, like a listing of the directory.
-        column = column.child(
+        rows = rows.child(
             ListRow::new(format!("{name}/"))
                 .value((tr.folder_named)(name))
-                .width(PALETTE_WIDTH - PAD * 2.0)
-                .height(26.0)
+                .width(width)
+                .height(FOLDER_ROW_HEIGHT)
                 .title_size(13.0)
-                .on_click(move || pick.complete_folder(&location)),
+                .on_click(move || pick.palette_browse_to(&prefix, &target)),
         );
     }
-    Some(column)
+    let rows: Box<dyn View> = if count > FOLDER_ROWS {
+        Box::new(
+            Scroll::new()
+                .label((tr.folders_in)(&machine, &shown_path))
+                .size(width, FOLDER_ROWS as f32 * (FOLDER_ROW_HEIGHT + 2.0))
+                .scrollbar(true)
+                .child(rows),
+        )
+    } else {
+        Box::new(rows)
+    };
+    Some(column.child(rows))
+}
+
+/// One line of small text under the folder input, in `theme`.
+fn note(theme: Theme, text: impl Into<std::borrow::Cow<'static, str>>) -> impl View {
+    Pad::insets(EdgeInsets {
+        left: 4.0,
+        ..EdgeInsets::default()
+    })
+    .child(ThemeProvider::new(
+        theme,
+        Text::new(text)
+            .size(12.5)
+            .wrap(schnellui::widgets::WrapMode::Word),
+    ))
 }
 
 /// The URL being cloned, the folder input, the places to clone to and,
@@ -2445,6 +2926,72 @@ pub fn footer(ws: &Workspace) -> impl View + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_environment_puts_its_machine_before_the_typed_path() {
+        let machine = EnvChoice::Machine("box:7722".into());
+        assert_eq!(
+            machine.location("~/src/app"),
+            "cmdterm://box:7722/~/src/app"
+        );
+        assert_eq!(machine.location("/srv/app"), "cmdterm://box:7722/srv/app");
+        // Relative to the home there, which an empty path is.
+        assert_eq!(machine.location("src"), "cmdterm://box:7722/~/src");
+        assert_eq!(machine.location(""), "cmdterm://box:7722/~/");
+        assert_eq!(EnvChoice::Vm("dev".into()).location("~/x"), "vm://dev/~/x");
+        assert_eq!(
+            EnvChoice::Ssh("me@host".into()).location("/srv"),
+            "me@host:/srv"
+        );
+        // A whole location or a repository URL goes as typed.
+        assert_eq!(machine.location("other:/srv"), "other:/srv");
+        assert_eq!(machine.location("cmdterm://b/~/x"), "cmdterm://b/~/x");
+        let url = "https://example.com/repo.git";
+        assert_eq!(machine.location(url), url);
+        assert_eq!(EnvChoice::Here.location(" ~/src "), "~/src");
+    }
+
+    #[test]
+    fn locations_split_into_their_machine_and_path_and_join_again() {
+        for (location, prefix, path) in [
+            ("cmdterm://box/~/src/", "cmdterm://box/", "~/src/"),
+            ("cmdterm://box/srv/", "cmdterm://box/", "/srv/"),
+            ("vm://dev/~/", "vm://dev/", "~/"),
+            ("host:~/a/", "host:", "~/a/"),
+            ("me@host:/a/", "me@host:", "/a/"),
+            ("/home/me/", "", "/home/me/"),
+            ("~/x/", "", "~/x/"),
+        ] {
+            let (p, rest) = split_location(location);
+            assert_eq!((p.as_str(), rest.as_str()), (prefix, path), "{location}");
+            assert_eq!(join_location(&p, &rest), location);
+        }
+    }
+
+    #[test]
+    fn up_leaves_the_home_through_its_absolute_path() {
+        assert_eq!(parent_dir("~/src/app/", None).as_deref(), Some("~/src/"));
+        assert_eq!(parent_dir("~/src/", None).as_deref(), Some("~/"));
+        assert_eq!(
+            parent_dir("~/", Some("/home/me")).as_deref(),
+            Some("/home/")
+        );
+        assert_eq!(parent_dir("~/", None), None);
+        assert_eq!(parent_dir("/srv/", None).as_deref(), Some("/"));
+        assert_eq!(parent_dir("/", None), None);
+    }
+
+    #[test]
+    fn a_project_opens_without_the_slash_the_explorer_leaves() {
+        assert_eq!(
+            submitted_location("cmdterm://box/~/app/"),
+            "cmdterm://box/~/app"
+        );
+        assert_eq!(submitted_location("cmdterm://box/~/"), "cmdterm://box/~/");
+        assert_eq!(submitted_location("cmdterm://box/"), "cmdterm://box/");
+        assert_eq!(submitted_location("/srv/app/"), "/srv/app");
+        assert_eq!(submitted_location("/"), "/");
+    }
 
     #[test]
     fn branch_names_git_refuses_are_caught_while_typed() {

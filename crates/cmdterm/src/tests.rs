@@ -990,6 +990,114 @@ fn the_project_input_has_an_open_button_and_takes_the_chosen_folder() {
 }
 
 #[test]
+fn the_project_input_opens_on_the_picked_environment() {
+    use crate::ui::{EnvChoice, InputMode};
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    ws.open_palette(Some(InputMode::Project));
+    assert_eq!(ws.borrow().palette.envs.first(), Some(&EnvChoice::Here));
+    (ws.borrow_mut().palette.envs).push(EnvChoice::Machine("box.invalid".into()));
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let picker = app
+        .find_widget(Role::ComboBox, Some("Environment"))
+        .unwrap();
+    app.dispatch_click(picker);
+    assert!(ws.borrow().palette.env_open);
+
+    // A machine starts in its home, and the field takes its path alone.
+    ws.take_dirty();
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let option = app.find_widget(Role::ListBoxOption, Some("Remote machine box.invalid"));
+    app.dispatch_click(option.unwrap());
+    assert_eq!(ws.borrow().palette.env, 1);
+    assert!(!ws.borrow().palette.env_open);
+    assert_eq!(ws.borrow().palette.query, "~/");
+    ws.set_palette_query("~/src/app/");
+    assert_eq!(
+        ws.borrow().palette.location(),
+        "cmdterm://box.invalid/~/src/app/"
+    );
+    ws.palette_enter();
+    assert!(!ws.palette_is_open());
+    assert!((ws.borrow().pending_projects.iter()).any(|p| p == "cmdterm://box.invalid/~/src/app"));
+
+    // A location given whole picks its machine in the dropdown.
+    ws.open_palette(Some(InputMode::Project));
+    (ws.borrow_mut().palette.envs).push(EnvChoice::Machine("box.invalid".into()));
+    ws.set_palette_location("cmdterm://box.invalid/~/");
+    assert_eq!(ws.borrow().palette.env, 1);
+    assert_eq!(ws.borrow().palette.query, "~/");
+    // Back on this machine the home the field had is gone.
+    ws.pick_palette_env(0);
+    assert!(ws.borrow().palette.query.is_empty());
+}
+
+#[test]
+fn the_folder_explorer_moves_through_folders_and_creates_one() {
+    use crate::ui::{InputMode, PALETTE_NEW_FOLDER_INPUT};
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    let root = dir.path().join("tree");
+    std::fs::create_dir_all(root.join("alpha/inner")).unwrap();
+    std::fs::create_dir_all(root.join("beta")).unwrap();
+    std::fs::write(root.join("file.txt"), "").unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let root = root.to_string_lossy().replace('\\', "/");
+    let listed = |ws: &Workspace, dir: &str| {
+        wait_until(|| {
+            ws.poll();
+            let folders = ws.borrow().settings_ui.machines.folders.get();
+            folders.dir == dir && !folders.loading
+        });
+        ws.borrow().settings_ui.machines.folders.get().names
+    };
+
+    // This machine lists its folders while the explorer stands in for a
+    // missing folder chooser.
+    ws.open_palette(Some(InputMode::Project));
+    ws.borrow_mut().palette.explore = true;
+    ws.set_palette_query(&format!("{root}/"));
+    assert_eq!(listed(&ws, &format!("{root}/")), ["alpha", "beta"]);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    assert!(
+        app.find_widget(Role::Button, Some("Parent folder"))
+            .is_some()
+    );
+    // A row moves into its folder, Up moves back.
+    let alpha = app.find_widget(Role::Button, Some("alpha/")).unwrap();
+    app.dispatch_click(alpha);
+    assert_eq!(ws.borrow().palette.query, format!("{root}/alpha/"));
+    assert_eq!(listed(&ws, &format!("{root}/alpha/")), ["inner"]);
+    ws.palette_folder_up();
+    assert_eq!(ws.borrow().palette.query, format!("{root}/"));
+
+    // New folder creates it and moves into it.
+    ws.toggle_palette_new_folder();
+    ws.take_dirty();
+    let app = crate::build_app(&ws, VIEWPORT);
+    assert!(
+        app.find_widget(Role::TextInput, Some(PALETTE_NEW_FOLDER_INPUT))
+            .is_some()
+    );
+    ws.set_palette_new_folder("../x");
+    ws.create_palette_folder();
+    ws.set_palette_new_folder("gamma");
+    ws.create_palette_folder();
+    wait_until(|| {
+        ws.poll();
+        ws.borrow().palette.query == format!("{root}/gamma/")
+    });
+    assert!(std::path::Path::new(&root).join("gamma").is_dir());
+    assert!(!std::path::Path::new(&root).join("x").exists());
+    assert!(ws.borrow().palette.new_folder.is_none());
+}
+
+#[test]
 fn the_open_button_is_only_in_the_project_input() {
     use crate::ui::InputMode;
     use schnellui::a11y::Role;
@@ -1815,6 +1923,50 @@ exec sh -c "$1"
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.to_str().unwrap().to_owned()
+}
+
+#[test]
+#[cfg(unix)]
+fn the_folder_explorer_lists_and_creates_folders_on_an_ssh_host() {
+    use crate::ui::{EnvChoice, InputMode};
+    let dir = tempfile::tempdir().unwrap();
+    let shim = write_ssh_shim(dir.path());
+    let ws = workspace(dir.path());
+    ws.set_ssh_program(Some(shim));
+    let root = dir.path().join("there");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let root = root.to_str().unwrap();
+
+    ws.open_palette(Some(InputMode::Project));
+    (ws.borrow_mut().palette.envs).push(EnvChoice::Ssh("fakehost".into()));
+    ws.pick_palette_env(1);
+    ws.set_palette_query(&format!("{root}/"));
+    let listed = |dir: &str| {
+        wait_until(|| {
+            let folders = ws.borrow().settings_ui.machines.folders.get();
+            folders.dir == dir && !folders.loading
+        });
+        ws.borrow().settings_ui.machines.folders.get()
+    };
+    let folders = listed(&format!("fakehost:{root}/"));
+    assert_eq!(folders.names, ["app"]);
+    assert_eq!(folders.absolute.as_deref(), Some(root));
+
+    // A missing folder says so.
+    ws.set_palette_query(&format!("{root}/nope/"));
+    assert!(listed(&format!("fakehost:{root}/nope/")).missing);
+
+    // New folder creates it there and moves into it, path alone.
+    ws.set_palette_query(&format!("{root}/"));
+    ws.toggle_palette_new_folder();
+    ws.set_palette_new_folder("made");
+    ws.create_palette_folder();
+    wait_until(|| {
+        ws.poll();
+        ws.borrow().palette.query == format!("{root}/made/")
+    });
+    assert!(std::path::Path::new(root).join("made").is_dir());
 }
 
 #[test]

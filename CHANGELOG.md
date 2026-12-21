@@ -8,6 +8,17 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- "Open project…", "Open project temporarily…" and "New global session…" have an
+  Environment dropdown above the folder input: this machine (the default), its VMs, the
+  trusted remote machines and the SSH hosts of your projects and of `~/.ssh/config`.
+  With another machine picked, the field takes the path there and starts in its home,
+  and a repository URL clones to that machine first.
+- A folder explorer under the folder input lists the folders on the picked machine: a
+  click moves into one, Up moves to the folder above, even above the home, and New
+  folder creates a folder there and moves into it. A folder that is not there says so.
+  On this machine Browse… still opens the system's folder chooser, and the explorer
+  stands in where the system has none.
+
 - "Log in to agents…" in the command palette lists this machine, its VMs and the
   trusted remote machines. Picking one opens a temporary global session in that
   machine's home and starts every agent set up there in a tab of its own, so you can
