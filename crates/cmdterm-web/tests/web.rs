@@ -80,7 +80,7 @@ fn a_linked_machine_serves_terminals_to_its_account_only() {
     if with_plain_shell("a_linked_machine_serves_terminals_to_its_account_only") {
         return;
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
@@ -306,7 +306,7 @@ fn a_linked_machine_serves_terminals_to_its_account_only() {
 /// applies, so it stays out of logged URLs and cannot be cross-site forged.
 #[test]
 fn dev_login_posts_the_token_from_the_fragment() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime

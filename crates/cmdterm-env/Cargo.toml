@@ -6,8 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-base64 = "0.22.1"
-getrandom = "0.3.4"
+base64 = "0.23.1"
+getrandom = "0.4.4"
 serde.workspace = true
 serde_json.workspace = true
 shell-words.workspace = true
@@ -15,9 +15,9 @@ shell-words.workspace = true
 tempfile.workspace = true
 
 # TLS interception in the sandbox proxy.
-pem = "4.0.0"
-rcgen = "0.14.10"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+pem = "4.0.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 time = "0.3.55"
 webpki-roots = "1.0.9"
@@ -26,7 +26,7 @@ webpki-roots = "1.0.9"
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

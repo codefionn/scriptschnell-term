@@ -8,7 +8,7 @@ members = [
     "crates/cmdterm-vt",
     "crates/cmdterm",
 ]
-# Servo 0.8 pins ICU 2.1 and parley 0.13 needs ICU 2.3, which one Cargo.lock
+# Servo 0.9 pins ICU 2.1 and parley 0.13 needs ICU 2.3, which one Cargo.lock
 # cannot hold, so the app with browser panels has its own workspace there.
 exclude = ["crates/cmdterm-browser"]
 
@@ -32,14 +32,14 @@ schnellui-widgets = { git = "https://github.com/codefionn/schnellui" }
 schnellui-icons-md = { git = "https://github.com/codefionn/schnellui" }
 oximond = { git = "https://github.com/codefionn/oximond" }
 
-rustix = { version = "1.1.5", features = ["fs", "process", "pty", "stdio", "termios"] }
+rustix = { version = "1.1.6", features = ["fs", "process", "pty", "stdio", "termios"] }
 shell-words = "1.1.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
-ureq = { version = "3.4.2", features = ["json", "platform-verifier"] }
+ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
 smallvec = "1.16.2"
-rustc-hash = "2.1.3"
+rustc-hash = "2.1.5"
 tempfile = "3.27.0"
 proptest = "1.7.0"
 unicode-width = "=0.2.2"

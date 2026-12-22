@@ -81,7 +81,7 @@ fn run(dir: &Path, command: Command) -> io::Result<()> {
 }
 
 fn serve(dir: &Path, dev: bool) -> io::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let config = Config::load(dir)?;
     let store = Arc::new(Store::open(dir)?);
     let identity = Identity::load_or_generate(&dir.join("identity"))?;

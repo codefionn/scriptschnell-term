@@ -27,21 +27,21 @@ count-allocations = ["dep:allocation-counter", "schnellui/count-allocations"]
 
 [dependencies]
 allocation-counter = { version = "0.8.1", optional = true }
-base64 = "0.22.1"
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 cmdterm-env.workspace = true
 cmdterm-remote.workspace = true
 cmdterm-update.workspace = true
 cmdterm-vt.workspace = true
-getrandom = "0.3.4"
+getrandom = "0.4.4"
 # The file panel's rendered mode: pictures, SVG, PDF pages and Markdown.
-hayro = "0.8.0"
+hayro = "0.10.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 oximond.workspace = true
 # Waits for the estimates' GPU device and its results.
 pollster = "1.0.3"
 pulldown-cmark = { version = "0.13.4", default-features = false }
-resvg = "0.48.1"
+resvg = "0.51.0"
 schnellui.workspace = true
 schnellui-icons-md.workspace = true
 serde.workspace = true
@@ -49,17 +49,17 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 toml = "1.1.8"
 # Agents' TOML settings keep their comments when a sandbox's change comes over.
-toml_edit = "0.25.17"
+toml_edit = "0.25.22"
 unicode-width = "0.2.2"
 ureq.workspace = true
 # The estimates' embedding model on the GPU, the same wgpu schnellui draws with.
-wgpu = "30.0.2"
+wgpu = "31.0.1"
 
 [target.'cfg(unix)'.dependencies]
 # `scriptschnell-term fix` relays the agent's PTY to the user's terminal.
 # Signals tell remote session clients whether their terminal shows.
 rustix = { version = "1.1.5", features = ["net", "process", "stdio", "termios"] }
-signal-hook = "0.3.18"
+signal-hook = "0.4.6"
 
 [target.'cfg(windows)'.dependencies]
 # The control socket: Unix sockets, which Windows has had since 10 1803.

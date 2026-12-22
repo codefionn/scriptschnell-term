@@ -104,7 +104,7 @@ impl Interceptor {
     ) -> io::Result<Self> {
         let mut seen = std::collections::HashSet::new();
         native.retain(|cert| seen.insert(cert.to_vec()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(native.iter().cloned());
         if roots.is_empty() {
@@ -561,7 +561,7 @@ mod tests {
     use crate::proxy::server::NetworkProxy;
 
     fn provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 
     /// A TLS server on loopback for `localhost` that answers each read

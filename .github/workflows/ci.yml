@@ -206,7 +206,7 @@ jobs:
         with:
           key: release-bridge-${{ matrix.arch }}
 
-      # ring's C parts build with musl-gcc, which cc only finds by itself for
+      # aws-lc's C parts build with musl-gcc, which cc only finds by itself for
       # x86_64.
       - name: Build
         run: |

@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use zeroize::Zeroizing;
 
@@ -160,7 +160,7 @@ pub struct SealKey {
 impl SealKey {
     pub fn new(key: &Zeroizing<[u8; 32]>) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(Key::from_slice(key.as_ref())),
+            cipher: ChaCha20Poly1305::new(<&Key>::from(&**key)),
             counter: 0,
         }
     }
@@ -172,7 +172,7 @@ impl SealKey {
         })?;
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_be_bytes());
-        Ok(*Nonce::from_slice(&nonce))
+        Ok(Nonce::from(nonce))
     }
 
     /// Encrypts `buf` in place and appends the tag.

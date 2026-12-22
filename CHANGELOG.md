@@ -144,6 +144,10 @@ All notable changes to scriptschnell-term are in this file. The format is
   instead of a program the app starts: the shell on Windows instead of `explorer`, whose
   exit code said nothing about whether the link opened, and the XDG desktop portal on
   Linux, with `xdg-open` as the fallback.
+- HTTPS connections offer the hybrid post-quantum key exchange X25519MLKEM768. The
+  app's requests, the sandbox proxy, `scriptschnell-term-remote` and
+  `scriptschnell-term-web` now use rustls with aws-lc-rs instead of ring, which
+  rustls deprecated because it has no post-quantum algorithms.
 
 ### Fixed
 

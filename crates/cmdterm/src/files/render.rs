@@ -240,26 +240,21 @@ fn raster(bytes: &[u8], format: image::ImageFormat) -> Result<Picture, String> {
     })
 }
 
-/// The installed fonts, for text in SVG drawings. Loaded once, on the first
-/// SVG.
-fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
-    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            let mut fonts = resvg::usvg::fontdb::Database::new();
-            fonts.load_system_fonts();
-            Arc::new(fonts)
-        })
-        .clone()
+/// The installed fonts, for text in SVG drawings. Loaded once, when the first
+/// SVG with text needs a font.
+fn fonts() -> &'static resvg::usvg::FontdbResolver {
+    static FONTS: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
+    FONTS.get_or_init(resvg::usvg::FontdbResolver::system)
 }
 
 fn svg(bytes: &[u8]) -> Result<Picture, String> {
     use resvg::{tiny_skia, usvg};
-    let options = usvg::Options {
-        fontdb: fonts(),
-        ..usvg::Options::default()
+    let resolvers = usvg::Resolvers {
+        font: fonts(),
+        ..usvg::Resolvers::default()
     };
-    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
+        .map_err(|e| e.to_string())?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     let scale = RASTER as f32 / w.max(h);

@@ -262,7 +262,7 @@ impl LocalVault {
         let sealed = self
             .cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: &plain,
                     aad: key.as_bytes(),
@@ -281,11 +281,13 @@ impl LocalVault {
         if *version != 1 || rest.len() < 24 {
             return Err("an entry in an unknown format".into());
         }
-        let (nonce, data) = rest.split_at(24);
+        let (nonce, data) = rest
+            .split_first_chunk::<24>()
+            .ok_or("an entry in an unknown format")?;
         let plain = Zeroizing::new(
             self.cipher
                 .decrypt(
-                    XNonce::from_slice(nonce),
+                    &XNonce::from(*nonce),
                     Payload {
                         msg: data,
                         aad: key.as_bytes(),

@@ -30,7 +30,7 @@ The flake also has `overlays.default`, which adds `pkgs.scriptschnell-term`. It 
 without the Servo browser panels.
 
 The build with browser panels is its own workspace in `crates/cmdterm-browser`, with
-its own `Cargo.lock`. Servo 0.8 pins ICU 2.1, and the text engine of the default build,
+its own `Cargo.lock`. Servo 0.9 pins ICU 2.1, and the text engine of the default build,
 parley 0.13, needs ICU 2.3. The browser build compiles the same sources on parley 0.11.
 
 Pass one or more locations to open on startup: a local path, `host:/path` or

@@ -1,6 +1,6 @@
 # scriptschnell-term with Servo browser panels.
 #
-# Servo 0.8 pins ICU 2.1. schnellui's default text engine, parley 0.13, needs ICU
+# Servo 0.9 pins ICU 2.1. schnellui's default text engine, parley 0.13, needs ICU
 # 2.3, and one Cargo.lock holds one ICU 2.x. So the main workspace builds the app
 # on parley 0.13 without Servo, and this workspace, with its own Cargo.lock, builds
 # the same sources (crates/cmdterm) with Servo and schnellui on parley 0.11:
@@ -41,19 +41,19 @@ count-allocations = ["dep:allocation-counter", "schnellui/count-allocations"]
 
 [dependencies]
 allocation-counter = { version = "0.8.1", optional = true }
-base64 = "0.22.1"
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 cmdterm-env.workspace = true
 cmdterm-remote.workspace = true
 cmdterm-update.workspace = true
 cmdterm-vt.workspace = true
-getrandom = "0.3.4"
-hayro = "0.8.0"
+getrandom = "0.4.4"
+hayro = "0.10.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 oximond.workspace = true
 pollster = "1.0.3"
 pulldown-cmark = { version = "0.13.4", default-features = false }
-resvg = "0.48.1"
+resvg = "0.51.0"
 rustls = { version = "0.23.45", optional = true }
 schnellui.workspace = true
 schnellui-icons-md.workspace = true
@@ -62,15 +62,15 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 toml = "1.1.8"
-toml_edit = "0.25.17"
+toml_edit = "0.25.22"
 unicode-width = "0.2.2"
 ureq.workspace = true
-wgpu = "30.0.2"
+wgpu = "31.0.1"
 url = { version = "2.5.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", features = ["net", "process", "stdio", "termios"] }
-signal-hook = "0.3.18"
+signal-hook = "0.4.6"
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
@@ -104,10 +104,10 @@ schnellui-icons-md = { git = "https://github.com/codefionn/schnellui", default-f
 schnellui-servo = { git = "https://github.com/codefionn/schnellui" }
 oximond = { git = "https://github.com/codefionn/oximond" }
 
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
-ureq = { version = "3.4.2", features = ["json", "platform-verifier"] }
+ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
 tempfile = "3.27.0"
 
 [workspace.lints.rust]
