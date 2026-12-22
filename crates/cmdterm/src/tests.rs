@@ -530,6 +530,49 @@ fn the_palette_opens_by_chord_and_shortcut_and_takes_focus() {
 }
 
 #[test]
+fn a_palette_row_says_what_its_command_does_under_the_pointer() {
+    use schnellui::a11y::Role;
+    use schnellui::scene::{Point, Primitive};
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    ws.open_palette(None);
+    let wide = Size {
+        width: 1600.0,
+        ..VIEWPORT
+    };
+    let mut app = crate::build_app(&ws, wide);
+    app.frame();
+    let row = app
+        .find_widget(Role::Button, Some("New worktree…"))
+        .unwrap();
+    assert_eq!(
+        app.tooltip_label(row).as_deref(),
+        Some("Checks out a branch in a folder of its own")
+    );
+    for entry in crate::ui::palette_entries(&ws.borrow()) {
+        for tr in [&crate::i18n::EN, &crate::i18n::DE] {
+            let tip = (tr.palette_tip)(&entry.action);
+            assert!(!tip.is_empty() && tip != entry.label, "{}", entry.label);
+        }
+    }
+
+    // It opens beside the palette, over the panel and not over other rows.
+    let rect = app.scene().composited_rect(row);
+    app.update_pointer_proximity(Point {
+        x: rect.x + 40.0,
+        y: rect.y + rect.height / 2.0,
+    });
+    app.frame();
+    let tip = *app.scene().node(row).unwrap().children.first().unwrap();
+    assert!(app.scene().is_effectively_visible(tip));
+    let Primitive::SolidRect { rect: shown, .. } = app.scene().paint(tip).unwrap().primitives[0]
+    else {
+        panic!("the tooltip's background comes first");
+    };
+    assert!(shown.x >= rect.right(), "{shown:?} beside {rect:?}");
+}
+
+#[test]
 fn the_rail_plus_button_opens_the_palette_in_open_project_mode() {
     use schnellui::a11y::Role;
     let dir = tempfile::tempdir().unwrap();

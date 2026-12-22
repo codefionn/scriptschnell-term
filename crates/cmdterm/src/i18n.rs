@@ -422,6 +422,10 @@ pub struct Strings {
     pub palette_more: fn(usize, usize, usize, usize) -> String,
     /// A destructive palette row after the first Enter, waiting for the second.
     pub palette_confirm: fn(&str) -> String,
+    /// What a palette command does, shown beside its row under the pointer.
+    pub palette_tip: fn(&crate::ui::PaletteAction) -> String,
+    /// The same for a command the extension of this name registered.
+    pub palette_tip_extension: fn(&str) -> String,
     pub new_terminal: &'static str,
     pub close_panel: &'static str,
     /// The close button of a split pane's title strip, `Close README.md`.
@@ -2204,6 +2208,8 @@ pub static EN: Strings = Strings {
         }
     },
     palette_confirm: |label| format!("{label}? Press Enter again to confirm"),
+    palette_tip: palette_tip_en,
+    palette_tip_extension: |extension| format!("From the extension {extension}"),
     new_terminal: "New shell",
     close_panel: "Close panel",
     close_panel_named: |pane, title| format!("Close pane {pane}: {title}"),
@@ -3844,6 +3850,8 @@ pub static DE: Strings = Strings {
         }
     },
     palette_confirm: |label| format!("{label}? Zum Bestätigen noch einmal Enter drücken"),
+    palette_tip: palette_tip_de,
+    palette_tip_extension: |extension| format!("Aus der Erweiterung {extension}"),
     new_terminal: "Neue Shell",
     close_panel: "Panel schließen",
     close_panel_named: |pane, title| format!("Bereich {pane} schließen: {title}"),
@@ -5187,6 +5195,196 @@ pub static DE: Strings = Strings {
     project_runtime_note: "Ersetzt für die Worktrees dieses Projekts den Standard aus Sandboxing und verschiebt die bekannten. Ein Devcontainer gilt nur für Worktrees mit einer devcontainer.json; die anderen nutzen den Standard.",
     runtime_follow_default: "Standard aus Sandboxing verwenden",
 };
+
+/// English [`Strings::palette_tip`].
+fn palette_tip_en(action: &crate::ui::PaletteAction) -> String {
+    use crate::ui::{InputMode, PaletteAction as Action};
+    use crate::vcs_worker::RemoteOp;
+    match action {
+        // The path tells apart worktrees with branches of the same name.
+        Action::Switch { path, .. } => return path.display().to_string(),
+        Action::NewShellWith { argv, .. } => return argv.join(" "),
+        Action::RemoveWorktree { path, .. } => {
+            return format!(
+                "Deletes the folder {} and ends its terminals",
+                path.display()
+            );
+        }
+        Action::Ask(InputMode::Project) => {
+            "Opens a folder here or on another machine, or clones a URL"
+        }
+        Action::Ask(InputMode::TemporaryProject) => "Opens a project that is gone after a restart",
+        Action::Ask(InputMode::GlobalSession) => "Opens terminals in a folder without a repository",
+        Action::Ask(InputMode::Worktree | InputMode::WorktreeFrom) => {
+            "Checks out a branch in a folder of its own"
+        }
+        Action::Ask(InputMode::Url) => "Opens a web page in a panel",
+        Action::Ask(InputMode::DebugUrl) => "Opens a page in the browser that agents can drive",
+        Action::Ask(InputMode::Clone) => "Clones the repository there",
+        Action::Ask(InputMode::ReviewBase) => "Compares this worktree with a branch you name",
+        Action::NewShell => "Opens a terminal in this worktree",
+        Action::StartAgent(_) => "Starts the agent in a new terminal of this worktree",
+        Action::NewAgent => "Starts your default agent in a new tab",
+        Action::LoginAgents | Action::LoginAgentsOn(_) => {
+            "Starts every agent set up on a machine, so you can log in"
+        }
+        Action::RelaunchClaudes => "Restarts them on their sessions, with the installed version",
+        Action::Files => "Shows the files of this worktree, read-only",
+        Action::Explore => "Shows the commits of this worktree and their diffs",
+        Action::Review => "Compares this worktree with its base branch",
+        Action::Change => "Shows the pull or merge request of this branch",
+        Action::Monitor => "Shows the load of this project's machine",
+        Action::Tasks => "Lists all panels, extension tasks and the app's threads",
+        Action::DebugBrowser => "Opens the browser that agents can drive",
+        Action::Split(SplitAxis::SideBySide) => "Opens a new pane beside this one",
+        Action::Split(SplitAxis::Stacked) => "Opens a new pane below this one",
+        Action::ClosePane => "Closes the focused pane and ends what runs in it",
+        Action::NextPane => "Moves focus to the next pane of this tab",
+        Action::PreviousPane => "Moves focus to the previous pane of this tab",
+        Action::GrowPane => "Gives the focused pane more of its split",
+        Action::ShrinkPane => "Gives the focused pane less of its split",
+        Action::NextTab => "Shows the tab after this one",
+        Action::PreviousTab => "Shows the tab before this one",
+        Action::MovePaneToTab => "Takes the focused pane out of its split into its own tab",
+        Action::CloseTab => "Closes all panes of this tab and ends what runs in them",
+        Action::Remote {
+            op: RemoteOp::Fetch,
+            ..
+        } => "Gets new commits from all remotes and changes no files",
+        Action::Remote {
+            op: RemoteOp::Pull, ..
+        } => "Brings the branch up to date with its upstream",
+        Action::Remote {
+            op: RemoteOp::Push(_),
+            ..
+        } => "Sends the branch's commits to the remote",
+        Action::ForgetProject(_) => "Ends its terminals and keeps its files",
+        Action::KeepProject(_) => "Saves the session, so it comes back after a restart",
+        Action::Settings => "Fonts, colors, keys, agents, machines and more",
+        Action::ProjectSettings => "Settings that apply to this project only",
+        Action::SettingsPage(_) => "Opens this page of the settings",
+        Action::OpenOn(_) => "Opens a folder on that machine as a project",
+        Action::SessionOn(_) => "Opens a terminal in that machine's home folder",
+        Action::AddMachine => "Opens the Remote machines page of the settings",
+        Action::SearchWorktrees => "Moves focus to the sidebar's search field",
+        Action::FocusTabs => "Each press moves on to the next area of the window",
+        Action::FocusBack => "Each press moves back to the previous area of the window",
+        Action::ToggleSidebar => "Hides the list of projects or shows it again",
+        Action::OpenFolder => "Opens the folder in your system's file manager",
+        Action::WorktreeTitles(_) => "Changes the names in the sidebar, not the branches",
+        Action::WindowFrame(_) => "Changes who draws the title and the window buttons",
+        Action::CpuMode(..) => "Limits how much CPU terminals and hidden agents may use",
+        Action::Jj(_) => "Applies to every project without a choice of its own",
+        Action::ProjectJj { .. } => "Applies to this project only",
+        Action::Command(_) => "Runs a command of an extension",
+        Action::RunTask(_) => "Runs the extension's task now",
+        Action::SetRuntime(_) => "Restarts this worktree's terminals there",
+        Action::RebuildDevcontainer => "Removes the container and builds it again",
+        Action::ExposePort(_) => "Makes the sandbox's port reachable on this machine",
+        Action::UnexposePort(_) => "Closes the sandbox's port on this machine",
+    }
+    .to_owned()
+}
+
+/// German [`Strings::palette_tip`].
+fn palette_tip_de(action: &crate::ui::PaletteAction) -> String {
+    use crate::ui::{InputMode, PaletteAction as Action};
+    use crate::vcs_worker::RemoteOp;
+    match action {
+        // The path tells apart worktrees with branches of the same name.
+        Action::Switch { path, .. } => return path.display().to_string(),
+        Action::NewShellWith { argv, .. } => return argv.join(" "),
+        Action::RemoveWorktree { path, .. } => {
+            return format!(
+                "Löscht den Ordner {} und beendet seine Terminals",
+                path.display()
+            );
+        }
+        Action::Ask(InputMode::Project) => {
+            "Öffnet einen Ordner hier oder auf einem anderen Rechner oder klont eine URL"
+        }
+        Action::Ask(InputMode::TemporaryProject) => {
+            "Öffnet ein Projekt, das nach einem Neustart weg ist"
+        }
+        Action::Ask(InputMode::GlobalSession) => "Öffnet Terminals in einem Ordner ohne Repository",
+        Action::Ask(InputMode::Worktree | InputMode::WorktreeFrom) => {
+            "Checkt einen Branch in einem eigenen Ordner aus"
+        }
+        Action::Ask(InputMode::Url) => "Öffnet eine Webseite in einem Panel",
+        Action::Ask(InputMode::DebugUrl) => {
+            "Öffnet eine Seite im Browser, den Agenten steuern können"
+        }
+        Action::Ask(InputMode::Clone) => "Klont das Repository dorthin",
+        Action::Ask(InputMode::ReviewBase) => {
+            "Vergleicht diesen Worktree mit einem Branch deiner Wahl"
+        }
+        Action::NewShell => "Öffnet ein Terminal in diesem Worktree",
+        Action::StartAgent(_) => "Startet den Agenten in einem neuen Terminal dieses Worktrees",
+        Action::NewAgent => "Startet deinen Standard-Agenten in einem neuen Tab",
+        Action::LoginAgents | Action::LoginAgentsOn(_) => {
+            "Startet alle eingerichteten Agenten eines Rechners zum Anmelden"
+        }
+        Action::RelaunchClaudes => {
+            "Startet sie in ihren Sitzungen neu, mit der installierten Version"
+        }
+        Action::Files => "Zeigt die Dateien dieses Worktrees, nur lesend",
+        Action::Explore => "Zeigt die Commits dieses Worktrees und ihre Diffs",
+        Action::Review => "Vergleicht diesen Worktree mit seinem Basis-Branch",
+        Action::Change => "Zeigt den Pull- oder Merge-Request dieses Branches",
+        Action::Monitor => "Zeigt die Auslastung des Rechners dieses Projekts",
+        Action::Tasks => "Listet alle Panels, Erweiterungsaufgaben und Threads der App",
+        Action::DebugBrowser => "Öffnet den Browser, den Agenten steuern können",
+        Action::Split(SplitAxis::SideBySide) => "Öffnet einen neuen Bereich neben diesem",
+        Action::Split(SplitAxis::Stacked) => "Öffnet einen neuen Bereich unter diesem",
+        Action::ClosePane => "Schließt den Bereich mit Fokus und beendet, was darin läuft",
+        Action::NextPane => "Setzt den Fokus auf den nächsten Bereich dieses Tabs",
+        Action::PreviousPane => "Setzt den Fokus auf den vorherigen Bereich dieses Tabs",
+        Action::GrowPane => "Gibt dem Bereich mit Fokus mehr Platz",
+        Action::ShrinkPane => "Gibt dem Bereich mit Fokus weniger Platz",
+        Action::NextTab => "Zeigt den Tab nach diesem",
+        Action::PreviousTab => "Zeigt den Tab vor diesem",
+        Action::MovePaneToTab => "Löst den Bereich mit Fokus heraus in einen eigenen Tab",
+        Action::CloseTab => "Schließt alle Bereiche dieses Tabs und beendet, was darin läuft",
+        Action::Remote {
+            op: RemoteOp::Fetch,
+            ..
+        } => "Holt neue Commits von allen Remotes und ändert keine Dateien",
+        Action::Remote {
+            op: RemoteOp::Pull, ..
+        } => "Bringt den Branch auf den Stand seines Upstreams",
+        Action::Remote {
+            op: RemoteOp::Push(_),
+            ..
+        } => "Sendet die Commits des Branches an das Remote",
+        Action::ForgetProject(_) => "Beendet seine Terminals und behält die Dateien",
+        Action::KeepProject(_) => {
+            "Speichert die Sitzung, damit sie nach einem Neustart wiederkommt"
+        }
+        Action::Settings => "Schrift, Farben, Tasten, Agenten, Rechner und mehr",
+        Action::ProjectSettings => "Einstellungen nur für dieses Projekt",
+        Action::SettingsPage(_) => "Öffnet diese Seite der Einstellungen",
+        Action::OpenOn(_) => "Öffnet einen Ordner auf diesem Rechner als Projekt",
+        Action::SessionOn(_) => "Öffnet ein Terminal im Home-Ordner dieses Rechners",
+        Action::AddMachine => "Öffnet die Seite Entfernte Rechner der Einstellungen",
+        Action::SearchWorktrees => "Setzt den Fokus in das Suchfeld der Seitenleiste",
+        Action::FocusTabs => "Jeder Druck wechselt zum nächsten Teil des Fensters",
+        Action::FocusBack => "Jeder Druck wechselt zum vorherigen Teil des Fensters",
+        Action::ToggleSidebar => "Blendet die Projektliste aus oder wieder ein",
+        Action::OpenFolder => "Öffnet den Ordner im Dateimanager des Systems",
+        Action::WorktreeTitles(_) => "Ändert die Namen in der Seitenleiste, nicht die Branches",
+        Action::WindowFrame(_) => "Ändert, wer Titel und Fensterknöpfe zeichnet",
+        Action::CpuMode(..) => "Begrenzt die CPU für Terminals und verborgene Agenten",
+        Action::Jj(_) => "Gilt für alle Projekte ohne eigene Wahl",
+        Action::ProjectJj { .. } => "Gilt nur für dieses Projekt",
+        Action::Command(_) => "Führt einen Befehl einer Erweiterung aus",
+        Action::RunTask(_) => "Führt die Aufgabe der Erweiterung jetzt aus",
+        Action::SetRuntime(_) => "Startet die Terminals dieses Worktrees dort neu",
+        Action::RebuildDevcontainer => "Entfernt den Container und baut ihn neu",
+        Action::ExposePort(_) => "Macht den Port der Sandbox auf diesem Rechner erreichbar",
+        Action::UnexposePort(_) => "Schließt den Port der Sandbox auf diesem Rechner",
+    }
+    .to_owned()
+}
 
 #[cfg(test)]
 mod tests {

@@ -24,7 +24,7 @@ use schnellui::layout::EdgeInsets;
 use schnellui::scene::{Color, ComponentRef, Point, Size};
 use schnellui::widgets::{
     Align, Button, ButtonAppearance, Column, Dialog, DialogPosition, Dropdown, DropdownOption,
-    Justify, ListRow, Pad, Row, Scroll, Text, TextInput, Theme, ThemeProvider, View,
+    Justify, ListRow, Pad, Row, Scroll, Text, TextInput, Theme, ThemeProvider, TooltipSide, View,
 };
 
 use super::rail::branch_name;
@@ -2630,7 +2630,7 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
         let palette = &ws.borrow().palette;
         (palette.new_panel, palette.login.is_some())
     };
-    let (rows, keys, highlight, armed, headed, wheeled, offset, regions, scheme, tr) = {
+    let (rows, keys, tips, highlight, armed, headed, wheeled, offset, regions, scheme, tr) = {
         let inner = ws.borrow();
         let rows = if inner.palette.input == Some(InputMode::Clone) {
             // `palette_run` picks the row instead of running the action.
@@ -2650,6 +2650,10 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
                 Some(inner.keymap.keys_for(&action)?.to_string())
             })
             .collect();
+        let tips: Vec<String> = rows
+            .iter()
+            .map(|entry: &Entry| tip(&inner, entry))
+            .collect();
         // Headings stand over the groups while the list is in its own
         // order: nothing typed, and more than one group.
         let headed = inner.palette.query.trim().is_empty()
@@ -2658,6 +2662,7 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
         (
             rows,
             keys,
+            tips,
             inner.palette.highlight,
             inner.palette.armed,
             headed,
@@ -2730,7 +2735,7 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
     let dotted = rows.iter().any(|entry| entry.lane.is_some());
     let mut list = Column::new().width(row_width);
     let mut last = None;
-    for (index, (entry, keys)) in rows.into_iter().zip(keys).enumerate() {
+    for (index, ((entry, keys), tip)) in rows.into_iter().zip(keys).zip(tips).enumerate() {
         if headed && last != Some(entry.group) {
             last = Some(entry.group);
             list = list.child(
@@ -2764,13 +2769,16 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
         let label = if armed == Some(index) {
             (tr.palette_confirm)(&truncate(&entry.label, 40))
         } else {
-            truncate(&entry.label, 64)
+            truncate(&entry.label, LABEL_CHARS)
         };
         let mut row = ListRow::new(label)
             .width(row_width)
             .height(ROW_HEIGHT)
             .selected(index == highlight)
             .selected_background(scheme.selected())
+            .tooltip(tip)
+            // Beside the palette, so the rows around stay readable.
+            .tooltip_side(TooltipSide::After)
             .on_click(move || run.palette_run(index));
         // Rows without a lane keep the dot's room, so every label starts
         // at the same edge when worktrees share the list with commands.
@@ -2827,6 +2835,27 @@ pub fn list(ws: &Workspace) -> impl View + use<> {
         );
     }
     column.child(footer(ws).with_ref(regions.palette_footer))
+}
+
+/// The longest label a row shows whole, in characters.
+const LABEL_CHARS: usize = 64;
+
+/// What the pointer reads beside a row: what its command does, after the
+/// whole label when the row cuts it.
+fn tip(inner: &Inner, entry: &Entry) -> String {
+    let tr = inner.tr;
+    let extension = match &entry.action {
+        Action::Command(name) => (inner.ext.commands().iter())
+            .find(|command| command.name == *name)
+            .map(|command| (tr.palette_tip_extension)(&command.extension)),
+        _ => None,
+    };
+    let tip = extension.unwrap_or_else(|| (tr.palette_tip)(&entry.action));
+    if entry.label.chars().count() > LABEL_CHARS {
+        format!("{} · {tip}", entry.label)
+    } else {
+        tip
+    }
 }
 
 /// Height of a group heading: the first one sits at the top of the list,

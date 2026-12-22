@@ -29,11 +29,12 @@ pub use approval::approval;
 pub use change::BAR as EXPLORE_BAR;
 pub use change::GRID_TOP as EXPLORE_GRID_TOP;
 pub use notifications::notifications;
+pub use palette::Action as PaletteAction;
+#[cfg(test)]
+pub use palette::entries as palette_entries;
 #[cfg(test)]
 pub use palette::first_clone_target;
 pub(crate) use palette::folder_name_problem;
-#[cfg(test)]
-pub use palette::{Action as PaletteAction, entries as palette_entries};
 pub use palette::{
     CloneTarget, EnvChoice, InputMode, LoginTarget, PALETTE_BRANCH_INPUT, PALETTE_INPUT,
     PALETTE_LOGIN_INPUT, PALETTE_NEW_FOLDER_INPUT, PALETTE_PANEL_INPUT, PALETTE_VM_INPUT,

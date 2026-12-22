@@ -158,6 +158,9 @@ All notable changes to scriptschnell-term are in this file. The format is
   Antigravity CLI. The bell offers newer releases and runs `winget upgrade` for them,
   and their terminals get the variables that turn off the agents' own update checks.
   A package pinned with `winget pin` is left alone.
+- Commands in the command palette and the new panel list say what they do under the
+  pointer, beside the list where the window has room. A label cut short shows whole there,
+  and a worktree shows its path.
 
 ### Changed
 
@@ -183,6 +186,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Hover texts of sidebar rows lie on top of the tab strip and the panels, and the edge of
+  the sidebar's list no longer cuts them off.
 - Agents that name their session right after they start get the prompt the app types for
   them. On a busy machine the app could miss the name, so an agent resumed in the middle
   of a turn was never told to go on, and a new one never got its first prompt.
