@@ -8,6 +8,21 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Compute environments: other machines agents may use, set up on the Remote machines
+  page of the settings for every project (`compute` in `settings.json`) and on a
+  project's page for that project (`compute` in `state.json`). Each has a name and a
+  location written like a project's (`gpu-box:~/work`, `ssh://host/dir`,
+  `cmdterm://machine/~/dir`, `vm://name/~/dir`), and a project's entry replaces the
+  setting's of the same name.
+- `control compute` lists the compute environments, `control compute ls` lists a
+  folder there, `control compute exec` runs a command there and exits with its status,
+  and `control compute push` and `pull` copy a file or folder to and from the agent's
+  terminal, with `--exclude` and `--replace`. Commands run in bash, or in PowerShell 7
+  (`pwsh`, else Windows PowerShell) on a Windows host, which the app detects on first use
+  or the entry's `shell` names. The terminal's side of a copy runs in the terminal's own
+  sandbox or container, so it reads and writes only what that allows. The control
+  socket's `/v1/compute` endpoints do the same, and agents cannot suggest `compute`.
+
 - "Open project…", "Open project temporarily…" and "New global session…" have an
   Environment dropdown above the folder input: this machine (the default), its VMs, the
   trusted remote machines and the SSH hosts of your projects and of `~/.ssh/config`.

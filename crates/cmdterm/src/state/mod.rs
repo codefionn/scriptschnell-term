@@ -165,11 +165,58 @@ pub struct Project {
     /// [`ProjectEnvVar::value`] otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_vars: Vec<ProjectEnvVar>,
+    /// Compute environments of this project's agents, on top of
+    /// [`Settings::compute`]; one of the same name takes the place of the
+    /// setting's. See [`ComputeEnv`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compute: Vec<ComputeEnv>,
     /// Shown because its remote machine shares it (`remote.fused` in
     /// [`Settings`]), not because the user added it. It goes away when the
     /// machine stops listing it or the machine is no longer fused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fused: bool,
+}
+
+/// Another machine or environment agents may run commands in and copy
+/// files to and from, through the control socket (`control compute`),
+/// from the Remote machines page of the settings or a project's page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeEnv {
+    /// What agents call it, see [`valid_compute_name`].
+    pub name: String,
+    /// Where it is, as a project location: `host:~/dir`,
+    /// `ssh://[user@]host[:port]/dir`, `cmdterm://machine/~/dir`,
+    /// `vm://name/~/dir`, an extension's `scheme://target/dir`, or a
+    /// folder of this machine. The folder is where commands start and
+    /// relative paths lead.
+    pub location: String,
+    /// The shell commands run in. `None` finds out: PowerShell on a
+    /// Windows host, else `bash` (`sh` where bash is missing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ComputeShell>,
+}
+
+/// The shell of a [`ComputeEnv`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComputeShell {
+    /// `bash`, else `sh`, with POSIX `tar` and `sh` for copies.
+    Bash,
+    /// PowerShell 7 (`pwsh`), with Windows' `tar` for copies.
+    Pwsh,
+    /// Windows PowerShell 5.1 (`powershell`), with Windows' `tar`.
+    Powershell,
+}
+
+/// Whether `name` may name a compute environment: 1 to 64 ASCII letters,
+/// digits, `-`, `_` and `.`, starting with a letter or digit, so it
+/// fits a URL path segment and a shell word as it is.
+pub fn valid_compute_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// One environment variable set on a project.
@@ -853,6 +900,7 @@ impl AppState {
             runtime: None,
             sandbox: ProjectSandbox::default(),
             env_vars: Vec::new(),
+            compute: Vec::new(),
             fused: false,
         });
         id
@@ -1069,6 +1117,10 @@ pub struct Settings {
     /// Windows: more shells the new panel list offers, after New shell.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shells: Vec<ShellChoice>,
+    /// Compute environments every project's agents may use, see
+    /// [`ComputeEnv`]. Projects add their own ([`Project::compute`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compute: Vec<ComputeEnv>,
 }
 
 /// A shell in the settings: one the app finds by id (`git-bash`, `pwsh`,
@@ -1901,6 +1953,7 @@ impl Default for Settings {
             jj: false,
             shell: None,
             shells: Vec::new(),
+            compute: Vec::new(),
         }
     }
 }

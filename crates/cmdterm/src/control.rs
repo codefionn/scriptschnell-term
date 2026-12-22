@@ -57,6 +57,11 @@
 //! and queue for locks before heavy jobs ([`bus`]). None of those asks the
 //! user.
 //!
+//! `/v1/compute` lists the compute environments the user set up for the
+//! terminal's project, lists their files, runs commands there and copies
+//! files between them and the terminal's own environment, without asking
+//! ([`compute`]).
+//!
 //! `PUT /v1/uservars/<name>` sets the terminal's `cmdterm_agent` or
 //! `cmdterm_session` user variable, for agent hooks that cannot write OSC
 //! 1337 to their terminal, such as Claude Code's on Windows.
@@ -94,6 +99,7 @@ use crate::agents::Agent;
 
 mod bus;
 mod changes;
+mod compute;
 mod memory;
 mod runs;
 mod settings;
@@ -101,6 +107,7 @@ mod settings;
 mod windows;
 
 pub use changes::{ChangeEntry, TOOLS as BUILTIN_TOOLS};
+pub use compute::ComputeConfig;
 
 /// How long `apply` waits for the user before it gives up.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -260,11 +267,12 @@ pub struct Suggestion {
 
 /// Top-level settings agents may not suggest: what agents may do, which
 /// permissions extensions hold, and whether other machines may connect.
-pub const AGENT_LOCKED: [&str; 4] = [
+pub const AGENT_LOCKED: [&str; 5] = [
     "agent_control",
     "extension_permissions",
     "remote",
     "debug_browser",
+    "compute",
 ];
 
 /// Why staging and applying extension changes fail in a build without the
@@ -442,6 +450,13 @@ struct State {
     tool_answers: Vec<(u64, crate::ext::ToolResult)>,
     /// The change requests of worktrees and the ones agents watch.
     changes: changes::Changes,
+    /// The compute environments agents may use.
+    compute: ComputeConfig,
+    /// Where each terminal runs, by token, for its side of a copy.
+    envs: HashMap<String, cmdterm_env::Environment>,
+    /// How each compute environment runs commands, by location and shell
+    /// setting, once found.
+    shells: HashMap<String, compute::Shell>,
 }
 
 /// A call of an extension's tool, for the UI thread to run.
@@ -563,6 +578,7 @@ impl Control {
     pub fn unregister(&self, token: &str) {
         let mut state = self.lock();
         state.terminals.remove(token);
+        state.envs.remove(token);
         state.staged.retain(|(owner, _), _| owner != token);
         state.bus.remove(token);
         drop(state);
@@ -1219,6 +1235,9 @@ impl Control {
             }
             ("GET", ["v1", "extensions"]) => {
                 Response::json(200, &Value::Array(self.lock().extensions.clone()))
+            }
+            (_, ["v1", "compute", rest @ ..]) => {
+                self.compute(token, &terminal, method, rest, request)
             }
             (_, ["v1", "extensions", name, rest @ ..]) => {
                 if let Err(message) = valid_name(name) {
@@ -2372,9 +2391,16 @@ struct Response {
     status: u16,
     kind: &'static str,
     body: Vec<u8>,
+    /// One more header, such as the exit status of a command.
+    header: Option<(&'static str, String)>,
 }
 
 impl Response {
+    fn with_header(mut self, name: &'static str, value: String) -> Self {
+        self.header = Some((name, value));
+        self
+    }
+
     fn json(status: u16, value: &Value) -> Self {
         let mut body = serde_json::to_vec_pretty(value).unwrap_or_default();
         body.push(b'\n');
@@ -2382,6 +2408,7 @@ impl Response {
             status,
             kind: "application/json",
             body,
+            header: None,
         }
     }
 
@@ -2391,6 +2418,7 @@ impl Response {
             status,
             kind: "application/json",
             body: serde_json::to_vec(value).unwrap_or_default(),
+            header: None,
         }
     }
 
@@ -2403,6 +2431,7 @@ impl Response {
             status,
             kind: "text/plain; charset=utf-8",
             body: text.into_bytes(),
+            header: None,
         }
     }
 
@@ -2411,6 +2440,7 @@ impl Response {
             status,
             kind: "application/octet-stream",
             body,
+            header: None,
         }
     }
 
@@ -2432,11 +2462,15 @@ impl Response {
         };
         write!(
             stream,
-            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
             self.status,
             self.kind,
             self.body.len()
         )?;
+        if let Some((name, value)) = &self.header {
+            write!(stream, "{name}: {value}\r\n")?;
+        }
+        write!(stream, "Connection: close\r\n\r\n")?;
         stream.write_all(&self.body)?;
         stream.flush()
     }
@@ -2507,6 +2541,11 @@ impl Registration {
     /// the bus type into it.
     pub fn attach(&self, status: crate::term::SessionStatus, input: crate::term::SessionInput) {
         self.control.attach(&self.token, status, input);
+    }
+
+    /// Notes where the terminal runs, see [`Control::set_terminal_env`].
+    pub fn set_env(&self, env: cmdterm_env::Environment) {
+        self.control.set_terminal_env(&self.token, env);
     }
 
     /// Notes the process the terminal started, see [`Control::set_pid`].

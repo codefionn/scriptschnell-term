@@ -100,6 +100,10 @@ pub enum MachineText {
     ProjectEnvName,
     /// The value of a per-project environment variable, on the Project page.
     ProjectEnvValue,
+    /// The name and location of a new compute environment, on the Remote
+    /// machines page and the Project page.
+    ComputeName,
+    ComputeLocation,
     /// The host or secret label of a new entry on the project's Allowed or
     /// Blocked page.
     ProjectAnswerHost,
@@ -147,6 +151,11 @@ pub struct MachineForm {
     pub project_env_error: Option<String>,
     /// Why the last project folder Add was refused.
     pub project_path_error: Option<String>,
+    /// Name and location typed for a new compute environment.
+    pub compute_name: String,
+    pub compute_location: String,
+    /// Why the last compute environment Add was refused.
+    pub compute_error: Option<String>,
     /// The guard picked for a new entry on the project's Allowed or Blocked
     /// page. `None` stands for the first guard.
     pub project_guard: Option<String>,
@@ -176,6 +185,8 @@ impl MachineForm {
             MachineText::ProjectPath => &mut self.project_path,
             MachineText::ProjectEnvName => &mut self.project_env_name,
             MachineText::ProjectEnvValue => &mut self.project_env_value,
+            MachineText::ComputeName => &mut self.compute_name,
+            MachineText::ComputeLocation => &mut self.compute_location,
             MachineText::ProjectAnswerHost => &mut self.project_answer_host,
             MachineText::SecretName => &mut self.secret_name,
             MachineText::SecretValue => &mut self.secret_value,
@@ -2330,6 +2341,88 @@ impl Workspace {
             inner.dirty.settings = true;
         }
         self.save_settings();
+    }
+
+    /// Adds the typed compute environment to project `project`, or to the
+    /// settings for `None`. One of the same name there is replaced.
+    pub fn add_compute_env(&self, project: Option<u64>) {
+        let added = {
+            let mut inner = self.borrow_mut();
+            let tr = inner.tr;
+            let form = &inner.settings_ui.machines.form;
+            let name = form.compute_name.trim().to_owned();
+            let location = form.compute_location.trim().to_owned();
+            let problem = if !crate::state::valid_compute_name(&name) {
+                Some(tr.compute_invalid_name)
+            } else if crate::workspace::parse_location(&location).is_none() {
+                Some(tr.compute_invalid_location)
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                inner.settings_ui.machines.form.compute_error = Some(problem.to_owned());
+                inner.dirty.settings = true;
+                return;
+            }
+            let entry = crate::state::ComputeEnv {
+                name: name.clone(),
+                location,
+                shell: None,
+            };
+            let list = match project {
+                Some(id) => match inner.state.project_mut(id) {
+                    Some(project) => &mut project.compute,
+                    None => return,
+                },
+                None => &mut inner.settings.compute,
+            };
+            match list.iter_mut().find(|known| known.name == name) {
+                Some(known) => *known = entry,
+                None => list.push(entry),
+            }
+            let form = &mut inner.settings_ui.machines.form;
+            form.compute_name.clear();
+            form.compute_location.clear();
+            form.compute_error = None;
+            inner.dirty.settings = true;
+            let text = (tr.compute_added)(&name);
+            inner.toast(false, text);
+            true
+        };
+        if added {
+            self.compute_changed(project);
+        }
+    }
+
+    /// Removes compute environment `name` from project `project`, or from
+    /// the settings for `None`.
+    pub fn remove_compute_env(&self, project: Option<u64>, name: &str) {
+        {
+            let mut inner = self.borrow_mut();
+            let list = match project {
+                Some(id) => match inner.state.project_mut(id) {
+                    Some(project) => &mut project.compute,
+                    None => return,
+                },
+                None => &mut inner.settings.compute,
+            };
+            list.retain(|known| known.name != name);
+            inner.dirty.settings = true;
+            let text = (inner.tr.compute_removed)(name);
+            inner.toast(false, text);
+        }
+        self.compute_changed(project);
+    }
+
+    /// Saves a changed list of compute environments and hands it to the
+    /// control socket.
+    fn compute_changed(&self, project: Option<u64>) {
+        if project.is_some() {
+            self.save();
+            self.borrow().publish_compute();
+        } else {
+            self.save_settings();
+        }
     }
 
     /// Adds or updates the typed environment variable on the active project.

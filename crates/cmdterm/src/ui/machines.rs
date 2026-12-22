@@ -338,6 +338,105 @@ fn hinted(scheme: &Scheme, field: impl View + 'static) -> ThemeProvider {
     ThemeProvider::new(scheme.field_theme(), field)
 }
 
+/// The compute environments of the settings (`project` is `None`) or of
+/// a project, with the fields that add one: `form` holds what was typed
+/// and why the last Add was refused.
+fn compute_section(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    project: Option<u64>,
+    list: &[crate::state::ComputeEnv],
+    form: (String, String, Option<String>),
+) -> Column {
+    let tr = ws.tr();
+    let (name, location, error) = form;
+    let explained = if project.is_some() {
+        tr.compute_note_project
+    } else {
+        tr.compute_note_global
+    };
+    column = column
+        .child(section_title(tr.compute_title))
+        .child(note(scheme, explained));
+    if list.is_empty() {
+        column = column.child(label(scheme, tr.no_project_folders));
+    }
+    for entry in list {
+        let remove = ws.clone();
+        let target = entry.name.clone();
+        let subtitle = match entry.shell {
+            None => entry.location.clone(),
+            Some(shell) => {
+                let shell = match shell {
+                    crate::state::ComputeShell::Bash => "bash",
+                    crate::state::ComputeShell::Pwsh => "pwsh",
+                    crate::state::ComputeShell::Powershell => "powershell",
+                };
+                format!("{} ({shell})", entry.location)
+            }
+        };
+        column = column.child(item(
+            scheme,
+            entry.name.clone(),
+            subtitle,
+            vec![Box::new(
+                remove_icon((tr.remove_named)(&entry.name))
+                    .on_click(move || remove.remove_compute_env(project, &target)),
+            )],
+            REMOVE_WIDTH,
+        ));
+    }
+    let name_width = ((page_width() - BUTTON_WIDTH - GAP * 2.0) * 0.3).floor();
+    let location_width = (page_width() - BUTTON_WIDTH - GAP * 2.0 - name_width).max(80.0);
+    let add = ws.clone();
+    column = column.child(
+        Row::new()
+            .gap(GAP)
+            .align(Align::Center)
+            .child(hinted(
+                scheme,
+                input(
+                    ws,
+                    MachineText::ComputeName,
+                    tr.compute_name,
+                    name,
+                    name_width,
+                ),
+            ))
+            .child(hinted(
+                scheme,
+                input(
+                    ws,
+                    MachineText::ComputeLocation,
+                    tr.compute_location,
+                    location,
+                    location_width,
+                ),
+            ))
+            .child(
+                button(tr.compute_add_name, tr.compute_add)
+                    .width(BUTTON_WIDTH)
+                    .on_click(move || add.add_compute_env(project)),
+            ),
+    );
+    if let Some(error) = error {
+        column = column.child(label(scheme, error));
+    }
+    column
+}
+
+/// What was typed for a new compute environment, see [`compute_section`].
+fn compute_form(ws: &Workspace) -> (String, String, Option<String>) {
+    let inner = ws.borrow();
+    let form = &inner.settings_ui.machines.form;
+    (
+        form.compute_name.clone(),
+        form.compute_location.clone(),
+        form.compute_error.clone(),
+    )
+}
+
 pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     let (
         files,
@@ -990,6 +1089,9 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         column = column.child(note(scheme, tr.paste_key_first));
     }
     column = column.child(note(scheme, tr.vms_only_note));
+
+    let compute = ws.borrow().settings.compute.clone();
+    column = compute_section(ws, scheme, column, None, &compute, compute_form(ws));
 
     page(tr.section_remote, column)
 }
@@ -2765,6 +2867,15 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     if let Some(error) = env_error {
         column = column.child(label(scheme, error));
     }
+
+    column = compute_section(
+        ws,
+        scheme,
+        column,
+        Some(id),
+        &project.compute,
+        compute_form(ws),
+    );
 
     if let Some(remote) = remote {
         column = project_remote_section(ws, scheme, column, id, remote);

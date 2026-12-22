@@ -246,6 +246,31 @@ sh $control run --mutex cargo -- cargo test   # also take turns on the lock carg
   still running in the background: stop it if you no longer need it, and if it is gone,
   free the lock with `control unlock NAME`.
 
+## Compute environments
+
+The user can set up other machines for agents: in the settings for every project and on
+a project's page for that one. `sh $control compute` lists the ones you may use, with
+their kind and folder. When a task needs one (a GPU, another OS, a bigger machine),
+use it this way:
+
+```sh
+sh $control compute ls gpu src                       # the files of src there, as JSON
+sh $control compute push gpu ./model runs --exclude '*.ckpt'   # ./model into runs/ there
+sh $control compute exec gpu --cwd runs/model -- 'python train.py --epochs 3'
+sh $control compute pull gpu runs/model/out ./results   # out/ back into ./results/
+```
+
+- `exec` prints the command's output and exits with its status, 124 after
+  `--timeout` (default 600 seconds, up to 7200). `--json` prints stdout, stderr and
+  the status as JSON. A Windows host runs PowerShell instead of bash, so write the
+  command for it there.
+- Relative paths there start in the environment's folder; here, in your current one.
+  `--replace` removes the destination's copy first, so no stale files stay.
+- Your side of a copy stays inside your sandbox: copy out what you can read, into
+  folders you can write. Everything else runs on that machine as its user, so treat it
+  with the same care as the user's own shell. Do not ask for a compute environment the
+  user has not set up; tell the user what you would need instead.
+
 ## The debug browser
 
 The app runs one Chrome or Firefox that the user watches in its debug browser panel

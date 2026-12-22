@@ -63,6 +63,10 @@ mod windows_sandbox_ui;
 
 pub use audio::{audio_sockets, pass_audio};
 pub use container::ContainerTarget;
+pub use copy::{
+    EXPAND_HOME, PACK_MISSING, TransferOptions, TransferSide, copied_name, pack_command,
+    pipe_commands, transfer, unpack_command,
+};
 pub use cpu::{CpuLimit, Share as CpuShare};
 pub use custom::{
     CustomProvider, CustomTarget, SCRIPT_PLACEHOLDER, TARGET_PLACEHOLDER, custom_environment,
@@ -383,6 +387,7 @@ impl Environment {
             sockets: Vec::new(),
             session: None,
             cpu: None,
+            raw: false,
         }
     }
 
@@ -651,6 +656,20 @@ const LOGIN_SHELL: &str = "s=$(getent passwd \"$(id -un)\" 2>/dev/null | cut -d:
 [ -x \"$s\" ] || s=$SHELL; [ -x \"$s\" ] || s=$(command -v bash) || s=/bin/sh; \
 exec \"$s\" -l";
 
+/// What [`EnvCommand::output_bounded`] kept of a command's run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundedOutput {
+    /// The exit status, `None` when a signal ended it or it was killed.
+    pub code: Option<i32>,
+    /// Killed because it outlived its timeout.
+    pub timed_out: bool,
+    /// The last bytes of stdout, and how many it printed in all.
+    pub stdout: Vec<u8>,
+    pub stdout_total: usize,
+    pub stderr: Vec<u8>,
+    pub stderr_total: usize,
+}
+
 /// A command bound to an [`Environment`].
 #[derive(Clone, Debug)]
 pub struct EnvCommand {
@@ -666,6 +685,8 @@ pub struct EnvCommand {
     session: Option<String>,
     /// See [`Self::limit_cpu`].
     cpu: Option<CpuLimit>,
+    /// See [`Self::raw`].
+    raw: bool,
 }
 
 impl EnvCommand {
@@ -711,6 +732,17 @@ impl EnvCommand {
     /// terminal uses, and end it with [`Environment::end_session`].
     pub fn session(mut self, name: impl Into<String>) -> Self {
         self.session = Some(name.into());
+        self
+    }
+
+    /// Sends the program and its arguments to an SSH host or an extension's
+    /// environment as one line, joined by spaces and not quoted, for a
+    /// remote shell that is not POSIX, such as cmd or PowerShell on
+    /// Windows. The caller quotes them for that shell. Such a line has no
+    /// working directory, variables or socket forwards; set them in the
+    /// line itself. Elsewhere it changes nothing.
+    pub fn raw(mut self) -> Self {
+        self.raw = true;
         self
     }
 
@@ -922,6 +954,69 @@ impl EnvCommand {
         })
     }
 
+    /// [`Self::output_within`] for commands whose output may be large: it
+    /// keeps the last `limit` bytes of stdout and of stderr each, and says
+    /// how many bytes each printed in all.
+    pub fn output_bounded(&self, timeout: Duration, limit: usize) -> io::Result<BoundedOutput> {
+        let mut child = self
+            .to_std()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + timeout;
+        let read = |pipe: Option<Box<dyn io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut tail = Vec::new();
+                let mut total = 0usize;
+                let Some(mut pipe) = pipe else {
+                    return (tail, total);
+                };
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n;
+                            tail.extend_from_slice(&chunk[..n]);
+                            if tail.len() > 2 * limit.max(1) {
+                                tail.drain(..tail.len() - limit);
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                if tail.len() > limit {
+                    tail.drain(..tail.len() - limit);
+                }
+                (tail, total)
+            })
+        };
+        let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+        let (status, timed_out) = loop {
+            if let Some(status) = child.try_wait()? {
+                break (Some(status), false);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break (child.wait().ok(), true);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (stdout, stdout_total) = stdout.join().unwrap_or_default();
+        let (stderr, stderr_total) = stderr.join().unwrap_or_default();
+        Ok(BoundedOutput {
+            code: status.and_then(|status| status.code()),
+            timed_out,
+            stdout,
+            stdout_total,
+            stderr,
+            stderr_total,
+        })
+    }
+
     /// Runs to completion and returns stdout when the exit status is zero.
     pub fn stdout(&self) -> Result<Vec<u8>, CommandError> {
         let output = self.output().map_err(CommandError::Spawn)?;
@@ -1065,6 +1160,14 @@ impl EnvCommand {
 
     /// The single shell string sent to the remote `sh`.
     fn remote_script(&self) -> OsString {
+        if self.raw {
+            let mut line = self.program.clone();
+            for arg in &self.args {
+                line.push(" ");
+                line.push(arg);
+            }
+            return line;
+        }
         let mut script = OsString::from(clean_up_sockets(&self.sockets));
         if let Some(cwd) = &self.cwd {
             script.push("cd ");
@@ -1811,6 +1914,16 @@ mod tests {
             .stdout()
             .unwrap();
         assert_eq!(out, name.as_bytes());
+    }
+
+    #[test]
+    fn raw_lines_reach_the_remote_shell_as_they_are() {
+        let command = Environment::ssh("win")
+            .command("tar")
+            .args(["-xf", "-", "-C", "\"C:\\a b\""])
+            .cwd("/ignored")
+            .raw();
+        assert_eq!(command.remote_script(), "tar -xf - -C \"C:\\a b\"");
     }
 
     #[test]

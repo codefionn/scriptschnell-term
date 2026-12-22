@@ -1713,6 +1713,7 @@ impl Workspace {
                 inner.settings_ui.machines.form.project_env_value.clear();
                 inner.settings_ui.machines.form.project_env_error = None;
                 inner.settings_ui.machines.form.project_path_error = None;
+                inner.settings_ui.machines.form.compute_error = None;
             }
             project.active_worktree = Some(path.to_path_buf());
             let env = project.env.clone();
@@ -5799,6 +5800,24 @@ impl Inner {
         let settings = serde_json::to_value(&self.settings).unwrap_or_default();
         control.publish_settings(settings, environment, self.runtimes.refusals());
         control.publish_ports(Some(self.runtimes.ports.clone()));
+        self.publish_compute();
+    }
+
+    /// Gives the control socket the compute environments of the settings
+    /// and of every project. Cold: runs after a change to either.
+    pub(crate) fn publish_compute(&self) {
+        let Some(control) = self.running_control() else {
+            return;
+        };
+        let projects = (self.state.projects.iter())
+            .filter(|project| !project.compute.is_empty())
+            .map(|project| (project.id, project.compute.clone()))
+            .collect();
+        control.publish_compute(crate::control::ComputeConfig {
+            global: self.settings.compute.clone(),
+            projects,
+            ssh_program: self.ssh_program().map(str::to_owned),
+        });
     }
 
     /// The oldest launch an agent asked for, if one waits.
@@ -5926,6 +5945,7 @@ impl Inner {
         };
         let token = saved.map(|saved| saved.token.clone());
         let registration = Registration::new(&control, terminal, token);
+        registration.set_env(env.clone());
         vars.push((VAR_SOCKET.into(), inside.clone().into_os_string()));
         vars.push((VAR_TOKEN.into(), registration.token().into()));
         let seat = crate::state::SessionControl {

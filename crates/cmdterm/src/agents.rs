@@ -457,6 +457,30 @@ Usage: control COMMAND [ARGS]
                         worktree root or id; an unknown one fails with the
                         list of projects
 
+Compute environments, the machines the user set up for agents in the
+settings (none of these asks the user):
+  compute [list]        the ones this project's agents may use, as JSON
+  compute ls ENV [PATH] the files of PATH there, as JSON (default: the
+                        environment's folder)
+  compute exec ENV [--cwd DIR] [--timeout SECONDS] [--json] [--] COMMAND...
+                        run COMMAND there in bash, or in PowerShell on a
+                        Windows host; prints its output and exits with its
+                        status (124 after the timeout, default 600 seconds);
+                        --json prints stdout, stderr and the status as JSON
+                        instead. COMMAND's words are joined with spaces
+  compute push ENV PATH [DIR] [--exclude PATTERN]... [--replace]
+                        copy the file or folder PATH of this terminal into
+                        DIR there (default: the environment's folder),
+                        keeping its name; --replace removes what DIR holds
+                        under that name first, so no stale files stay
+  compute pull ENV PATH [DIR] [--exclude PATTERN]... [--replace]
+                        copy PATH there into DIR here (default: the
+                        current folder)
+                        Relative paths there start in the environment's
+                        folder. This side of a copy stays inside this
+                        terminal's sandbox: it reads and writes only what
+                        the sandbox lets it.
+
 Agents of all the app's terminals (none of these asks the user):
   join [--agent NAME] [--id ID] [--note TEXT]
                         put this terminal's agent on the app's list; ID is
@@ -666,6 +690,80 @@ case $command in
     need 3 $#
     case $1 in *[!A-Za-z0-9_.-]*|'') fail "bad key $1" ;; esac
     post_json /settings "{\"reason\": \"$(json "$3")\", \"set\": {\"$1\": $2}}"
+    ;;
+  compute)
+    sub=${1:-list}
+    [ "$#" -eq 0 ] || shift
+    case $sub in
+      list) call GET /compute ;;
+      ls)
+        need 1 $#
+        if [ -n "${2:-}" ]; then
+          call GET "/compute/$1/files" -G --data-urlencode "path=$2"
+        else
+          call GET "/compute/$1/files"
+        fi
+        ;;
+      exec)
+        need 1 $#
+        target=$1 cwd= timeout= as_json=
+        shift
+        while [ "$#" -gt 0 ]; do
+          case $1 in
+            --cwd) need 2 $#; cwd=$2; shift 2 ;;
+            --timeout)
+              need 2 $#
+              case $2 in *[!0-9]*|'') fail "bad timeout $2" ;; esac
+              timeout=$2
+              shift 2
+              ;;
+            --json) as_json=1; shift ;;
+            --) shift; break ;;
+            *) break ;;
+          esac
+        done
+        need 1 $#
+        fields="\"command\": \"$(json "$*")\""
+        [ -z "$cwd" ] || fields="$fields, \"cwd\": \"$(json "$cwd")\""
+        [ -z "$timeout" ] || fields="$fields, \"timeout\": $timeout"
+        max_time=$((${timeout:-600} + 60))
+        if [ -n "$as_json" ]; then
+          post_json "/compute/$target/exec" "{$fields}"
+        else
+          head=$(mktemp) || exit 2
+          trap 'rm -f "$head"' EXIT
+          call POST "/compute/$target/exec?format=text" -D "$head" \
+            -H 'Content-Type: application/json' --data-binary "{$fields}"
+          status=$(tr -d '\r' < "$head" | awk -F': *' 'tolower($1) == "x-exit-code" { print $2 }')
+          exit "${status:-1}"
+        fi
+        ;;
+      push|pull)
+        need 2 $#
+        target=$1 from=$2 to= replace=false excludes=
+        shift 2
+        while [ "$#" -gt 0 ]; do
+          case $1 in
+            --exclude) need 2 $#; excludes="$excludes, \"$(json "$2")\""; shift 2 ;;
+            --replace) replace=true; shift ;;
+            -*) fail "unknown option $1" ;;
+            *) [ -z "$to" ] || fail "name one destination"; to=$1; shift ;;
+          esac
+        done
+        # This side's relative paths start in the current folder.
+        if [ "$sub" = push ]; then
+          case $from in /*|'~'*) ;; *) from=$PWD/$from ;; esac
+        else
+          [ -n "$to" ] || to=$PWD
+          case $to in /*|'~'*) ;; *) to=$PWD/$to ;; esac
+        fi
+        fields="\"from\": \"$(json "$from")\", \"replace\": $replace, \"exclude\": [${excludes#, }]"
+        [ -z "$to" ] || fields="$fields, \"to\": \"$(json "$to")\""
+        max_time=86400
+        post_json "/compute/$target/$sub" "{$fields}"
+        ;;
+      *) usage >&2; exit 2 ;;
+    esac
     ;;
   list) call GET /extensions ;;
   show) need 1 $#; call GET "/extensions/$1" ;;
@@ -4953,6 +5051,118 @@ mod tests {
     fn install_helpers(home: &Home) {
         home.write(HELPER_PATH, HELPER, true).unwrap();
         home.write(CONTROL_PATH, CONTROL, true).unwrap();
+    }
+
+    /// `control compute` lists a compute environment, runs commands there
+    /// and copies files both ways, through the client and a real socket.
+    #[cfg(unix)]
+    #[test]
+    fn the_control_client_runs_commands_and_copies_files_on_compute_environments() {
+        let curl = Environment::Local.command("curl").arg("--version").output();
+        if !curl.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: no curl");
+            return;
+        }
+        let (dir, home) = home();
+        install_helpers(&home);
+        let server =
+            crate::control::start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        let remote = dir.path().join("remote");
+        let here = dir.path().join("here");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(here.join("proj/sub")).unwrap();
+        std::fs::write(here.join("proj/sub/a.txt"), "a").unwrap();
+        std::fs::write(here.join("proj/skip.log"), "x").unwrap();
+        let env = |name: &str, location: &Path| crate::state::ComputeEnv {
+            name: name.into(),
+            location: location.to_string_lossy().into_owned(),
+            shell: None,
+        };
+        control.publish_compute(crate::control::ComputeConfig {
+            global: vec![env("box", &remote), env("other", &here)],
+            projects: std::collections::HashMap::from([(2, vec![env("mine", &here)])]),
+            ssh_program: None,
+        });
+        let token = control.register(crate::control::Terminal {
+            project_id: Some(1),
+            project: "app".into(),
+            worktree: here.clone(),
+            machine: "local".into(),
+            kind: "local",
+        });
+        let socket = control.socket().to_string_lossy().into_owned();
+        let vars = [
+            ("SCRIPTSCHNELL_TERM_SOCKET", socket.as_str()),
+            ("SCRIPTSCHNELL_TERM_TOKEN", token.as_str()),
+        ];
+        let run = |args: &[&str]| {
+            let out = run_helper(dir.path(), CONTROL_PATH, args, &vars);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            // A refusal's body goes to stdout, curl's own errors to stderr.
+            let both = format!("{text}{}", String::from_utf8_lossy(&out.stderr));
+            (out.status.code(), text, both)
+        };
+        let (code, listed, _) = run(&["compute"]);
+        assert_eq!(code, Some(0));
+        assert!(
+            listed.contains("\"box\"") && !listed.contains("\"mine\""),
+            "{listed}"
+        );
+        assert!(listed.contains("\"kind\": \"local\""), "{listed}");
+        // Commands start in the environment's folder and keep their status.
+        let (code, out, _) = run(&["compute", "exec", "box", "--", "pwd; echo oops >&2; exit 3"]);
+        assert_eq!(code, Some(3), "{out}");
+        assert!(out.contains("remote") && out.contains("oops"), "{out}");
+        let (code, out, _) = run(&["compute", "exec", "box", "--json", "printf", "hi"]);
+        assert_eq!(code, Some(0));
+        assert!(
+            out.contains("\"stdout\": \"hi\"") && out.contains("\"exit_code\": 0"),
+            "{out}"
+        );
+        let (code, out, _) = run(&["compute", "exec", "box", "--timeout", "1", "sleep 5"]);
+        assert_eq!(code, Some(124), "{out}");
+        // Copies need the terminal's environment, which a terminal of the
+        // app always has.
+        let from = here.join("proj");
+        let from = from.to_str().unwrap();
+        let (code, _, err) = run(&["compute", "push", "box", from]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("open a new terminal"), "{err}");
+        control.set_terminal_env(&token, Environment::Local);
+        let (code, _, err) = run(&["compute", "push", "box", from, "in", "--exclude", "*.log"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(remote.join("in/proj/sub/a.txt")).unwrap(),
+            "a"
+        );
+        assert!(!remote.join("in/proj/skip.log").exists());
+        let (code, files, _) = run(&["compute", "ls", "box", "in/proj"]);
+        assert_eq!(code, Some(0));
+        assert!(
+            files.contains("\"name\": \"sub\"") && files.contains("\"type\": \"dir\""),
+            "{files}"
+        );
+        std::fs::write(remote.join("in/proj/new.txt"), "n").unwrap();
+        let back = here.join("back");
+        let (code, _, err) = run(&["compute", "pull", "box", "in/proj", back.to_str().unwrap()]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(back.join("proj/new.txt")).unwrap(),
+            "n"
+        );
+        let (code, _, err) = run(&[
+            "compute",
+            "pull",
+            "box",
+            "in/missing",
+            back.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(1));
+        assert!(err.contains("no such file"), "{err}");
+        let (code, _, err) = run(&["compute", "exec", "mine", "true"]);
+        assert_eq!(code, Some(1));
+        assert!(err.contains("there are box, other"), "{err}");
     }
 
     /// `control settings`, `settings-search` and `set` read, search and

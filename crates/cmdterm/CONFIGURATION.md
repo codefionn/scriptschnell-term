@@ -900,6 +900,30 @@ NetBird and Nebula peers by address. Nebula's firewall must let port 22 (SSH) or
   `off`: none. The Agents page of the settings has the same switch. A change applies to
   terminals opened afterwards.
 
+### Compute environments
+
+- `compute`: machines agents may use through the control socket (`control compute`,
+  see Control socket below), as `[{"name": "gpu", "location": "gpu-box:~/work"}]`. The
+  Remote machines page of the settings adds and removes them, and each project's page
+  adds its own (`compute` in `state.json`). A project's entry with the same name takes
+  the place of the setting's in that project.
+- `compute[].name`: what agents call it: 1 to 64 letters, digits, `-`, `_` and `.`,
+  starting with a letter or digit.
+- `compute[].location`: where it is, written as a project location: `host:~/dir` or
+  `ssh://[user@]host[:port]/dir` for an SSH host, `cmdterm://machine/~/dir` for a
+  remote machine, `vm://name/~/dir` for a VM of this machine, an extension's
+  `scheme://target/dir`, or a folder of this machine. Commands start in the folder,
+  and relative paths there lead from it.
+- `compute[].shell`: `bash`, `pwsh` or `powershell`. Missing, the app finds out on
+  first use: a host where `uname` is missing or names Windows (Git's or Cygwin's
+  `uname`) gets PowerShell 7 (`pwsh`), else Windows PowerShell (`powershell`); others
+  get `bash`, or `sh` where bash is missing. On a Windows host over SSH, a folder is
+  written `win-box:/C:/work` or `win-box:~/work`, and copies use Windows' own
+  `tar` (Windows 10 version 1803 and later).
+
+An agent can run anything on these machines, as the user the location logs in as, so
+add only machines you would hand it. Agents cannot suggest this key.
+
 ### Debug browser
 
 The app runs one Chrome or Firefox for all its windows and worktrees, the debug browser.
@@ -1290,6 +1314,8 @@ detect the base: git's `origin/HEAD`, else `origin/main`, `origin/master`, `main
 `runtime` is `host`, `devcontainer` or `sandbox` for a project that chose where its
 worktrees run on the Project page of the settings, in place of `default_runtime`, and
 missing for one that follows it. See "Sandboxes and containers" above.
+`compute` holds a project's own compute environments, in the form of the `compute`
+setting, which the Project page of the settings edits.
 `sandbox` holds a project's own sandbox folders, which the Project page of the settings
 edits: `writable` ones its sandboxes may write and `readable` ones they may read, as
 `{"writable": ["~/src/shared-lib"], "readable": ["~/.ssh/known_hosts"]}`. A read-only
@@ -1542,7 +1568,7 @@ terminal per agent there, in the worktree's runtime.
 A settings suggestion shows the agent's reason and each key it changes, before and after.
 On Allow the app changes `settings.json` as the settings overlay would, and the change
 applies at once. Agents cannot suggest `agent_control`, `extension_permissions`,
-`remote` or `debug_browser`. For an agent in a project the dialog also has "Allow in
+`remote`, `debug_browser` or `compute`. For an agent in a project the dialog also has "Allow in
 this session" and "Always allow in this project". Both let the project's agents change
 the suggestion's keys again without a dialog: the first until the app quits, the second
 for good, saved in `state.json` (`allowed_settings`). A later suggestion applies at once
@@ -1592,6 +1618,23 @@ project of the app, named by its name, its main worktree's root or its id; witho
 `--worktree` or `--new-worktree`, it opens the worktree that project shows.
 `control worktree BRANCH AGENT...` and `control agents AGENT...` are the older names of
 the two forms and post the same requests.
+
+`control compute` uses the compute environments (see "Compute environments" above)
+without asking: adding one is your consent. `control compute` lists the ones the
+terminal's project may use, `control compute ls gpu src` lists a folder there,
+`control compute exec gpu -- 'make -j16 test'` runs a command there and exits with its
+status (`--timeout`, default 600 seconds, up to 7200; `--json` for stdout, stderr and
+status as JSON; the answer keeps the last MiB of each), `control compute push gpu
+./data runs --exclude '*.tmp'` copies a file or folder of the terminal into `runs`
+there, keeping its name, and `control compute pull gpu runs/out .` copies one back.
+`--replace` removes what the destination holds under that name first. The terminal's
+side of a copy runs as a command of the terminal's own environment: in a sandbox it
+reads and writes only what the sandbox lets it, and in a devcontainer it sees the
+container's files. The API is `GET /v1/compute`, `GET /v1/compute/NAME/files?path=`,
+`POST /v1/compute/NAME/exec` (`{"command": "...", "cwd": "...", "timeout": 600}`; with
+`?format=text` the body is the output and `X-Exit-Code` the status) and `POST
+/v1/compute/NAME/push` or `/pull` (`{"from": "...", "to": "...", "exclude": [],
+"replace": false}`).
 
 The agent hooks tell the terminal their state with OSC 1337 SetUserVar, written to the
 terminal. A hook that finds no terminal, as Claude Code's hooks on Windows, where Git's

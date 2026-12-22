@@ -113,6 +113,11 @@ It prints JSON:
   database or an OAuth callback listener, on `localhost`. With `host_network`
   (which needs `restrict_network` off), none of this applies, and neither does it
   on macOS, Windows or a remote machine, where `localhost` is the host's already.
+- Machines the user set up for agents (`sh ~/.local/share/cmdterm/control compute`
+  lists them) run commands outside your sandbox: `control compute exec NAME -- CMD`.
+  Copies to and from them (`control compute push` and `pull`) read and write on your
+  side only what your sandbox allows, so a refused copy here is the sandbox, not the
+  other machine.
 - With `intercept_tls`, the proxy decrypts HTTPS with its own CA, which the sandbox
   trusts through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
   `NODE_EXTRA_CA_CERTS`, `PIP_CERT` and the other CA variables. On Linux the system's

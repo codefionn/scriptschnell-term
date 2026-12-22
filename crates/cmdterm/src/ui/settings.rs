@@ -909,6 +909,7 @@ impl Workspace {
                 inner.settings_ui.machines.form.project_env_value.clear();
                 inner.settings_ui.machines.form.project_env_error = None;
                 inner.settings_ui.machines.form.project_path_error = None;
+                inner.settings_ui.machines.form.compute_error = None;
                 inner.settings_ui.machines.forget_armed = None;
                 inner.dirty.settings = true;
             }
@@ -6558,6 +6559,99 @@ mod tests {
                 name: "PLAIN_KEY".into(),
                 value: Some("plain-val".into()),
             }]
+        );
+    }
+
+    #[test]
+    fn compute_environments_are_added_per_project_and_globally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        let id = ws.borrow_mut().state.add_project(
+            "demo".into(),
+            cmdterm_env::Environment::Local,
+            root.join("repo"),
+            crate::vcs::VcsKind::Git,
+            None,
+        );
+        ws.borrow_mut().state.active_project = Some(id);
+        ws.open_project_settings();
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        let name = app
+            .find_widget(Role::TextInput, Some(EN.compute_name))
+            .unwrap();
+        let location = app
+            .find_widget(Role::TextInput, Some(EN.compute_location))
+            .unwrap();
+        let add = app
+            .find_widget(Role::Button, Some(EN.compute_add_name))
+            .unwrap();
+        // A bad name and an unreadable location are refused.
+        assert!(app.set_text_value(name, "bad name"));
+        assert!(app.set_text_value(location, "gpu:~/work"));
+        app.dispatch_click(add);
+        assert!(ws.borrow().state.project(id).unwrap().compute.is_empty());
+        assert!(
+            ws.borrow()
+                .settings_ui
+                .machines
+                .form
+                .compute_error
+                .is_some()
+        );
+        ws.set_machine_text(crate::machines::MachineText::ComputeName, "gpu");
+        ws.set_machine_text(crate::machines::MachineText::ComputeLocation, "nope://x/y");
+        app.dispatch_click(add);
+        assert!(ws.borrow().state.project(id).unwrap().compute.is_empty());
+
+        ws.set_machine_text(
+            crate::machines::MachineText::ComputeLocation,
+            " gpu:~/work ",
+        );
+        app.dispatch_click(add);
+        let saved = StateStore::new(root.join("cfg/state.json")).load().unwrap();
+        assert_eq!(
+            saved.project(id).unwrap().compute,
+            vec![crate::state::ComputeEnv {
+                name: "gpu".into(),
+                location: "gpu:~/work".into(),
+                shell: None,
+            }]
+        );
+        assert!(
+            ws.borrow()
+                .settings_ui
+                .machines
+                .form
+                .compute_name
+                .is_empty()
+        );
+
+        // The same name replaces the entry; Remove takes it out.
+        ws.set_machine_text(crate::machines::MachineText::ComputeName, "gpu");
+        ws.set_machine_text(
+            crate::machines::MachineText::ComputeLocation,
+            "ssh://big/srv",
+        );
+        ws.add_compute_env(Some(id));
+        assert_eq!(ws.borrow().state.project(id).unwrap().compute.len(), 1);
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        let remove = app.find_widget(Role::Button, Some("Remove gpu")).unwrap();
+        app.dispatch_click(remove);
+        assert!(ws.borrow().state.project(id).unwrap().compute.is_empty());
+
+        // Without a project the entry goes into settings.json.
+        ws.set_machine_text(crate::machines::MachineText::ComputeName, "ci");
+        ws.set_machine_text(crate::machines::MachineText::ComputeLocation, "ci-box:/srv");
+        ws.add_compute_env(None);
+        let raw = std::fs::read_to_string(root.join("cfg/settings.json")).unwrap();
+        assert!(
+            raw.contains("\"compute\"") && raw.contains("ci-box:/srv"),
+            "{raw}"
         );
     }
 

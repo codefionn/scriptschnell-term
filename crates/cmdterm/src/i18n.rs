@@ -1536,6 +1536,20 @@ pub struct Strings {
     pub project_env_reload: &'static str,
     pub project_env_invalid_name: &'static str,
     pub project_env_invalid_value: &'static str,
+    /// Compute environments: other machines agents run commands on and
+    /// copy files to and from, on the Remote machines and Project pages.
+    pub compute_title: &'static str,
+    pub compute_note_global: &'static str,
+    pub compute_note_project: &'static str,
+    pub compute_name: &'static str,
+    pub compute_location: &'static str,
+    pub compute_add: &'static str,
+    /// The Add button's accessible name.
+    pub compute_add_name: &'static str,
+    pub compute_invalid_name: &'static str,
+    pub compute_invalid_location: &'static str,
+    pub compute_added: fn(&str) -> String,
+    pub compute_removed: fn(&str) -> String,
     pub project_env_storage_keyring: &'static str,
     pub project_env_storage_loading: &'static str,
     pub project_env_storage_locked: &'static str,
@@ -1706,7 +1720,7 @@ fn cpu_detail_de(free: u32, percent: u32, nice: u8) -> String {
 fn keywords_en(section: SettingsSection) -> &'static str {
     match section {
         SettingsSection::Project => {
-            "Where terminals run, Environment variables, Sandbox folders, Jujutsu, Reset all settings | project jj env secrets keyring host devcontainer sandbox runtime rebuild"
+            "Where terminals run, Environment variables, Compute environments, Sandbox folders, Jujutsu, Reset all settings | project jj env secrets keyring host devcontainer sandbox runtime rebuild compute remote exec ssh"
         }
         SettingsSection::ProjectAllowed => {
             "Guarded requests, Allow agents to open worktrees without asking, Add an entry | always allowed approvals answers git push keyring launches"
@@ -1732,7 +1746,7 @@ fn keywords_en(section: SettingsSection) -> &'static str {
             "Agent integrations, Update hooks, Control socket, CPU | claude codex gemini antigravity agy install processor cores nice limit"
         }
         SettingsSection::Remote => {
-            "Key fingerprint, Let other machines connect, Keys allowed to connect, Machines you connect to | ssh server port pair"
+            "Key fingerprint, Let other machines connect, Keys allowed to connect, Machines you connect to, Compute environments | ssh server port pair compute exec windows powershell"
         }
         SettingsSection::Vpn => "Tailscale, NetBird, Nebula | vpn peers network",
         SettingsSection::Vms => "Virtual machines, VM images | firecracker",
@@ -1754,7 +1768,7 @@ fn keywords_en(section: SettingsSection) -> &'static str {
 fn keywords_de(section: SettingsSection) -> &'static str {
     match section {
         SettingsSection::Project => {
-            "Wo Terminals laufen, Umgebungsvariablen, Sandbox-Ordner, Jujutsu, Alle Einstellungen zurücksetzen | projekt jj env geheimnisse schlüsselbund host devcontainer sandbox laufzeit neu bauen"
+            "Wo Terminals laufen, Umgebungsvariablen, Rechenumgebungen, Sandbox-Ordner, Jujutsu, Alle Einstellungen zurücksetzen | projekt jj env geheimnisse schlüsselbund host devcontainer sandbox laufzeit neu bauen compute rechnen ssh"
         }
         SettingsSection::ProjectAllowed => {
             "Geschützte Anfragen, Agenten dürfen Worktrees ohne Nachfrage öffnen, Eintrag hinzufügen | immer erlaubt freigaben antworten git push schlüsselbund"
@@ -1782,7 +1796,7 @@ fn keywords_de(section: SettingsSection) -> &'static str {
             "Agenten-Integrationen, Hooks aktualisieren, Steuer-Socket, CPU | claude codex gemini antigravity agy installieren Prozessor Kerne nice Limit"
         }
         SettingsSection::Remote => {
-            "Schlüssel-Fingerabdruck, Andere Rechner verbinden lassen, Erlaubte Schlüssel, Rechner, mit denen du dich verbindest | ssh server port koppeln maschine"
+            "Schlüssel-Fingerabdruck, Andere Rechner verbinden lassen, Erlaubte Schlüssel, Rechner, mit denen du dich verbindest, Rechenumgebungen | ssh server port koppeln maschine compute rechnen windows powershell"
         }
         SettingsSection::Vpn => "Tailscale, NetBird, Nebula | vpn peers netzwerk",
         SettingsSection::Vms => "Virtuelle Maschinen, VM-Images | firecracker",
@@ -3300,6 +3314,17 @@ pub static EN: Strings = Strings {
     project_env_reload: "Reload from keyring",
     project_env_invalid_name: "Variable names must start with a letter or underscore and contain only letters, digits, and underscores.",
     project_env_invalid_value: "Variable values cannot contain null characters.",
+    compute_title: "Compute environments",
+    compute_note_global: "Machines agents in every project may use with control compute: list files, copy files and folders to and from their terminal, and run commands (bash, or PowerShell on Windows). An agent's side of a copy stays inside its sandbox. Agents can run anything there, so add only machines you would hand them.",
+    compute_note_project: "Machines this project's agents may use with control compute, on top of the ones on the Remote machines page. One with the same name as one there takes its place in this project.",
+    compute_name: "Environment name",
+    compute_location: "Location, such as gpu-box:~/work or ssh://user@host/srv/build",
+    compute_add: "Add",
+    compute_add_name: "Add compute environment",
+    compute_invalid_name: "Names use letters, digits, -, _ and ., start with a letter or digit, and have at most 64 characters.",
+    compute_invalid_location: "The app cannot read this location. Use host:~/dir, ssh://host/dir, cmdterm://machine/~/dir, vm://name/~/dir or a folder of this machine.",
+    compute_added: |name| format!("Added {name}"),
+    compute_removed: |name| format!("Removed {name}"),
     project_env_storage_keyring: "Encrypted in system keyring",
     project_env_storage_loading: "Loading from system keyring…",
     project_env_storage_locked: "Unavailable in keyring; reload to unlock",
@@ -4897,6 +4922,17 @@ pub static DE: Strings = Strings {
     project_env_reload: "Aus Schlüsselbund laden",
     project_env_invalid_name: "Variablennamen müssen mit einem Buchstaben oder Unterstrich beginnen und dürfen nur Buchstaben, Ziffern und Unterstriche enthalten.",
     project_env_invalid_value: "Variablenwerte dürfen keine Nullzeichen enthalten.",
+    compute_title: "Rechenumgebungen",
+    compute_note_global: "Rechner, die Agenten aller Projekte mit control compute nutzen dürfen: Dateien auflisten, Dateien und Ordner zwischen ihrem Terminal und dem Rechner kopieren und Befehle ausführen (bash, unter Windows PowerShell). Die Seite des Agenten bleibt bei einer Kopie in seiner Sandbox. Agenten können dort alles ausführen, also füge nur Rechner hinzu, die du ihnen überlassen würdest.",
+    compute_note_project: "Rechner, die die Agenten dieses Projekts mit control compute nutzen dürfen, zusätzlich zu denen auf der Seite Entfernte Rechner. Hat einer denselben Namen wie einer dort, gilt in diesem Projekt dieser.",
+    compute_name: "Umgebungsname",
+    compute_location: "Ort, etwa gpu-box:~/work oder ssh://user@host/srv/build",
+    compute_add: "Hinzufügen",
+    compute_add_name: "Rechenumgebung hinzufügen",
+    compute_invalid_name: "Namen bestehen aus Buchstaben, Ziffern, -, _ und ., beginnen mit einem Buchstaben oder einer Ziffer und haben höchstens 64 Zeichen.",
+    compute_invalid_location: "Die App kann diesen Ort nicht lesen. Nutze host:~/dir, ssh://host/dir, cmdterm://rechner/~/dir, vm://name/~/dir oder einen Ordner dieses Rechners.",
+    compute_added: |name| format!("{name} hinzugefügt"),
+    compute_removed: |name| format!("{name} entfernt"),
     project_env_storage_keyring: "Verschlüsselt im System-Schlüsselbund",
     project_env_storage_loading: "Wird aus dem Schlüsselbund geladen…",
     project_env_storage_locked: "Im Schlüsselbund nicht verfügbar; zum Entsperren neu laden",
