@@ -358,6 +358,12 @@ impl TerminalSession {
         self.shared.attention.agent_state()
     }
 
+    /// Whether the agent whose session runs here waits at a prompt nobody
+    /// typed at: after its turn, or since it started or resumed.
+    pub fn at_empty_prompt(&self) -> bool {
+        self.exit_code().is_none() && self.shared.attention.at_empty_prompt()
+    }
+
     /// The agent session the hooks named last in [`super::SESSION_VAR`]:
     /// `agent` or `agent:session-id`. Empty when none runs.
     pub fn agent_session(&self) -> String {

@@ -3752,17 +3752,44 @@ pub fn stop_group(group: i32) {
         });
 }
 
-/// Resumes an agent the app stopped, off the UI thread: types `line` into
-/// the shell, which waits at its prompt, and sets `done` once the agent is
-/// [`ready`], or after a minute without that. `wake` then lets the UI show
-/// the terminal again. `shell_back` says the shell already took the
-/// terminal's foreground back from the stopped agent, so the prompt it
-/// printed then may be the last output there is.
+/// Whether process group `group` on this machine still has a process.
+fn group_lives(group: i32) -> bool {
+    #[cfg(unix)]
+    {
+        rustix::process::Pid::from_raw(group)
+            .is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        false
+    }
+}
+
+/// How [`thaw`] resumes a stopped agent in its shell.
+pub struct Resume {
+    /// The command typed into the shell.
+    pub line: String,
+    /// When this finds the session gone, a new one starts instead, as for
+    /// an agent that never got a prompt and so saved nothing.
+    pub check: Option<SessionCheck>,
+    /// The stopped agent's process group. Nothing is typed while it still
+    /// ends, since the agent would read it.
+    pub stopped: Option<i32>,
+    /// The shell already took the terminal's foreground back from the
+    /// stopped agent, so the prompt it printed then may be the last output
+    /// there is.
+    pub shell_back: bool,
+}
+
+/// Resumes an agent the app stopped, off the UI thread: types the command
+/// into the shell once it waits at its prompt, and sets `done` once the
+/// agent is [`ready`], or after a minute without that. `wake` then lets the
+/// UI show the terminal again.
 pub fn thaw(
     input: crate::term::SessionInput,
     agent: &str,
-    line: String,
-    shell_back: bool,
+    resume: Resume,
     done: Arc<std::sync::atomic::AtomicBool>,
     wake: crate::term::Wake,
 ) {
@@ -3771,6 +3798,16 @@ pub fn thaw(
     let _ = std::thread::Builder::new()
         .name("cmdterm-agent-thaw".into())
         .spawn(move || {
+            let mut shell_back = resume.shell_back;
+            if let Some(group) = resume.stopped.filter(|&group| group_lives(group)) {
+                // [`stop_group`] kills it after five seconds.
+                wait(&input, Duration::from_secs(8), || !group_lives(group));
+                shell_back = true;
+            }
+            let line = match resume.check.filter(SessionCheck::gone) {
+                Some(check) => check.fresh_line(),
+                None => resume.line,
+            };
             let seen = input.agent_session_revision();
             if !shell_ready(&input, shell_back) {
                 return;

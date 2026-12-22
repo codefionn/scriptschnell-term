@@ -39,6 +39,11 @@ All notable changes to scriptschnell-term are in this file. The format is
   machine's home and starts every agent set up there in a tab of its own, so you can
   run each agent's login flow. Without set up agents a notice points to the Agents
   settings page.
+- "Relaunch idle Claude Code sessions" in the command palette stops every Claude Code
+  that waits at its prompt, in all projects and worktrees, and resumes its session in
+  the same terminal, so it picks up an update or changed settings. Sessions that work,
+  ask something or hold a prompt you started typing keep running, and a notice counts the
+  idle ones the app cannot reach, such as those in devcontainers.
 - Rows of the rail's Agents tab have a context menu. "Mark as done" moves a finished
   agent's session into a collapsed Done group, which the Agents tab's count leaves out,
   until the agent works again; "Mark as not done" takes the mark back. The menu also

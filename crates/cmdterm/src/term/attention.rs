@@ -132,6 +132,8 @@ pub(crate) struct AttentionCell {
     /// unlike `state` untouched by bells and notifications. A keystroke
     /// turns `Done` into `None`: the user started on the next prompt.
     agent_state: AtomicU8,
+    /// Whether the user typed since an agent last named its session.
+    typed: AtomicBool,
     /// The title set last while an agent session ran. Empty until one did.
     agent_title: Mutex<String>,
     /// Bumped on every change of `agent_title`.
@@ -157,6 +159,7 @@ impl AttentionCell {
             epoch: Instant::now(),
             agent: AtomicBool::new(false),
             agent_state: AtomicU8::new(Attention::None as u8),
+            typed: AtomicBool::new(false),
             agent_title: Mutex::new(String::new()),
             agent_title_revision: AtomicU64::new(0),
             agent_session: Mutex::new(String::new()),
@@ -194,6 +197,9 @@ impl AttentionCell {
         current.clear();
         current.push_str(value);
         drop(current);
+        if !value.is_empty() {
+            self.typed.store(false, Ordering::Release);
+        }
         if !value.is_empty()
             && let Ok(mut titled) = self.titled_session.lock()
             && titled.as_str() != value
@@ -234,6 +240,17 @@ impl AttentionCell {
 
     pub(crate) fn agent_state(&self) -> Attention {
         Attention::from_u8(self.agent_state.load(Ordering::Acquire))
+    }
+
+    /// Whether the agent sits at an empty prompt: it finished its turn, or
+    /// named its session and got no input since, as after it started or
+    /// resumed. The caller checks that an agent session runs.
+    pub(crate) fn at_empty_prompt(&self) -> bool {
+        match self.agent_state() {
+            Attention::Done => true,
+            Attention::None => !self.typed.load(Ordering::Acquire),
+            Attention::Busy | Attention::Input | Attention::Permission => false,
+        }
     }
 
     /// The hooks reported `state` with `message`. The end of a turn while
@@ -374,6 +391,7 @@ impl AttentionCell {
         // Plus one, so input in the first millisecond still counts as input.
         let now = self.epoch.elapsed().as_millis() as u64 + 1;
         self.last_input.store(now, Ordering::Release);
+        self.typed.store(true, Ordering::Release);
         let _ = self.agent_state.compare_exchange(
             Attention::Done as u8,
             Attention::None as u8,
@@ -1090,6 +1108,25 @@ mod tests {
         cell.apply(Event::Progress(Progress::Indeterminate));
         assert_eq!(cell.get(), Attention::Done);
         assert_eq!(cell.revision(), revision, "no change to redraw");
+    }
+
+    /// A resumed agent names its session and reports no state until its
+    /// next turn; typing at either prompt starts a draft.
+    #[test]
+    fn an_agent_sits_at_an_empty_prompt_until_the_user_types() {
+        let cell = AttentionCell::new();
+        // The command line that started it.
+        cell.note_input();
+        cell.apply(var(SESSION_VAR, "claude:3f2a-11"));
+        assert!(cell.at_empty_prompt());
+        cell.note_input();
+        assert!(!cell.at_empty_prompt());
+        cell.apply(var(AGENT_VAR, "busy"));
+        assert!(!cell.at_empty_prompt());
+        cell.apply(var(AGENT_VAR, "done"));
+        assert!(cell.at_empty_prompt());
+        cell.note_input();
+        assert!(!cell.at_empty_prompt());
     }
 
     #[test]

@@ -6006,6 +6006,117 @@ fn an_idle_agent_in_a_hidden_terminal_freezes_and_resumes_when_shown() {
     assert_eq!(agent.freeze_state(), Freeze::Live);
 }
 
+/// Relaunching idle agents starts them again on their sessions, one in the
+/// shell it was typed into and one that is its terminal's program, also
+/// while they show, and leaves a working one and one with a draft alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_agents_relaunch_on_their_sessions() {
+    use crate::terminal_panel::Freeze;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    // Names its session, or the one it resumes, and ends it on SIGTERM as
+    // agents' hooks do. Only a new one reports a state, `$STATE`.
+    let agent = repo.join("bin/cmdterm-test-agent");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\n\
+         var() { printf '\\033]1337;SetUserVar=%s=%s\\007' \"$1\" \"$(printf \"$2\" | base64)\"; }\n\
+         trap 'sleep 1; var cmdterm_agent clear; var cmdterm_session \"\"; exit 143' TERM\n\
+         var cmdterm_session test-agent:${2:-s-$$}\n\
+         [ \"$1\" = --resume ] || var cmdterm_agent \"${1:-done}\"\n\
+         echo \"agent-up:$*:end\"\n\
+         while :; do read line && echo \"got:$line\"; done\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&agent).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&agent, permissions).unwrap();
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    crate::fit_grid(&ws, VIEWPORT);
+    {
+        let mut inner = ws.borrow_mut();
+        let id = inner.state.projects[0].id;
+        let path = format!(
+            "{}:{}",
+            agent.parent().unwrap().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let config = inner.state.project_mut(id).unwrap().worktree_mut(&repo);
+        config.env_vars.push(("PATH".into(), path));
+    }
+    let program = agent.to_str().unwrap().to_owned();
+    let named = |ws: &Workspace, terminal: &crate::terminal_panel::TerminalPanel| {
+        wait_until(|| {
+            ws.poll();
+            terminal.agent_session.borrow().is_some()
+        });
+        (terminal.agent_session.borrow().as_ref())
+            .and_then(|agent| agent.session.clone())
+            .unwrap()
+    };
+
+    ws.open_terminal(Some(vec![program.clone(), "busy".into()]), None);
+    let working = ws.active_terminal().unwrap();
+    named(&ws, &working);
+    ws.open_terminal(Some(vec![program.clone()]), None);
+    let drafting = ws.active_terminal().unwrap();
+    named(&ws, &drafting);
+    wait_until(|| drafting.session.at_empty_prompt());
+    drafting.session.note_input();
+    ws.open_terminal(None, None);
+    let shell = ws.active_terminal().unwrap();
+    crate::agents::resume_in(
+        shell.session.input(),
+        "test-agent",
+        Some("cmdterm-test-agent".into()),
+        false,
+        None,
+    );
+    let in_shell = named(&ws, &shell);
+    ws.open_terminal(Some(vec![program]), None);
+    let direct = ws.active_terminal().unwrap();
+    let session = named(&ws, &direct);
+    wait_until(|| shell.session.at_empty_prompt() && direct.session.at_empty_prompt());
+    let panels = panel_ids(&ws).len();
+
+    ws.relaunch_idle_agents("another-agent");
+    let notice = |ws: &Workspace| ws.borrow().notices.back().unwrap().text.clone();
+    assert_eq!(notice(&ws), "No Claude Code session is idle");
+    // Twice: a relaunched agent has not reported a state and is idle too.
+    let mut direct = direct;
+    for _ in 0..2 {
+        ws.relaunch_idle_agents("test-agent");
+        assert_eq!(notice(&ws), "Relaunching 2 idle Claude Code sessions.");
+        assert_eq!(shell.freeze_state(), Freeze::Thawing);
+        wait_until(|| {
+            ws.poll();
+            // The stopped agent's session stays saved while it ends.
+            assert!(shell.agent_session.borrow().is_some());
+            direct.session.exit_code().is_some() && shell.freeze_state() == Freeze::Live
+        });
+        ws.poll();
+        direct = ws.active_terminal().unwrap();
+        assert_eq!(named(&ws, &direct), session);
+        assert_eq!(named(&ws, &shell), in_shell);
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        wait_for_text(&ws, &mut app, &format!("agent-up:--resume {session}:end"));
+        wait_until(|| shell.session.at_empty_prompt() && direct.session.at_empty_prompt());
+    }
+    assert_eq!(panel_ids(&ws).len(), panels);
+    assert!(working.session.exit_code().is_none());
+    assert!(drafting.session.exit_code().is_none());
+    // Relaunching is no crash.
+    assert!(
+        !ws.borrow()
+            .notices
+            .iter()
+            .any(|n| n.text.contains("unexpectedly"))
+    );
+}
+
 /// A forge extension that notes what `check` gets and reports the branch
 /// `merged-work` merged and every other one open.
 const HUB_FORGE: &str = r#"

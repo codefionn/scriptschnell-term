@@ -1085,6 +1085,10 @@ pub struct Strings {
     pub login_on: fn(&str) -> String,
     /// No agent has an integration on the machine picked for the login.
     pub login_no_agents: fn(&str) -> String,
+    pub relaunch_claudes: &'static str,
+    /// How many idle Claude Code sessions start again, and how many are
+    /// idle where the app cannot stop them.
+    pub claudes_relaunched: fn(usize, usize) -> String,
     /// The project prompt's folders on another machine.
     pub folders_loading: &'static str,
     pub folder_named: fn(&str) -> String,
@@ -2842,6 +2846,23 @@ pub static EN: Strings = Strings {
     login_no_agents: |machine| {
         format!("No agents are set up on {machine}. Set them up on the Agents settings page.")
     },
+    relaunch_claudes: "Relaunch idle Claude Code sessions",
+    claudes_relaunched: |relaunched, left| {
+        let mut text = match relaunched {
+            0 if left == 0 => return "No Claude Code session is idle".to_owned(),
+            0 => String::new(),
+            1 => "Relaunching 1 idle Claude Code session. ".to_owned(),
+            n => format!("Relaunching {n} idle Claude Code sessions. "),
+        };
+        match left {
+            0 => {}
+            1 => text.push_str("1 idle session is out of the app's reach, relaunch it yourself."),
+            n => text.push_str(&format!(
+                "{n} idle sessions are out of the app's reach, relaunch them yourself."
+            )),
+        }
+        text.trim_end().to_owned()
+    },
     folders_loading: "Listing folders…",
     folder_named: |name| format!("Folder {name}"),
     folders_failed: |why| format!("Cannot list its folders: {why}"),
@@ -4436,6 +4457,25 @@ pub static DE: Strings = Strings {
         format!(
             "Auf {machine} sind keine Agenten eingerichtet. Richte sie auf der Einstellungsseite Agenten ein."
         )
+    },
+    relaunch_claudes: "Untätige Claude-Code-Sitzungen neu starten",
+    claudes_relaunched: |relaunched, left| {
+        let mut text = match relaunched {
+            0 if left == 0 => return "Keine Claude-Code-Sitzung ist untätig".to_owned(),
+            0 => String::new(),
+            1 => "1 untätige Claude-Code-Sitzung startet neu. ".to_owned(),
+            n => format!("{n} untätige Claude-Code-Sitzungen starten neu. "),
+        };
+        match left {
+            0 => {}
+            1 => text.push_str(
+                "1 untätige Sitzung kann die App nicht erreichen, starte sie selbst neu.",
+            ),
+            n => text.push_str(&format!(
+                "{n} untätige Sitzungen kann die App nicht erreichen, starte sie selbst neu."
+            )),
+        }
+        text.trim_end().to_owned()
     },
     folders_loading: "Ordner werden gelistet…",
     folder_named: |name| format!("Ordner {name}"),

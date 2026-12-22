@@ -199,6 +199,16 @@ pub struct TerminalPanel {
     /// this machine, also in a sandbox, where the agent's process group is
     /// in reach.
     pub freezable: bool,
+    /// Whether stopping the terminal's program ends it where it runs, so
+    /// the app may start it again on its session: not in a container,
+    /// where only the engine's client would end.
+    pub restartable: bool,
+    /// [`Self::relaunch`] stopped the terminal's program, and the app
+    /// starts it again once it exited.
+    pub relaunching: Cell<bool>,
+    /// Where the terminal runs and its variables, to check whether an
+    /// agent's session still exists before it resumes.
+    pub session_env: Option<(cmdterm_env::Environment, Vec<(String, String)>)>,
     freeze: Cell<Freeze>,
     /// Since when the agent sat idle while hidden.
     idle_since: Cell<Option<Instant>>,
@@ -265,6 +275,9 @@ impl TerminalPanel {
             agent_group: Cell::new(None),
             stopped_group: Cell::new(None),
             freezable: false,
+            restartable: false,
+            relaunching: Cell::new(false),
+            session_env: None,
             freeze: Cell::new(Freeze::Live),
             idle_since: Cell::new(None),
             thaw_ready: Arc::new(AtomicBool::new(false)),
@@ -478,7 +491,13 @@ impl TerminalPanel {
         let mut changed = false;
         let revision = self.session.agent_session_revision();
         // The stopped agent ends its session; the saved one stays.
-        if self.freeze.get() == Freeze::Stopped {
+        let ending = match self.freeze.get() {
+            Freeze::Stopped => true,
+            // It may still end while the app already waits to resume it.
+            Freeze::Thawing => self.session.agent_session().is_empty(),
+            Freeze::Live => self.relaunching.get(),
+        };
+        if ending {
             self.agent_session_seen.set(revision);
             return false;
         }
@@ -613,6 +632,55 @@ impl TerminalPanel {
         self.touch();
     }
 
+    /// Stops the agent `name`, such as `claude`, and starts it again on its
+    /// session when it waits at an empty prompt. In a shell it resumes
+    /// there; a terminal that runs the agent itself is started again by the
+    /// app once it exited, see [`Self::relaunching`]. `None` when no such
+    /// agent is idle here, `Some(false)` when one is but the app cannot
+    /// stop it, as behind `ssh` in a shell or in a container.
+    pub fn relaunch(&self, name: &str) -> Option<bool> {
+        // A stopped agent starts again anyway when its terminal shows.
+        if self.freeze.get() != Freeze::Live
+            || self.relaunching.get()
+            || !self.session.at_empty_prompt()
+        {
+            return None;
+        }
+        let program = (self.agent_session.borrow().as_ref())
+            .filter(|agent| agent.agent == name && agent.session.is_some())
+            .and_then(crate::agents::program_of)?;
+        if let Some(command) = &self.command {
+            let reachable = self.restartable && crate::agents::runs(command, program);
+            if reachable {
+                self.relaunching.set(true);
+                self.stop_program();
+            }
+            return Some(reachable);
+        }
+        let group = (self.agent_group.get()).filter(|_| self.freezable);
+        let reachable = group.is_some_and(|group| {
+            self.session.foreground_group() == Some(group)
+                && crate::agents::group_runs(group, program)
+        });
+        if reachable {
+            self.freeze();
+            self.thaw();
+        }
+        Some(reachable)
+    }
+
+    /// Stops the terminal's own program: the remote session it runs in, or
+    /// its process group on this machine, with time to end its session.
+    fn stop_program(&self) {
+        let group = (self.session.child_pid())
+            .filter(|_| cfg!(unix) && self.remote_session.is_none())
+            .and_then(|pid| i32::try_from(pid).ok());
+        match group {
+            Some(group) => crate::agents::stop_group(group),
+            None => self.end_session(),
+        }
+    }
+
     /// Resumes a stopped agent in its shell. The grid stays frozen and
     /// input waits until [`Self::finish_thaw`].
     pub fn thaw(&self) {
@@ -621,12 +689,14 @@ impl TerminalPanel {
         }
         self.freeze.set(Freeze::Thawing);
         self.thaw_ready.store(false, Ordering::Release);
-        let (agent, line) = match self.agent_session.borrow().as_ref() {
+        let (agent, line, check) = match self.agent_session.borrow().as_ref() {
             Some(saved) => (
                 saved.agent.clone(),
                 crate::agents::resume_command(saved).map(|command| command.join(" ")),
+                (self.session_env.as_ref())
+                    .and_then(|(env, vars)| crate::agents::SessionCheck::new(env, vars, saved)),
             ),
-            None => (String::new(), None),
+            None => (String::new(), None, None),
         };
         // Once another group than the stopped agent's has the foreground,
         // the shell is back there: on this machine it reports none, in a
@@ -646,7 +716,13 @@ impl TerminalPanel {
         });
         match line {
             Some(line) => {
-                crate::agents::thaw(self.session.input(), &agent, line, shell_back, ready, done)
+                let resume = crate::agents::Resume {
+                    line,
+                    check,
+                    stopped,
+                    shell_back,
+                };
+                crate::agents::thaw(self.session.input(), &agent, resume, ready, done)
             }
             None => {
                 ready.store(true, Ordering::Release);

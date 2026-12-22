@@ -988,6 +988,15 @@ Agents cannot suggest changes to `debug_browser`.
   available, less than 20% and running out within a minute, or every task stalled for at
   least 10%, they freeze within five seconds. A setting of 0 turns this off too.
 
+"Relaunch idle Claude Code sessions" in the command palette stops every Claude Code that
+waits at its prompt, in all projects and worktrees, and resumes its session in the same
+terminal, for example after an update or a change to its settings. Sessions that work, ask
+something or have a prompt you started typing after the turn ended keep running, and so do
+those with running subagents. Shell commands Claude Code left running in the background end
+with it. Frozen sessions start again when their terminal shows. The app cannot relaunch
+sessions in devcontainers, behind `ssh` or `podman exec` typed into a shell, or started
+from a shell on a remote machine, in a VM or on macOS and Windows; the notice counts them.
+
 ### CPU modes
 
 - `cpu_mode.local`: how much CPU terminals on this machine may use, also in its sandboxes,

@@ -152,7 +152,7 @@ impl LivePanel {
 }
 
 /// A terminal whose agent crashed, see [`TerminalPanel::crashed_agent`],
-/// which [`Inner::restart_crashed`] starts again.
+/// or was stopped to start again, which [`Inner::restart_crashed`] starts again.
 struct Crashed {
     project: u64,
     path: PathBuf,
@@ -161,6 +161,8 @@ struct Crashed {
     spec: PanelSpec,
     /// The remote session the terminal ran in, and where.
     remote: Option<(Environment, String)>,
+    /// The app stopped the agent itself, see [`TerminalPanel::relaunch`].
+    relaunch: bool,
 }
 
 /// Panel id no panel has. The only pane of a worktree without panels shows it.
@@ -4116,6 +4118,29 @@ impl Workspace {
         }
     }
 
+    /// Stops every idle agent `name`, such as `claude`, in the terminals of
+    /// all worktrees and starts it again on its session, so it runs with the
+    /// installed version and current settings. A notice says how many.
+    pub fn relaunch_idle_agents(&self, name: &str) {
+        let terminals: Vec<Rc<TerminalPanel>> = (self.0.borrow().live.values())
+            .flat_map(|worktrees| worktrees.values())
+            .flat_map(|live| &live.panels)
+            .filter_map(|(_, panel)| match panel {
+                LivePanel::Terminal(terminal) => Some(terminal.clone()),
+                _ => None,
+            })
+            .collect();
+        let (mut relaunched, mut left) = (0, 0);
+        for terminal in terminals {
+            match terminal.relaunch(name) {
+                Some(true) => relaunched += 1,
+                Some(false) => left += 1,
+                None => {}
+            }
+        }
+        self.notify((self.tr().claudes_relaunched)(relaunched, left));
+    }
+
     /// Saves the layout when an agent session started or ended in a
     /// terminal, so the next start resumes the agents that were open, and
     /// keeps every session with an id and its title in its worktree, so the
@@ -4929,10 +4954,12 @@ impl Workspace {
                             continue;
                         };
                         exited.push((*id, code));
-                        if code != Some(0) && terminal.started.elapsed() < FAILED_START {
+                        let relaunch = terminal.relaunching.get();
+                        if !relaunch && code != Some(0) && terminal.started.elapsed() < FAILED_START
+                        {
                             let output = terminal.last_line().unwrap_or_default();
                             failed.push((inner.tr.terminal_failed_start)(code, &output));
-                        } else if terminal.crashed_agent(code) {
+                        } else if relaunch || terminal.crashed_agent(code) {
                             crashed.push(Crashed {
                                 project: *project,
                                 path: path.clone(),
@@ -4941,6 +4968,7 @@ impl Workspace {
                                 spec: panel.spec(),
                                 remote: (terminal.remote_env.clone())
                                     .zip(terminal.remote_session.clone()),
+                                relaunch,
                             });
                         }
                     }
@@ -6054,7 +6082,7 @@ impl Inner {
     /// Starts the terminal of an agent that crashed again in its pane, on
     /// the agent's session; [`Self::open_panel`] tells the agent to go on
     /// when it was in the middle of a turn. A terminal that fails to start
-    /// closes.
+    /// closes. An agent the app stopped to relaunch starts again the same way.
     fn restart_crashed(&mut self, crashed: Crashed) {
         let Crashed {
             project,
@@ -6063,6 +6091,7 @@ impl Inner {
             code,
             mut spec,
             remote,
+            relaunch,
         } = crashed;
         // The remote session ended with the agent, or only its client did:
         // end it, so the agent never runs twice, and start a new one.
@@ -6100,6 +6129,9 @@ impl Inner {
             terminal.restarted.set(true);
         }
         live.replace_panel(id, new, panel);
+        if relaunch {
+            return;
+        }
         let text = (self.tr.agent_restarted)(&agent, code);
         self.push_warning("terminal", text);
     }
@@ -6399,6 +6431,10 @@ impl Inner {
                                 panel.freezable = command.is_none()
                                     && matches!(env, crate::runtime::TermEnv::Ready(env)
                                         if env.base().is_local());
+                                if let crate::runtime::TermEnv::Ready(env) = env {
+                                    panel.restartable = !matches!(env, Environment::Container(_));
+                                    panel.session_env = Some((env.clone(), vars.to_vec()));
+                                }
                                 panel.thaw_signal = Some(self.thaw_signal.clone());
                                 panel.wake = Some(panel_wake);
                                 panel.remote_env = remote_env;

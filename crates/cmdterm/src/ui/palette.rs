@@ -525,6 +525,8 @@ pub enum Action {
     /// Opens a global session on a machine and starts every agent set up
     /// there, so the user can log in to each.
     LoginAgentsOn(LoginTarget),
+    /// Starts every idle Claude Code session again, in all worktrees.
+    RelaunchClaudes,
     Files,
     Explore,
     Review,
@@ -829,6 +831,7 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
     out.push(plain(tr.new_agent, Action::NewAgent));
     out.extend(start_agents);
     out.push(plain(tr.login_agents_ask, Action::LoginAgents));
+    out.push(plain(tr.relaunch_claudes, Action::RelaunchClaudes));
     group(&mut out, agents, Group::Agents);
     let panels = out.len();
     out.push(plain(tr.new_shell, Action::NewShell));
@@ -1784,6 +1787,9 @@ impl Workspace {
             Action::NewAgent => self.open_default_agent(),
             Action::LoginAgents => self.open_login_list(),
             Action::LoginAgentsOn(target) => self.login_agents_on(&target),
+            Action::RelaunchClaudes => {
+                self.relaunch_idle_agents(Agent::ClaudeCode.session_name());
+            }
             Action::Files if new_panel => self.open(crate::state::PanelSpec::Files { file: None }),
             Action::Files => self.open_files(),
             Action::Explore => self.open_explore(false),
