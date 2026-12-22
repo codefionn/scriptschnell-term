@@ -5756,6 +5756,53 @@ fn a_first_prompt_is_typed_once_the_agent_is_ready() {
     );
 }
 
+/// A resumed agent that named its session before the app started to wait for
+/// that still gets its prompt, and so does a new one.
+#[test]
+#[cfg(unix)]
+fn an_agent_that_named_its_session_early_still_gets_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let agent = repo.join("bin/claude");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    // Draws its screen well after the name, and after the app waits.
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\n\
+         printf '\\033]1337;SetUserVar=cmdterm_session=%s\\007' \"$(printf claude:abc-1 | base64)\"\n\
+         sleep 2; echo ready\n\
+         read line; echo \"got:$line\"\n\
+         sleep 30\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&agent).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&agent, permissions).unwrap();
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    crate::fit_grid(&ws, VIEWPORT);
+    let open = || {
+        let argv = vec![agent.to_str().unwrap().into()];
+        let terminal = ws
+            .open_terminal_once(argv, Vec::new(), "Claude".into())
+            .unwrap();
+        wait_until(|| !terminal.session.agent_session().is_empty());
+        terminal
+    };
+    let resumed = open();
+    crate::agents::resume_in(resumed.session.input(), "claude", None, true, None);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    wait_for_text(&ws, &mut app, "got:This session stopped");
+    let started = open();
+    crate::agents::paste_when_ready(
+        started.session.input(),
+        crate::agents::Agent::ClaudeCode,
+        "fix the login form".into(),
+    );
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    wait_for_text(&ws, &mut app, "got:fix the login form");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn agents_run_directly_get_bash_as_their_shell() {
@@ -5800,8 +5847,9 @@ fn a_crashed_agent_restarts_in_its_pane_and_continues() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
     // The first run names its session, works, and crashes after the time
-    // a failed start takes. The resumed run echoes what it reads and
-    // crashes on `exit`.
+    // a failed start takes. The resumed run draws its screen a moment after
+    // its name, as the app waits up to 10 seconds for that before it types,
+    // echoes what it reads and crashes on `exit`.
     let agent = repo.join("bin/cmdterm-test-agent");
     std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
     std::fs::write(
@@ -5810,7 +5858,7 @@ fn a_crashed_agent_restarts_in_its_pane_and_continues() {
          printf '\\033]1337;SetUserVar=cmdterm_session=%s\\007' \"$(printf test-agent:3f2a-11 | base64)\"\n\
          if [ \"$1\" = --resume ]; then\n\
            printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf done | base64)\"\n\
-           echo \"agent-up:$*:end\"\n\
+           sleep 0.3; echo \"agent-up:$*:end\"\n\
            while read line; do echo \"got:$line\"; [ \"$line\" = exit ] && exit 1; done\n\
          fi\n\
          printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf busy | base64)\"\n\
@@ -6012,11 +6060,14 @@ fn an_idle_agent_in_a_hidden_terminal_freezes_and_resumes_when_shown() {
 #[cfg(target_os = "linux")]
 #[test]
 fn idle_agents_relaunch_on_their_sessions() {
+    use crate::term::Attention;
     use crate::terminal_panel::Freeze;
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
     // Names its session, or the one it resumes, and ends it on SIGTERM as
-    // agents' hooks do. Only a new one reports a state, `$STATE`.
+    // agents' hooks do. Only a new one reports a state, `$STATE`. The
+    // screen comes a moment later, as an app that resumes the agent waits
+    // for it to change, 10 seconds when it no longer does.
     let agent = repo.join("bin/cmdterm-test-agent");
     std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
     std::fs::write(
@@ -6026,7 +6077,7 @@ fn idle_agents_relaunch_on_their_sessions() {
          trap 'sleep 1; var cmdterm_agent clear; var cmdterm_session \"\"; exit 143' TERM\n\
          var cmdterm_session test-agent:${2:-s-$$}\n\
          [ \"$1\" = --resume ] || var cmdterm_agent \"${1:-done}\"\n\
-         echo \"agent-up:$*:end\"\n\
+         sleep 0.3; echo \"agent-up:$*:end\"\n\
          while :; do read line && echo \"got:$line\"; done\n",
     )
     .unwrap();
@@ -6061,10 +6112,14 @@ fn idle_agents_relaunch_on_their_sessions() {
     ws.open_terminal(Some(vec![program.clone(), "busy".into()]), None);
     let working = ws.active_terminal().unwrap();
     named(&ws, &working);
+    // An agent reports its state after its session, and one that has not
+    // reported yet counts as idle.
+    wait_until(|| working.session.agent_state() == Attention::Busy);
     ws.open_terminal(Some(vec![program.clone()]), None);
     let drafting = ws.active_terminal().unwrap();
     named(&ws, &drafting);
-    wait_until(|| drafting.session.at_empty_prompt());
+    // A report after the input would end the draft.
+    wait_until(|| drafting.session.agent_state() == Attention::Done);
     drafting.session.note_input();
     ws.open_terminal(None, None);
     let shell = ws.active_terminal().unwrap();
@@ -6079,7 +6134,10 @@ fn idle_agents_relaunch_on_their_sessions() {
     ws.open_terminal(Some(vec![program]), None);
     let direct = ws.active_terminal().unwrap();
     let session = named(&ws, &direct);
-    wait_until(|| shell.session.at_empty_prompt() && direct.session.at_empty_prompt());
+    wait_until(|| {
+        shell.session.agent_state() == Attention::Done
+            && direct.session.agent_state() == Attention::Done
+    });
     let panels = panel_ids(&ws).len();
 
     ws.relaunch_idle_agents("another-agent");

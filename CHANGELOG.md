@@ -183,6 +183,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Agents that name their session right after they start get the prompt the app types for
+  them. On a busy machine the app could miss the name, so an agent resumed in the middle
+  of a turn was never told to go on, and a new one never got its first prompt.
 - The first commands on a remote machine no longer hang for up to 40 seconds when several
   start at once, as they do when the app starts with projects there.
 - Antigravity CLI in a bubblewrap sandbox remembers the folders you trust. It saves

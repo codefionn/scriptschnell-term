@@ -3675,10 +3675,15 @@ pub fn resume_in(
 ) {
     let at_start = names_session_at_start(agent);
     use std::time::Duration;
+    // An agent that is the terminal's program already runs and may have
+    // named its session by now, which counts. In a shell it starts below.
+    let seen = match line {
+        Some(_) => input.agent_session_revision(),
+        None => 0,
+    };
     let _ = std::thread::Builder::new()
         .name("cmdterm-agent-resume".into())
         .spawn(move || {
-            let seen = input.agent_session_revision();
             let gone = check.as_ref().filter(|check| check.gone());
             let line = match gone {
                 Some(check) => line.map(|_| check.fresh_line()),
@@ -3709,7 +3714,8 @@ pub fn resume_in(
 /// agent that never gets ready, or ends, gets nothing.
 pub fn paste_when_ready(input: crate::term::SessionInput, agent: Agent, prompt: String) {
     use std::time::Duration;
-    let seen = input.agent_session_revision();
+    // The agent already runs, and a session it named by now counts.
+    let seen = 0;
     let at_start = names_session_at_start(agent.session_name());
     let _ = std::thread::Builder::new()
         .name("cmdterm-agent-prompt".into())
