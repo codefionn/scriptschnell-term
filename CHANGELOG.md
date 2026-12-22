@@ -8,6 +8,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Record a scriptschnell-term window as a silent WebM video with
+  `schnellui-debug record demo.webm --duration 60s`. Use a build with
+  `--features debug-instrumentation` and install FFmpeg with VP9 support.
+
 - Compute environments: other machines agents may use, set up on the Remote machines
   page of the settings for every project (`compute` in `settings.json`) and on a
   project's page for that project (`compute` in `state.json`). Each has a name and a
