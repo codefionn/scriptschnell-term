@@ -10,6 +10,12 @@ sandboxes, with built-in coding agent integrations and Lua extensions.
 Built on [SchnellUI](https://github.com/codefionn/schnellui), `cmdterm-vt`,
 [Oximond](https://github.com/codefionn/oximond) (Lua) and optional Servo browser panels.
 
+[▶ Watch on YouTube (1:09) · Build a Go and HTMX todo app with Claude Code][todo-demo]
+
+[<img src="docs/todo-demo.png" width="480" alt="Watch the demo of the finished todo app in the scriptschnell-term debug browser">][todo-demo]
+
+[todo-demo]: https://youtu.be/39qZOCYfUmU
+
 ## Run it
 
 ```sh
