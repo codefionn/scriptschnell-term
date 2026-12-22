@@ -36,13 +36,29 @@ ML-DSA-65 identities, X25519 + ML-KEM-768 key exchange).
 
 - **Persistent sessions**: terminals on a remote machine or VM keep running across
   network drops and app restarts, and reattach automatically when you reopen the app.
-- **Managing keys**: **Settings > Remote machines** copies your public key line, enables
-  or disables serving this machine (`remote.serve`, `remote.listen`, default
-  `0.0.0.0:7722`), lists authorized client keys with per-key **Shell** and **Projects**
-  permissions, and adds trusted servers after showing their key fingerprint to verify.
-- **Fused projects**: toggle the switch next to a trusted remote machine on **Settings >
-  Remote machines** (`remote.fused`) to display that machine's shared projects directly
-  in your local sidebar.
+- **Your machines**: **Settings > Remote machines** lists the machines this one knows
+  by name (`remote/machines.json`): your other computers, servers you have an account
+  on, and SSH hosts. The Open project prompt offers only these. Each row opens a
+  project or a session there, removes the machine, and has a switch that shows its
+  projects in your sidebar.
+- **Pairing**: under **Let another device join**, **Show a pairing code** turns serving
+  on if needed and shows a 12-character code that works once, for 10 minutes. On the
+  other device, type this machine's address and the code under **Add a machine**, then
+  pick **Pair my computer** (it is yours: both trust each other and may open terminals
+  on each other) or **Join server** (a server shared with others: you get your account
+  there, it gets no access back). A server may offer **Log in with single sign-on**
+  instead of a code. **Add an SSH host** adds an SSH destination, with the hosts of
+  `~/.ssh/config` offered as suggestions.
+- **Projects follow you**: a project you open on another machine is listed there, so
+  your other devices show it too, on a server under the account you joined with. Its
+  settings live with it: where its worktrees run, the review base, Jujutsu, and the
+  folders and nested containers of its sandboxes. What agents may do without asking,
+  compute environments and variables stay on each device.
+- **Managing keys**: the same page turns serving this machine on and off
+  (`remote.serve`, `remote.listen`, default `0.0.0.0:7722`). Under **Show advanced**
+  it copies your public key line, lists machines trusted by key only, trusts a server
+  by its key fingerprint without a code, and lists authorized client keys with per-key
+  **Shell** and **Projects** permissions.
 - **Sandboxes and secrets**: the server runs the filtering proxy of sandboxes there and
   keeps real logins and secrets in its vault, so sandboxes only see fakes. The Project
   page of a remote project sets its secrets (they can be replaced or deleted, never read

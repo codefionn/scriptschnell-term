@@ -43,6 +43,11 @@ pub struct MachineFiles {
     pub missing_tools: Vec<String>,
     /// pasta is installed, so VMs get a network without root.
     pub user_network: bool,
+    /// `remote/machines.json`: the machines this one knows by name.
+    pub book: cmdterm_remote::book::Book,
+    /// The `Host` entries of `~/.ssh/config`, offered on the Remote
+    /// machines page as SSH hosts to add. Empty in tests.
+    pub ssh_hosts: Vec<String>,
 }
 
 /// A field of the Firecracker form.
@@ -499,8 +504,10 @@ pub struct MachinesUi {
     pub waiting_checked: Option<std::time::Instant>,
     /// What the last check of each trusted machine found, by address.
     pub reach: Shared<BTreeMap<String, Reach>>,
-    /// The addresses of the trusted machines, for the palette.
+    /// The addresses of the trusted machines, as locations carry them.
     pub known: Vec<String>,
+    /// The names of the machines of the book, for the palette.
+    pub offered: Vec<String>,
     /// Whether `known` was read since the app started.
     pub known_loaded: bool,
     /// The machine whose Forget, or the allowed key (`key:` and its
@@ -528,6 +535,8 @@ pub struct MachinesUi {
     armed_at: Option<std::time::Instant>,
     /// Kept open so the copied key stays on the clipboard.
     pub(crate) clipboard: schnellui::platform::SystemClipboard,
+    /// Pairing, single sign-on and the book on the Remote machines page.
+    pub pairing: crate::pairing::PairingUi,
 }
 
 /// This machine serving others from inside the app.
@@ -536,6 +545,8 @@ pub struct Serving {
     pub bound: SocketAddr,
     /// The address asked for, to bind again after a config change.
     pub address: String,
+    /// What paired devices ask of this desktop's project list.
+    pub projects: Arc<crate::served::ServedProjects>,
 }
 
 fn read_files(paths: &Paths, engine: Option<&str>) -> MachineFiles {
@@ -577,7 +588,53 @@ fn read_files(paths: &Paths, engine: Option<&str>) -> MachineFiles {
         config_error,
         vms,
         kvm,
+        book: cmdterm_remote::book::Book::load(&paths.book()),
+        ssh_hosts: user_ssh_hosts(),
     }
+}
+
+/// The addresses this machine has a trusted key for: those of
+/// `known_hosts` and the machines of the book by their names, written the
+/// way locations carry them (`laptop:7722`).
+fn trusted_addresses(paths: &Paths) -> Vec<String> {
+    let mut list: Vec<String> = keys::known_hosts_list(&paths.known_hosts())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(address, _)| address)
+        .collect();
+    let book = cmdterm_remote::book::Book::load(&paths.book());
+    for machine in &book.machines {
+        if machine.kind != cmdterm_remote::book::Kind::Ssh {
+            let address = cmdterm_env::RemoteTarget::new(&machine.name).address;
+            if !list.contains(&address) {
+                list.push(address);
+            }
+        }
+    }
+    list
+}
+
+/// The machines the palette and the clone dialog offer: those of the Remote
+/// machines page, by name.
+fn offered_machines(paths: &Paths) -> Vec<String> {
+    (cmdterm_remote::book::Book::load(&paths.book()).machines)
+        .into_iter()
+        .filter(|m| m.kind != cmdterm_remote::book::Kind::Ssh)
+        .map(|m| m.name)
+        .collect()
+}
+
+/// The hosts `~/.ssh/config` names. None in tests, which must not read the
+/// user's files.
+fn user_ssh_hosts() -> Vec<String> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    home.map(|home| std::path::PathBuf::from(home).join(".ssh").join("config"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|config| ssh_config_hosts(&config))
+        .unwrap_or_default()
 }
 
 /// The Firecracker form filled from `server.json`, or with defaults that
@@ -631,7 +688,7 @@ fn vm_names(paths: &Paths) -> Vec<String> {
 
 /// The hosts an `ssh_config` names in its `Host` lines, without the
 /// patterns, which name no one host.
-fn ssh_config_hosts(config: &str) -> Vec<String> {
+pub(crate) fn ssh_config_hosts(config: &str) -> Vec<String> {
     let mut hosts = Vec::new();
     for line in config.lines() {
         let line = line.trim();
@@ -778,11 +835,8 @@ impl Workspace {
         if ui.form.vm.is_empty() {
             ui.form.vm = vm_form(&paths, &files.config);
         }
-        ui.known = files
-            .known_hosts
-            .iter()
-            .map(|(address, _)| address.clone())
-            .collect();
+        ui.known = trusted_addresses(&paths);
+        ui.offered = offered_machines(&paths);
         ui.known_loaded = true;
         ui.files = files;
         inner.dirty.settings = true;
@@ -877,13 +931,28 @@ impl Workspace {
     /// Returns the bound address and the host key fingerprint.
     pub fn serve(&self, address: &str) -> std::io::Result<(SocketAddr, String)> {
         self.stop_serving();
-        let server = Server::new(self.remote_paths())?;
+        let paths = self.remote_paths();
+        let server = Server::new(paths.clone())?;
+        // The app serves a desktop: one person, whose paired devices see
+        // and add its projects.
+        server.set_personal(true);
+        let projects = crate::served::ServedProjects::new(paths.app_state(), self.redraw_handle());
+        server.set_project_host(Arc::new(crate::served::AppProjects(projects.clone())));
+        let hook = projects.clone();
+        server.set_on_change(Arc::new(move |change| hook.changed(change)));
         let bound = server.spawn(address)?;
+        let vpn: Vec<std::net::IpAddr> =
+            (self.borrow().settings_ui.machines.vpn.get().networks.iter())
+                .filter_map(|network| network.this.as_ref())
+                .flat_map(|this| this.ips.iter().copied())
+                .collect();
+        server.set_advertise(crate::served::reachable_addresses(bound, &vpn));
         let fingerprint = server.public_key().fingerprint();
         self.borrow_mut().serving = Some(Serving {
             server,
             bound,
             address: address.to_owned(),
+            projects,
         });
         Ok((bound, fingerprint))
     }
@@ -1080,6 +1149,7 @@ impl Workspace {
             let paths = self.remote_paths();
             match keys::trust_host(&paths.known_hosts(), &address, &key) {
                 Ok(()) => {
+                    self.book_trusted(&address, &key);
                     slot.set(Probe::Idle);
                     self.borrow_mut().settings_ui.machines.form.address.clear();
                     self.toast_done((self.tr().toast_trusted)(&address));
@@ -1274,11 +1344,7 @@ impl Workspace {
     /// when the page opens.
     pub fn check_machines(&self) {
         let paths = self.remote_paths();
-        let hosts: Vec<String> = keys::known_hosts_list(&paths.known_hosts())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(address, _)| address)
-            .collect();
+        let hosts = trusted_addresses(&paths);
         let slot = self.borrow().settings_ui.machines.reach.clone();
         // Forgotten machines go.
         slot.update(|reach| reach.retain(|address, _| hosts.contains(address)));
@@ -1480,13 +1546,10 @@ impl Workspace {
     /// Cold: once per opening of the palette.
     pub fn load_known_machines(&self) {
         let paths = self.remote_paths();
-        let known = keys::known_hosts_list(&paths.known_hosts())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(address, _)| address)
-            .collect();
+        let (known, offered) = (trusted_addresses(&paths), offered_machines(&paths));
         let mut inner = self.borrow_mut();
         inner.settings_ui.machines.known = known;
+        inner.settings_ui.machines.offered = offered;
         inner.settings_ui.machines.known_loaded = true;
     }
 
@@ -1554,7 +1617,6 @@ impl Workspace {
     pub fn clone_targets(&self) -> Vec<CloneTarget> {
         let paths = self.remote_paths();
         let vms = vm_names(&paths);
-        let hosts = keys::known_hosts_list(&paths.known_hosts()).unwrap_or_default();
         let mut targets = vec![
             CloneTarget::Here {
                 devcontainer: false,
@@ -1562,7 +1624,7 @@ impl Workspace {
             CloneTarget::Here { devcontainer: true },
         ];
         targets.extend(vms.into_iter().map(CloneTarget::Vm));
-        for (address, _) in hosts {
+        for address in offered_machines(&paths) {
             targets.push(CloneTarget::Machine {
                 address: address.clone(),
                 devcontainer: false,
@@ -1577,35 +1639,22 @@ impl Workspace {
     }
 
     /// Where the palette's environment dropdown can open a project or a
-    /// session: this machine, its VMs, the remote machines it trusts and
-    /// the SSH hosts of projects and of `~/.ssh/config`. Cold: once per
-    /// opening of a folder input.
+    /// session: this machine, its VMs, and the machines configured on the
+    /// Remote machines page (desktops, servers and SSH hosts of the book).
+    /// Cold: once per opening of a folder input.
     pub fn env_choices(&self) -> Vec<EnvChoice> {
         let paths = self.remote_paths();
         let mut choices = vec![EnvChoice::Here];
         choices.extend(vm_names(&paths).into_iter().map(EnvChoice::Vm));
-        choices.extend(
-            (keys::known_hosts_list(&paths.known_hosts()).unwrap_or_default())
-                .into_iter()
-                .map(|(address, _)| EnvChoice::Machine(address)),
-        );
-        let mut hosts: Vec<String> = (self.borrow().state.projects.iter())
-            .filter_map(|project| match &project.env {
-                cmdterm_env::Environment::Ssh(target) if target.port.is_none() => {
-                    Some(target.destination.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        if !cfg!(test)
-            && let Some(home) = std::env::var_os("HOME")
-            && let Ok(config) =
-                std::fs::read_to_string(std::path::Path::new(&home).join(".ssh").join("config"))
-        {
-            hosts.extend(ssh_config_hosts(&config));
-        }
-        for host in hosts {
-            let choice = EnvChoice::Ssh(host);
+        let book = cmdterm_remote::book::Book::load(&paths.book());
+        for machine in &book.machines {
+            let choice = match machine.kind {
+                cmdterm_remote::book::Kind::Ssh => match machine.addresses.first() {
+                    Some(destination) => EnvChoice::Ssh(destination.clone()),
+                    None => continue,
+                },
+                _ => EnvChoice::Machine(machine.name.clone()),
+            };
             if !choices.contains(&choice) {
                 choices.push(choice);
             }
@@ -1711,6 +1760,7 @@ impl Workspace {
             storage: false,
             host: vm_only.then_some(false),
             projects: None,
+            guest: false,
         };
         let line = options.prefix(&line);
         match keys::authorize(&self.remote_paths().authorized_keys(), &line) {
@@ -3025,7 +3075,8 @@ mod tests {
             keys::KeyOptions {
                 storage: false,
                 host: Some(true),
-                projects: Some(true)
+                projects: Some(true),
+                guest: false,
             },
             "projects bring host access along"
         );

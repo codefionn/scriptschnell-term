@@ -175,6 +175,47 @@ pub struct Project {
     /// machine stops listing it or the machine is no longer fused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fused: bool,
+    /// The settings its remote machine and this one last agreed on, to tell
+    /// which side changed since. See `crate::fusion`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_config: Option<cmdterm_remote::projects::ProjectConfig>,
+}
+
+impl Project {
+    /// The settings of this project that follow it to the owner's devices.
+    pub fn config(&self) -> cmdterm_remote::projects::ProjectConfig {
+        cmdterm_remote::projects::ProjectConfig {
+            runtime: self.runtime.map(|runtime| {
+                match runtime {
+                    Runtime::Host => "host",
+                    Runtime::Devcontainer => "devcontainer",
+                    Runtime::Sandbox => "sandbox",
+                }
+                .to_owned()
+            }),
+            jj: self.jj,
+            base: self.base.clone(),
+            writable: self.sandbox.writable.clone(),
+            readable: self.sandbox.readable.clone(),
+            nested: (!self.sandbox.nested).then_some(false),
+        }
+    }
+
+    /// Takes over `config`. The worktrees it knows keep their runtime, so no
+    /// running terminal restarts because of another device.
+    pub fn set_config(&mut self, config: &cmdterm_remote::projects::ProjectConfig) {
+        self.runtime = match config.runtime.as_deref() {
+            Some("host") => Some(Runtime::Host),
+            Some("devcontainer") => Some(Runtime::Devcontainer),
+            Some("sandbox") => Some(Runtime::Sandbox),
+            _ => None,
+        };
+        self.jj = config.jj;
+        self.base.clone_from(&config.base);
+        self.sandbox.writable.clone_from(&config.writable);
+        self.sandbox.readable.clone_from(&config.readable);
+        self.sandbox.nested = config.nested.unwrap_or(true);
+    }
 }
 
 /// Another machine or environment agents may run commands in and copy
@@ -902,6 +943,7 @@ impl AppState {
             env_vars: Vec::new(),
             compute: Vec::new(),
             fused: false,
+            shared_config: None,
         });
         id
     }

@@ -76,6 +76,87 @@ An unknown option, or two that contradict each other like `host,vm-only`,
 rejects the key instead of being ignored. The server reads the file on every
 login.
 
+## Pairing, accounts and the machine book
+
+Copying 3 KB key lines between machines is the old way and still works. The
+usual way now is a pairing code.
+
+A machine that serves shows a code: the app's Remote machines page has "Show
+a pairing code", and on a server `scriptschnell-term-remote invite --account ID`
+(or `--new NAME` for a new account) prints one. The other machine types it
+with the server's address: Add a machine in the app, or
+`scriptschnell-term-remote pair HOST CODE`. A code looks like `AB-CDEFG-HJKMN`,
+works once, lasts ten minutes and allows five wrong guesses.
+
+While a code waits (or single sign-on is on), the server lets keys it does
+not know log in as guests. A guest may open `cmdterm-remote:pair` and
+`cmdterm-remote:login` and nothing else. Pairing runs SPAKE2 over the code
+inside the encrypted connection (`src/pairing.rs`, `src/enroll.rs`). Both
+sides' key fingerprints go into the exchange, so a party in the middle with
+a key of its own cannot finish it, and the client trusts the server's key
+without anyone comparing fingerprints. Each exchange allows one guess at the
+code, and the server counts it before it answers.
+
+Who a key belongs to is in `accounts.json` (`src/accounts.rs`), beside
+`known_hosts`. A desktop that serves from the app belongs to one person, so
+it has one account, `owner`, and every machine paired with it is theirs:
+the desktop lists a paired desktop in its own book and lets it in, so trust
+goes both ways after one code. A dedicated server is for several people,
+each with an account. The devices of one account share what the server keeps
+for them: sessions, vault entries, sandboxes and projects. So a second laptop
+of the same person sees the same projects and can attach to the same
+terminals. Accounts are listed with `scriptschnell-term-remote accounts`. A
+device of an account can make a code for another device of the same account
+(`cmdterm-remote:account invite`).
+
+`machines.json` is the machine book (`src/book.rs`): the machines this one
+knows by name, with their kind (desktop, server or SSH host), key and
+addresses. A location names the machine, `cmdterm://desk/~/src`, and the
+client tries its addresses in order and accepts only its key there, so a
+laptop reaches the desk on the LAN at home and over the VPN on the road.
+`scriptschnell-term-remote machines` lists the book. The book also names the
+person and this machine, which pairing tells the other side.
+
+Whether the other machine is your own computer is your decision, not its
+claim: `pair --own` (Pair my computer in the app) lets it connect back with
+full access, and without it (Join server) it gets none. `forget NAME` removes
+a machine. Your other desktops drop a removed desktop when they next compare
+books, so one that is lost is locked out everywhere.
+
+Accounts keep people's projects, sessions and secrets apart in the protocol,
+but host access is not split: every account that may use the host runs as the
+server's one Unix user and can read the others' files, `vault.key` and
+`accounts.json` from a shell. For people who do not trust each other set
+`"offer_host": false` and give them VMs, or run one server per person, as the
+Kubernetes operator does.
+
+### Single sign-on
+
+A server for several people can log people in with OpenID Connect's device
+flow (`src/oidc.rs`) instead of codes:
+
+```json
+{
+  "login": {
+    "oidc": { "issuer": "https://id.example.com", "client_id": "cmdterm" },
+    "signup": true,
+    "allowed_domains": ["example.com"]
+  }
+}
+```
+
+`scriptschnell-term-remote login HOST`, or Log in with single sign-on in the
+app, asks the server, which starts the flow at the provider and passes on
+where to log in. Once the person logged in there, the server finds the
+account of the issuer and subject and adds the device's key to it. With
+`signup` an unknown identity gets a new account when its verified email is in
+`allowed_domains` or `allowed_emails`. The domain `*` lets in everyone the
+provider knows, which suits only a provider of your own. Without `signup`
+only identities an account already has log in. The server's key must be
+trusted before logging in (compare its fingerprint), as single sign-on does
+not prove it. `client_secret` is optional. The provider must offer the
+device authorization endpoint.
+
 ## Cryptography
 
 Each side has a hybrid identity: Ed25519 plus ML-DSA-65 (FIPS 204). A
@@ -427,6 +508,25 @@ would trust with the vault; a vault on another server keeps its values out of re
 of the host's terminals.
 
 ## Shared projects
+
+Without arguments, `cmdterm-remote:projects` lists the account's projects:
+those its devices added on this server (`remote-projects.json` in the
+state directory), and on a desktop the app's own. `add NAME ROOT VCS` adds
+one (ROOT must be a folder there; `~/` is the home), and `remove ROOT`
+takes one away. On a desktop serving from the app the change goes to the
+app, whose sidebar shows it too. The app adds every project it opens on a
+machine of its book this way, so the person's other devices list it.
+
+Each project carries its settings as `config`: `runtime`, `jj`, `base`, the
+sandbox's `writable` and `readable` folders, and `nested`, named as in
+`state.json`. `configure ROOT JSON` replaces them. On a desktop they are the
+project's own settings in the app. The app sends a change when it is made and takes
+over the changes of other devices with the next answer. When both sides changed
+while apart, the machine's win. What agents may do without asking, compute
+environments and variables stay on the device, because a server must not decide those
+for the people who connect to it.
+
+Keys without an account see what they saw before accounts:
 
 A channel whose program is `cmdterm-remote:projects` runs nothing. The server
 answers it with the repositories in the scriptschnell-term `state.json` of its

@@ -19,7 +19,7 @@ with the same file names. Use it for a scratch configuration.
 | --- | --- | --- |
 | Configuration: `settings.json` | Preferences, described below | Settings overlay (Ctrl+,), or you |
 | Configuration: `extensions/` | Your own Lua extensions | You |
-| Configuration: `remote/` | Keys, trusted and allowed machines, `server.json` for VMs | Settings pages Remote machines and Virtual machines |
+| Configuration: `remote/` | Keys, trusted and allowed machines, the machine book `machines.json`, accounts `accounts.json`, pairing codes `pairing.json`, `server.json` for VMs and logins | Settings pages Remote machines and Virtual machines |
 | Data: `CONFIGURATION.md` | This file | The app, on every start |
 | Data: `extensions/` | The shipped extensions, `README.md` (the extension reference) and `types/` | The app, on every start |
 | Data: `remote/` | VM images and disks | Settings page Virtual machines |

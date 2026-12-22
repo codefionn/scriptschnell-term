@@ -6061,6 +6061,7 @@ mod tests {
         )
         .unwrap();
         ws.open_settings();
+        ws.toggle_remote_advanced();
         let viewport = Size {
             width: 1100.0,
             height: 700.0,

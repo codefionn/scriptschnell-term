@@ -1118,8 +1118,6 @@ pub struct Strings {
     pub serve_machine: &'static str,
     /// Heading of the switches that say what connecting machines get.
     pub when_machines_connect: &'static str,
-    /// The steps that pair two machines, at the top of Remote machines.
-    pub pairing_steps: &'static str,
     pub serve_on: fn(&str) -> String,
     pub serving_on: fn(&str) -> String,
     /// A listen address on every interface, by its port.
@@ -1162,7 +1160,6 @@ pub struct Strings {
     pub key_defaults_named: fn(&str) -> String,
     /// Subtitle marker of a key with settings of its own.
     pub key_own_settings: &'static str,
-    pub known_machines: &'static str,
     pub no_known_machines: &'static str,
     pub keys_on_machines: &'static str,
     pub forward_signing: &'static str,
@@ -1196,6 +1193,68 @@ pub struct Strings {
     pub key_changed: fn(&str) -> String,
     pub connect_failed: fn(&str) -> String,
     pub remote_note: &'static str,
+    /// The Remote machines page: who you are, your machines, pairing and
+    /// single sign-on, letting another device join, see `crate::pairing`.
+    pub you_title: &'static str,
+    pub you_note: &'static str,
+    pub owner_name: &'static str,
+    pub this_machine_name: &'static str,
+    pub name_invalid: &'static str,
+    pub your_machines: &'static str,
+    pub your_machines_note: &'static str,
+    pub no_machines: &'static str,
+    pub kind_desktop: &'static str,
+    pub kind_server: &'static str,
+    pub kind_server_account: fn(&str) -> String,
+    pub kind_ssh: &'static str,
+    pub machine_removed: fn(&str) -> String,
+    pub remove_machine_note: fn(&str) -> String,
+    pub remove_desktop_note: fn(&str) -> String,
+    pub add_a_machine: &'static str,
+    pub add_machine_note: &'static str,
+    pub pairing_code: &'static str,
+    pub pair_own: &'static str,
+    pub join_server: &'static str,
+    pub pair_kinds_note: &'static str,
+    pub pair_needs_address: &'static str,
+    pub pair_needs_code: &'static str,
+    pub pairing_with: fn(&str) -> String,
+    pub paired_with: fn(&str) -> String,
+    pub pair_failed: fn(&str) -> String,
+    pub sso_note: &'static str,
+    pub sso_login: &'static str,
+    pub sso_asking: fn(&str) -> String,
+    pub trust_and_login: &'static str,
+    pub trust_and_login_named: fn(&str) -> String,
+    pub sso_prompt: fn(&str, &str) -> String,
+    pub copy_code: &'static str,
+    pub code_copied: &'static str,
+    pub cancel_login: &'static str,
+    pub sso_not_offered: fn(&str) -> String,
+    pub logged_in: fn(&str, &str) -> String,
+    pub login_failed: fn(&str) -> String,
+    pub add_ssh_title: &'static str,
+    pub ssh_destination: &'static str,
+    pub add_ssh: &'static str,
+    pub ssh_from_config: &'static str,
+    pub add_ssh_named: fn(&str) -> String,
+    pub ssh_invalid: fn(&str) -> String,
+    pub ssh_added: fn(&str) -> String,
+    pub join_title: &'static str,
+    pub join_note: &'static str,
+    pub show_code: &'static str,
+    pub code_named: fn(&str) -> String,
+    pub code_note: &'static str,
+    pub code_addresses: fn(&str) -> String,
+    pub cancel_code: &'static str,
+    pub code_failed: fn(&str) -> String,
+    pub advanced_title: &'static str,
+    pub show_advanced: &'static str,
+    pub hide_advanced: &'static str,
+    pub trusted_by_key: &'static str,
+    pub trusted_by_key_note: &'static str,
+    pub trust_by_key: &'static str,
+    pub trust_by_key_note: &'static str,
     /// Why a remote machine refused or failed a connection, in words, from
     /// [`crate::machines::Trouble`].
     pub remote_untrusted: fn(&str) -> String,
@@ -1247,8 +1306,6 @@ pub struct Strings {
     pub reason_dropped: &'static str,
     pub remote_busy: fn(&str) -> String,
     pub machine_busy: &'static str,
-    /// Under "Machines you connect to": setting up a machine without the app.
-    pub headless_hint: &'static str,
     /// The first line of a remote sandbox's log while its server is asked.
     pub sandbox_asking_proxy: fn(&str) -> String,
     /// Accessible names of the tab strip and the rail's Projects and Agents tabs.
@@ -1750,7 +1807,7 @@ fn keywords_en(section: SettingsSection) -> &'static str {
             "Agent integrations, Update hooks, Control socket, CPU | claude codex gemini antigravity agy install processor cores nice limit"
         }
         SettingsSection::Remote => {
-            "Key fingerprint, Let other machines connect, Keys allowed to connect, Machines you connect to, Compute environments | ssh server port pair compute exec windows powershell"
+            "You, Your machines, Add a machine, Pairing code, Log in with single sign-on, Add an SSH host, Let another device join, Key fingerprint, Let other machines connect, Keys allowed to connect, Compute environments | ssh server port pair pairing code single sign-on sso oidc login account owner device compute exec windows powershell"
         }
         SettingsSection::Vpn => "Tailscale, NetBird, Nebula | vpn peers network",
         SettingsSection::Vms => "Virtual machines, VM images | firecracker",
@@ -1800,7 +1857,7 @@ fn keywords_de(section: SettingsSection) -> &'static str {
             "Agenten-Integrationen, Hooks aktualisieren, Steuer-Socket, CPU | claude codex gemini antigravity agy installieren Prozessor Kerne nice Limit"
         }
         SettingsSection::Remote => {
-            "Schlüssel-Fingerabdruck, Andere Rechner verbinden lassen, Erlaubte Schlüssel, Rechner, mit denen du dich verbindest, Rechenumgebungen | ssh server port koppeln maschine compute rechnen windows powershell"
+            "Du, Deine Rechner, Rechner hinzufügen, Kopplungscode, Mit Single Sign-on anmelden, SSH-Host hinzufügen, Ein anderes Gerät beitreten lassen, Schlüssel-Fingerabdruck, Andere Rechner verbinden lassen, Erlaubte Schlüssel, Rechenumgebungen | ssh server port koppeln kopplungscode single sign-on sso oidc anmelden konto besitzer gerät maschine compute rechnen windows powershell"
         }
         SettingsSection::Vpn => "Tailscale, NetBird, Nebula | vpn peers netzwerk",
         SettingsSection::Vms => "Virtuelle Maschinen, VM-Images | firecracker",
@@ -2885,7 +2942,6 @@ pub static EN: Strings = Strings {
     key_copied: "public key copied",
     serve_machine: "Let other machines connect",
     when_machines_connect: "Access for connecting machines",
-    pairing_steps: "To pair two machines, copy your key and allow it on the other machine, then add that machine under \"Machines you connect to\". For access the other way, do the same there.",
     serve_on: |address| format!("When enabled, other machines can connect at {address}"),
     serving_on: |address| format!("Serving on {address}"),
     any_address: |port| format!("port {port} on all network interfaces"),
@@ -2918,7 +2974,6 @@ pub static EN: Strings = Strings {
     key_defaults: "Defaults",
     key_defaults_named: |name| format!("Use defaults for {name}"),
     key_own_settings: "Own settings",
-    known_machines: "Machines you connect to",
     no_known_machines: "No trusted machines yet",
     keys_on_machines: "Your keys on those machines",
     forward_signing: "Sign commits on this machine",
@@ -2955,6 +3010,74 @@ pub static EN: Strings = Strings {
     },
     connect_failed: |error| format!("Could not connect: {error}"),
     remote_note: "The other machine must allow your key, too.",
+    you_title: "You",
+    you_note: "Machines you pair are yours: they trust each other both ways and show each other's projects. A server for several people keeps an account for you instead, which you join with a pairing code or with single sign-on.",
+    owner_name: "Your name",
+    this_machine_name: "This machine's name",
+    name_invalid: "A name needs letters or digits",
+    your_machines: "Your machines",
+    your_machines_note: "Projects and sessions open on these machines. The Open project prompt offers only the machines listed here.",
+    no_machines: "No machines yet. Pair one under Add a machine.",
+    kind_desktop: "Desktop",
+    kind_server: "Server",
+    kind_server_account: |account| format!("Server, account {account}"),
+    kind_ssh: "SSH host",
+    machine_removed: |name| format!("Removed {name}"),
+    remove_machine_note: |name| {
+        format!("Click again to remove {name}. Adding it back takes a new pairing code.")
+    },
+    remove_desktop_note: |name| {
+        format!(
+            "Click again to remove {name}. It loses access to all of your computers, and they forget it too."
+        )
+    },
+    add_a_machine: "Add a machine",
+    add_machine_note: "Type the other machine's address and the code it shows under Let another device join. For a server, ask its admin for a code, or make one with scriptschnell-term-remote invite on a device that has an account there already.",
+    pairing_code: "Pairing code",
+    pair_own: "Pair my computer",
+    join_server: "Join server",
+    pair_kinds_note: "Pair my computer when the other machine is yours: each may then open terminals on the other. Join server for a server you share with others: you get your account there, and it gets no access to this machine.",
+    pair_needs_address: "Type the other machine's address first.",
+    pair_needs_code: "Type the pairing code the other machine shows.",
+    pairing_with: |address| format!("Pairing with {address}…"),
+    paired_with: |name| format!("Paired with {name}"),
+    pair_failed: |error| format!("Pairing failed: {error}"),
+    sso_note: "A server for several people may let you log in with your organization's account instead of a code.",
+    sso_login: "Log in with single sign-on",
+    sso_asking: |address| format!("Asking {address} for single sign-on…"),
+    trust_and_login: "Trust and log in",
+    trust_and_login_named: |address| format!("Trust {address} and log in"),
+    sso_prompt: |url, code| format!("Open {url} and enter {code}"),
+    copy_code: "Copy code",
+    code_copied: "Code copied",
+    cancel_login: "Cancel single sign-on",
+    sso_not_offered: |name| {
+        format!("{name} offers no single sign-on. Ask its admin for a pairing code.")
+    },
+    logged_in: |name, account| format!("Logged in to {name} as {account}"),
+    login_failed: |error| format!("Single sign-on failed: {error}"),
+    add_ssh_title: "Add an SSH host",
+    ssh_destination: "SSH destination, such as user@host",
+    add_ssh: "Add SSH host",
+    ssh_from_config: "From your ~/.ssh/config:",
+    add_ssh_named: |host| format!("Add SSH host {host}"),
+    ssh_invalid: |destination| format!("{destination} is not an SSH destination"),
+    ssh_added: |name| format!("Added {name}"),
+    join_title: "Let another device join",
+    join_note: "A pairing code lets one device in, once. This machine starts accepting connections for it if it does not yet.",
+    show_code: "Show a pairing code",
+    code_named: |code| format!("Pairing code {code}"),
+    code_note: "Type this code on the other device under Add a machine. It works once, for 10 minutes.",
+    code_addresses: |list| format!("Address to type there: {list}"),
+    cancel_code: "Cancel the pairing code",
+    code_failed: |error| format!("Could not make a pairing code: {error}"),
+    advanced_title: "Advanced",
+    show_advanced: "Show advanced",
+    hide_advanced: "Hide advanced",
+    trusted_by_key: "Machines trusted by key only",
+    trusted_by_key_note: "Added the old way: you compared their key here and allowed this machine's key there. Pairing does both in one step.",
+    trust_by_key: "Trust by key",
+    trust_by_key_note: "Trust by key fetches the key of the machine in the address field under Add a machine, to compare and trust it without a code. That machine must allow your key too.",
     remote_untrusted: |address| {
         format!("{address} is not trusted yet. Compare its key in Remote machines and trust it")
     },
@@ -2989,7 +3112,6 @@ pub static EN: Strings = Strings {
     waiting_hint: |input| format!("{input} opens once its machine lets you in. Click to try now."),
     waiting_remove: "Stop waiting",
     waiting_title: "Waiting for another machine",
-    headless_hint: "On a server without the app, run scriptschnell-term-remote serve, allow your copied key there with scriptschnell-term-remote authorize, then add the server here.",
     sandbox_asking_proxy: |address| {
         format!("scriptschnell-term: asking {address} for this sandbox's proxy")
     },
@@ -4499,7 +4621,6 @@ pub static DE: Strings = Strings {
     key_copied: "Öffentlicher Schlüssel kopiert",
     serve_machine: "Andere Rechner verbinden lassen",
     when_machines_connect: "Zugriff verbundener Rechner",
-    pairing_steps: "Um zwei Rechner zu koppeln, kopiere deinen Schlüssel und lasse ihn auf dem anderen Rechner zu, dann füge den Rechner unter „Rechner, mit denen du dich verbindest“ hinzu. Für den Zugriff in die andere Richtung mach dort dasselbe.",
     serve_on: |address| format!("Wenn aktiv, erreichen andere Rechner diesen unter {address}"),
     serving_on: |address| format!("Bereit auf {address}"),
     any_address: |port| format!("Port {port} auf allen Netzwerkschnittstellen"),
@@ -4532,7 +4653,6 @@ pub static DE: Strings = Strings {
     key_defaults: "Standard",
     key_defaults_named: |name| format!("Standard für {name} nutzen"),
     key_own_settings: "Eigene Einstellungen",
-    known_machines: "Rechner, mit denen du dich verbindest",
     no_known_machines: "Noch keine vertrauten Rechner",
     keys_on_machines: "Deine Schlüssel auf diesen Rechnern",
     forward_signing: "Commits auf diesem Rechner signieren",
@@ -4569,6 +4689,76 @@ pub static DE: Strings = Strings {
     },
     connect_failed: |error| format!("Verbindung fehlgeschlagen: {error}"),
     remote_note: "Der andere Rechner muss deinen Schlüssel auch zulassen.",
+    you_title: "Du",
+    you_note: "Rechner, die du koppelst, gehören dir: Sie vertrauen einander in beide Richtungen und zeigen einander ihre Projekte. Ein Server für mehrere Personen führt stattdessen ein Konto für dich, dem du mit einem Kopplungscode oder per Single Sign-on beitrittst.",
+    owner_name: "Dein Name",
+    this_machine_name: "Name dieses Rechners",
+    name_invalid: "Ein Name braucht Buchstaben oder Ziffern",
+    your_machines: "Deine Rechner",
+    your_machines_note: "Projekte und Sitzungen öffnen sich auf diesen Rechnern. „Projekt öffnen“ bietet nur die Rechner an, die hier stehen.",
+    no_machines: "Noch keine Rechner. Kopple einen unter „Rechner hinzufügen“.",
+    kind_desktop: "Desktop",
+    kind_server: "Server",
+    kind_server_account: |account| format!("Server, Konto {account}"),
+    kind_ssh: "SSH-Host",
+    machine_removed: |name| format!("{name} entfernt"),
+    remove_machine_note: |name| {
+        format!(
+            "Klicke noch einmal, um {name} zu entfernen. Um ihn wieder hinzuzufügen, brauchst du einen neuen Kopplungscode."
+        )
+    },
+    remove_desktop_note: |name| {
+        format!(
+            "Klicke noch einmal, um {name} zu entfernen. Er verliert den Zugriff auf alle deine Rechner, und sie vergessen ihn ebenfalls."
+        )
+    },
+    add_a_machine: "Rechner hinzufügen",
+    add_machine_note: "Gib die Adresse des anderen Rechners ein und den Code, den er unter „Ein anderes Gerät beitreten lassen“ zeigt. Für einen Server bekommst du den Code von dessen Admin, oder du erzeugst ihn mit scriptschnell-term-remote invite auf einem Gerät, das dort schon ein Konto hat.",
+    pairing_code: "Kopplungscode",
+    pair_own: "Meinen Rechner koppeln",
+    join_server: "Server beitreten",
+    pair_kinds_note: "„Meinen Rechner koppeln“, wenn der andere Rechner dir gehört: Dann darf jeder auf dem anderen Terminals öffnen. „Server beitreten“ für einen Server, den du mit anderen teilst: Du bekommst dort dein Konto, und er bekommt keinen Zugriff auf diesen Rechner.",
+    pair_needs_address: "Gib zuerst die Adresse des anderen Rechners ein.",
+    pair_needs_code: "Gib den Kopplungscode ein, den der andere Rechner zeigt.",
+    pairing_with: |address| format!("Kopple mit {address}…"),
+    paired_with: |name| format!("Mit {name} gekoppelt"),
+    pair_failed: |error| format!("Koppeln fehlgeschlagen: {error}"),
+    sso_note: "Ein Server für mehrere Personen lässt dich vielleicht mit dem Konto deiner Organisation anmelden statt mit einem Code.",
+    sso_login: "Mit Single Sign-on anmelden",
+    sso_asking: |address| format!("Frage {address} nach Single Sign-on…"),
+    trust_and_login: "Vertrauen und anmelden",
+    trust_and_login_named: |address| format!("{address} vertrauen und anmelden"),
+    sso_prompt: |url, code| format!("Öffne {url} und gib {code} ein"),
+    copy_code: "Code kopieren",
+    code_copied: "Code kopiert",
+    cancel_login: "Single Sign-on abbrechen",
+    sso_not_offered: |name| {
+        format!("{name} bietet kein Single Sign-on an. Bitte den Admin um einen Kopplungscode.")
+    },
+    logged_in: |name, account| format!("Bei {name} als {account} angemeldet"),
+    login_failed: |error| format!("Single Sign-on fehlgeschlagen: {error}"),
+    add_ssh_title: "SSH-Host hinzufügen",
+    ssh_destination: "SSH-Ziel, etwa user@host",
+    add_ssh: "SSH-Host hinzufügen",
+    ssh_from_config: "Aus deiner ~/.ssh/config:",
+    add_ssh_named: |host| format!("SSH-Host {host} hinzufügen"),
+    ssh_invalid: |destination| format!("{destination} ist kein SSH-Ziel"),
+    ssh_added: |name| format!("{name} hinzugefügt"),
+    join_title: "Ein anderes Gerät beitreten lassen",
+    join_note: "Ein Kopplungscode lässt ein Gerät einmal herein. Dafür nimmt dieser Rechner Verbindungen an, falls er es noch nicht tut.",
+    show_code: "Kopplungscode zeigen",
+    code_named: |code| format!("Kopplungscode {code}"),
+    code_note: "Gib diesen Code auf dem anderen Gerät unter „Rechner hinzufügen“ ein. Er gilt einmal, 10 Minuten lang.",
+    code_addresses: |list| format!("Adresse für dort: {list}"),
+    cancel_code: "Kopplungscode verwerfen",
+    code_failed: |error| format!("Kopplungscode nicht erzeugt: {error}"),
+    advanced_title: "Erweitert",
+    show_advanced: "Erweitert zeigen",
+    hide_advanced: "Erweitert ausblenden",
+    trusted_by_key: "Nur per Schlüssel vertraute Rechner",
+    trusted_by_key_note: "Auf dem alten Weg hinzugefügt: Du hast hier ihren Schlüssel verglichen und dort den Schlüssel dieses Rechners zugelassen. Koppeln erledigt beides in einem Schritt.",
+    trust_by_key: "Per Schlüssel vertrauen",
+    trust_by_key_note: "„Per Schlüssel vertrauen“ holt den Schlüssel des Rechners im Adressfeld unter „Rechner hinzufügen“, um ihn ohne Code zu vergleichen und ihm zu vertrauen. Jener Rechner muss deinen Schlüssel auch zulassen.",
     remote_untrusted: |address| {
         format!(
             "{address} ist noch nicht vertraut. Vergleiche seinen Schlüssel unter Entfernte Rechner und vertraue ihm"
@@ -4611,7 +4801,6 @@ pub static DE: Strings = Strings {
     },
     waiting_remove: "Nicht mehr warten",
     waiting_title: "Warten auf einen anderen Rechner",
-    headless_hint: "Auf einem Server ohne die App: Starte dort scriptschnell-term-remote serve, lasse deinen kopierten Schlüssel mit scriptschnell-term-remote authorize zu und füge den Server dann hier hinzu.",
     sandbox_asking_proxy: |address| {
         format!("scriptschnell-term: frage {address} nach dem Proxy dieser Sandbox")
     },

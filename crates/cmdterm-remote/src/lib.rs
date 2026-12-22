@@ -25,7 +25,10 @@
 //! The same Firecracker support runs VMs for this machine's own user through
 //! the local VM daemon ([`local`]), which `Environment::Vm` reaches.
 
+pub mod accounts;
+pub mod book;
 pub mod client;
+pub mod enroll;
 pub mod exec;
 #[cfg(unix)]
 pub mod guest;
@@ -36,7 +39,9 @@ pub mod keys;
 pub mod link;
 pub mod local;
 pub mod mux;
+pub mod oidc;
 pub mod operator;
+pub mod pairing;
 pub mod projects;
 pub mod proto;
 mod queue;
@@ -193,6 +198,28 @@ impl Paths {
     /// Server keys this machine's client trusts, by address.
     pub fn known_hosts(&self) -> PathBuf {
         self.dir.join("known_hosts")
+    }
+
+    /// The people this machine's server knows and their devices (see
+    /// [`accounts`]).
+    pub fn accounts(&self) -> PathBuf {
+        self.dir.join("accounts.json")
+    }
+
+    /// The machines this one knows by name (see [`book`]).
+    pub fn book(&self) -> PathBuf {
+        self.dir.join("machines.json")
+    }
+
+    /// Pairing codes this machine's server waits for (see [`pairing`]).
+    pub fn pairing_codes(&self) -> PathBuf {
+        self.dir.join("pairing.json")
+    }
+
+    /// Projects that clients added on this server, per account (see
+    /// [`projects`]).
+    pub fn project_registry(&self) -> PathBuf {
+        self.state.join("remote-projects.json")
     }
 
     /// The app's `state.json`, whose projects the server shares.

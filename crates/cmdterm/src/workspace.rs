@@ -3486,10 +3486,12 @@ impl Workspace {
         if fused {
             self.apply_fusion();
         }
+        self.apply_served();
         let built = self.0.borrow().settings_ui.machines.jobs.changed();
         if built {
             self.image_jobs_changed();
         }
+        self.poll_pairing();
         self.apply_picked_folder();
         self.apply_open_failures();
         let tasks = {
@@ -3652,6 +3654,9 @@ impl Workspace {
             if project.git_dir.is_none() {
                 project.git_dir = repo.known().map(|known| known.git_dir);
             }
+        }
+        if !known && !temporary {
+            self.register_remote_project(&env, &name, &repo.root, repo.kind);
         }
         if devcontainer {
             if let Ok(Some(_)) = crate::container::find(&env, &repo.root) {
@@ -5290,6 +5295,7 @@ impl Workspace {
     /// Writes the panel layout of every running worktree into the state and
     /// saves it. Called after structural changes, never per frame.
     pub fn save(&self) {
+        self.push_project_configs();
         let mut inner = self.0.borrow_mut();
         let inner = &mut *inner;
         for (id, worktrees) in &inner.live {

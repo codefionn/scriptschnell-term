@@ -220,7 +220,52 @@ const MAX_TRUST_WAIT: Duration = Duration::from_secs(600);
 /// must trust `b`'s key under `b`.
 pub fn connect(paths: &Paths, address: &str) -> io::Result<Session<TcpStream>> {
     let known_hosts = paths.known_hosts();
-    let (_, host) = crate::jump::split(address);
+    let (via, host) = crate::jump::split(address);
+    // A machine in the book is reached on any of its addresses, and only
+    // its own key counts there.
+    if via.is_none() {
+        let book = crate::book::Book::load(&paths.book());
+        if let Some(machine) = book.resolve(host)
+            && let Some(key) = machine.public_key()
+            // A machine names itself, so its name never takes over a host
+            // that `known_hosts` knows with another key.
+            && (machine.has_address(host)
+                || keys::host_trust(&known_hosts, &crate::book::with_port(host), &key)?
+                    != HostTrust::Changed)
+        {
+            let mut last = io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} has no address", machine.name),
+            );
+            for candidate in book.candidates(host) {
+                let name = machine.name.clone();
+                let result = connect_with(paths, &candidate, |seen| {
+                    if *seen == key {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "the machine at {candidate} is not {name}: its key is {}. \
+                                 Someone may be intercepting the connection",
+                                seen.fingerprint()
+                            ),
+                        ))
+                    }
+                });
+                match result {
+                    Ok(session) => return Ok(session),
+                    // A wrong key or a refused login ends the search: another
+                    // address would not change the answer.
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(error);
+                    }
+                    Err(error) => last = error,
+                }
+            }
+            return Err(last);
+        }
+    }
     connect_with(paths, address, |key| {
         match keys::host_trust(&known_hosts, host, key)? {
             HostTrust::Trusted => Ok(()),
@@ -325,6 +370,91 @@ pub fn call(
     result
 }
 
+/// Connects to `address` without trusting any key yet, for pairing: the
+/// pairing itself proves the key. Returns the session and the key.
+pub fn connect_untrusted(
+    paths: &Paths,
+    address: &str,
+) -> io::Result<(Session<TcpStream>, PublicKey)> {
+    let seen: Arc<Mutex<Option<PublicKey>>> = Arc::default();
+    let stash = seen.clone();
+    let session = connect_with(paths, address, move |key| {
+        *stash.lock().unwrap() = Some(key.clone());
+        Ok(())
+    })?;
+    let key = seen
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| io::Error::other("no key received"))?;
+    Ok((session, key))
+}
+
+/// Runs `program` with `args` as channel `id` of `session`, gives it
+/// `input` and reads until it exits. `on_line` sees each line of output as
+/// it arrives. Returns the exit code, the output and the error output.
+pub fn exchange(
+    session: &mut Session<TcpStream>,
+    id: u32,
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    mut on_line: impl FnMut(&[u8]),
+) -> io::Result<CallOutput> {
+    let spec = OpenSpec {
+        program: program.to_owned(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        ..OpenSpec::default()
+    };
+    let mut buf = Vec::new();
+    let mut msgs = vec![Msg::Open(id, spec)];
+    if !input.is_empty() {
+        msgs.push(Msg::Data(id, input.to_vec()));
+    }
+    msgs.push(Msg::Eof(id));
+    for msg in msgs {
+        buf.clear();
+        msg.encode(&mut buf);
+        session.writer.write_frame(&buf)?;
+    }
+    let mut out = CallOutput {
+        code: -1,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    let mut seen = 0;
+    let mut frame = Vec::new();
+    loop {
+        if !session.reader.read_frame(&mut frame)? {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        match Msg::decode(&frame)? {
+            Msg::Data(got, data) if got == id => {
+                out.stdout.extend_from_slice(&data);
+                while let Some(end) = out.stdout[seen..].iter().position(|b| *b == b'\n') {
+                    on_line(&out.stdout[seen..seen + end]);
+                    seen += end + 1;
+                }
+            }
+            Msg::Stderr(got, data) if got == id => out.stderr.extend_from_slice(&data),
+            Msg::Exit(got, code) if got == id => {
+                out.code = code;
+                buf.clear();
+                Msg::Close(id).encode(&mut buf);
+                let _ = session.writer.write_frame(&buf);
+                return Ok(out);
+            }
+            Msg::OpenFailed(got, why) if got == id => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    crate::sanitize_terminal_text(&why),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn connect_with(
     paths: &Paths,
     address: &str,
@@ -416,6 +546,27 @@ pub fn master_socket(paths: &Paths, address: &str) -> PathBuf {
     crate::runtime_dir().join(format!("{name}.sock"))
 }
 
+/// Takes `lock` for the helper that will listen on `socket`. Returns false
+/// when another one listens there already. A helper holds its lock while it
+/// runs, so one started at the same time waits for the first to listen, not
+/// for it to exit.
+pub(crate) fn lock_or_find(lock: &std::fs::File, socket: &std::path::Path) -> io::Result<bool> {
+    loop {
+        let locked = match lock.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        };
+        if UnixStream::connect(socket).is_ok() {
+            return Ok(false);
+        }
+        if locked {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Runs the master for `address`. Prints `ready` or `error: ...` on stdout
 /// once, then serves until idle. Never writes to stdout or stderr afterwards,
 /// because nobody reads them by then.
@@ -425,8 +576,7 @@ pub fn run_master(paths: &Paths, address: &str) -> io::Result<()> {
     let socket = master_socket(paths, address);
     crate::create_runtime_dir()?;
     let lock = std::fs::File::create(socket.with_extension("lock"))?;
-    lock.lock()?;
-    if UnixStream::connect(&socket).is_ok() {
+    if !lock_or_find(&lock, &socket)? {
         println!("ready");
         return Ok(());
     }

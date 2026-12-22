@@ -7939,3 +7939,312 @@ fn browser_manifest_matches_the_app() {
         }
     }
 }
+
+// --- the Remote machines page: the book, pairing and codes -------------------
+
+/// A desktop serving in this process for the pairing tests: its paths, its
+/// server and the address it listens on.
+#[cfg(unix)]
+fn paired_desktop(
+    root: &Path,
+) -> (
+    cmdterm_remote::Paths,
+    std::sync::Arc<cmdterm_remote::server::Server>,
+    String,
+) {
+    use cmdterm_remote::server::{Server, ServerConfig};
+    cmdterm_env::set_proxy_bridge(std::path::PathBuf::from("/usr/bin/true"));
+    let paths = cmdterm_remote::Paths::new(Some(root.join("desk")));
+    cmdterm_remote::book::Book {
+        name: "desk".into(),
+        owner: "Anna".into(),
+        ..Default::default()
+    }
+    .save(&paths.book())
+    .unwrap();
+    let identity = cmdterm_remote::keys::Identity::load_or_generate(&paths.identity()).unwrap();
+    let server = Server::with_config(paths.clone(), identity, ServerConfig::default());
+    server.set_personal(true);
+    let address = server.spawn("127.0.0.1:0").unwrap().to_string();
+    server.set_advertise(vec![address.clone()]);
+    (paths, server, address)
+}
+
+#[cfg(unix)]
+#[test]
+fn pairing_on_the_remote_page_puts_the_machine_in_the_book_and_remove_takes_it_out() {
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    let (_desk_paths, desk, address) = paired_desktop(dir.path());
+    let code = desk
+        .invite(cmdterm_remote::accounts::OWNER, Some("test"))
+        .unwrap()
+        .code;
+    ws.open_settings();
+    ws.show_settings_section(crate::ui::SettingsSection::Remote);
+    // Without a code, Pair says what is missing and starts nothing.
+    ws.set_pair_address(&address);
+    ws.pair_machine(true);
+    assert_eq!(
+        ws.borrow().settings_ui.machines.pairing.job.get(),
+        crate::pairing::PairJob::Failed(crate::i18n::EN.pair_needs_code.into())
+    );
+    ws.set_pair_text(crate::pairing::PairText::Code, &code);
+    ws.pair_machine(true);
+    wait_until(|| {
+        ws.poll();
+        ws.book().by_name("desk").is_some()
+            && matches!(
+                ws.borrow().settings_ui.machines.pairing.job.get(),
+                crate::pairing::PairJob::Paired(_)
+            )
+    });
+    // The page shows the machine with its buttons and switch, and the
+    // fields are empty for the next one.
+    let viewport = Size {
+        width: 1100.0,
+        height: 900.0,
+    };
+    let app = crate::build_app(&ws, viewport);
+    for name in ["Open a project on desk", "Remove desk"] {
+        assert!(
+            app.find_widget(Role::Button, Some(name)).is_some(),
+            "{name}"
+        );
+    }
+    assert!(
+        app.find_widget(Role::Switch, Some("Show projects of desk"))
+            .is_some()
+    );
+    assert!(ws.borrow().settings_ui.machines.pairing.code.is_empty());
+    assert!(ws.borrow().settings_ui.machines.form.address.is_empty());
+    // Projects there go by its name, which counts as trusted, and its row
+    // says what the check of that name found.
+    {
+        let inner = ws.borrow();
+        let machines = &inner.settings_ui.machines;
+        assert!(machines.known.contains(&"desk:7722".to_owned()));
+        assert_eq!(machines.offered, ["desk"]);
+    }
+    wait_until(|| {
+        ws.poll();
+        ws.borrow()
+            .settings_ui
+            .machines
+            .reach
+            .get()
+            .get("desk:7722")
+            == Some(&crate::machines::Reach::Online)
+    });
+    // The switch writes the book.
+    ws.set_machine_projects("desk", false);
+    assert!(!ws.book().by_name("desk").unwrap().projects);
+    // Remove asks once, then forgets the machine and its key.
+    let mut app = crate::build_app(&ws, viewport);
+    let remove = app.find_widget(Role::Button, Some("Remove desk")).unwrap();
+    app.dispatch_click(remove);
+    assert!(ws.book().by_name("desk").is_some());
+    let mut app = crate::build_app(&ws, viewport);
+    let really = app
+        .find_widget(Role::Button, Some("Really remove desk?"))
+        .unwrap();
+    app.dispatch_click(really);
+    assert!(ws.book().by_name("desk").is_none());
+    let paths = ws.remote_paths();
+    let key = desk.public_key().clone();
+    assert!(
+        !cmdterm_remote::keys::known_hosts_list(&paths.known_hosts())
+            .unwrap_or_default()
+            .iter()
+            .any(|(_, known)| *known == key)
+    );
+    desk.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn show_a_pairing_code_serves_this_machine_and_cancel_spends_the_code() {
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    cmdterm_env::set_proxy_bridge(std::path::PathBuf::from("/usr/bin/true"));
+    ws.borrow_mut().settings.remote.listen = "127.0.0.1:0".into();
+    ws.open_settings();
+    ws.show_settings_section(crate::ui::SettingsSection::Remote);
+    let viewport = Size {
+        width: 1100.0,
+        height: 900.0,
+    };
+    let mut app = crate::build_app(&ws, viewport);
+    let show = app
+        .find_widget(Role::Button, Some(crate::i18n::EN.show_code))
+        .unwrap();
+    app.dispatch_click(show);
+    assert!(ws.serving_on().is_some());
+    let shown = ws
+        .borrow()
+        .settings_ui
+        .machines
+        .pairing
+        .shown
+        .clone()
+        .unwrap();
+    assert!(cmdterm_remote::pairing::parse_code(&shown.code).is_some());
+    let store = cmdterm_remote::pairing::CodeStore::new(ws.remote_paths().pairing_codes());
+    assert_eq!(store.active().len(), 1);
+    let mut app = crate::build_app(&ws, viewport);
+    let cancel = app
+        .find_widget(Role::Button, Some(crate::i18n::EN.cancel_code))
+        .unwrap();
+    app.dispatch_click(cancel);
+    assert!(store.active().is_empty());
+    assert!(ws.borrow().settings_ui.machines.pairing.shown.is_none());
+    ws.stop_serving();
+}
+
+#[test]
+fn the_remote_page_saves_names_adds_ssh_hosts_and_hides_the_advanced_part() {
+    use cmdterm_remote::book::Kind;
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    ws.open_settings();
+    ws.show_settings_section(crate::ui::SettingsSection::Remote);
+    let viewport = Size {
+        width: 1100.0,
+        height: 900.0,
+    };
+    let app = crate::build_app(&ws, viewport);
+    for name in [
+        crate::i18n::EN.owner_name,
+        crate::i18n::EN.this_machine_name,
+        crate::i18n::EN.machine_address,
+        crate::i18n::EN.pairing_code,
+        crate::i18n::EN.ssh_destination,
+    ] {
+        assert!(
+            app.find_widget(Role::TextInput, Some(name)).is_some(),
+            "{name}"
+        );
+    }
+    for name in [
+        crate::i18n::EN.pair_own,
+        crate::i18n::EN.join_server,
+        crate::i18n::EN.sso_login,
+        crate::i18n::EN.add_ssh,
+        crate::i18n::EN.show_code,
+    ] {
+        assert!(
+            app.find_widget(Role::Button, Some(name)).is_some(),
+            "{name}"
+        );
+    }
+
+    ws.set_pair_text(crate::pairing::PairText::Owner, " Anna ");
+    ws.save_owner();
+    ws.set_pair_text(crate::pairing::PairText::ThisName, "Work Laptop");
+    ws.save_this_name();
+    let book = ws.book();
+    assert_eq!(
+        (book.owner.as_str(), book.name.as_str()),
+        ("Anna", "work-laptop")
+    );
+
+    ws.set_pair_text(crate::pairing::PairText::Ssh, "-oProxyCommand=x");
+    ws.add_ssh_machine(None);
+    assert!(ws.borrow().settings_ui.machines.pairing.ssh_error.is_some());
+    assert!(ws.book().machines.is_empty());
+    ws.set_pair_text(crate::pairing::PairText::Ssh, "me@gpu.example.org:2222");
+    ws.add_ssh_machine(None);
+    let book = ws.book();
+    let gpu = book.by_name("gpu.example.org").unwrap();
+    assert_eq!(gpu.kind, Kind::Ssh);
+    assert_eq!(gpu.addresses, ["me@gpu.example.org:2222"]);
+    // The same destination again adds nothing.
+    ws.add_ssh_machine(Some("me@gpu.example.org:2222"));
+    assert_eq!(ws.book().machines.len(), 1);
+
+    // An SSH host has no session and no projects switch.
+    let app = crate::build_app(&ws, viewport);
+    assert!(
+        app.find_widget(Role::Button, Some("Open a project on gpu.example.org"))
+            .is_some()
+    );
+    assert!(
+        app.find_widget(
+            Role::Button,
+            Some("Open a temporary global session on gpu.example.org")
+        )
+        .is_none()
+    );
+    // Keys and the machines trusted the old way wait behind Show advanced.
+    assert!(
+        app.find_widget(Role::Button, Some(crate::i18n::EN.copy_key_short))
+            .is_none()
+    );
+    let mut app = crate::build_app(&ws, viewport);
+    let advanced = app
+        .find_widget(Role::Button, Some(crate::i18n::EN.show_advanced))
+        .unwrap();
+    app.dispatch_click(advanced);
+    let app = crate::build_app(&ws, viewport);
+    for name in [
+        crate::i18n::EN.copy_key_short,
+        crate::i18n::EN.add_machine,
+        crate::i18n::EN.allow,
+        crate::i18n::EN.hide_advanced,
+    ] {
+        assert!(
+            app.find_widget(Role::Button, Some(name)).is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// The main client uses a desktop as an environment: what it adds and sets
+/// there is the desktop's own project, as if made at its keyboard.
+#[cfg(unix)]
+#[test]
+fn a_paired_computer_adds_and_configures_projects_of_the_serving_desktop() {
+    use cmdterm_remote::{accounts, client, enroll, projects};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    let repo = repo(dir.path());
+    cmdterm_env::set_proxy_bridge(std::path::PathBuf::from("/usr/bin/true"));
+    ws.borrow_mut().settings.remote.listen = "127.0.0.1:0".into();
+    ws.show_pairing_code();
+    let address = ws.serving_on().unwrap().to_string();
+    let code = {
+        let inner = ws.borrow();
+        let server = &inner.serving.as_ref().unwrap().server;
+        server.invite(accounts::OWNER, None).unwrap().code
+    };
+    let laptop = cmdterm_remote::Paths::new(Some(dir.path().join("laptop")));
+    let me = enroll::me(&laptop, Vec::new());
+    enroll::pair(&laptop, &address, &code, me, true).unwrap();
+    let ask = |args: &[&str]| {
+        let timeout = std::time::Duration::from_secs(10);
+        let out = client::call(&laptop, &address, projects::PROGRAM, args, b"", timeout).unwrap();
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let root = repo.to_string_lossy().into_owned();
+    ask(&["add", "app", &root, "git"]);
+    wait_until(|| {
+        ws.poll();
+        ws.borrow().state.projects.iter().any(|p| p.root == repo)
+    });
+    ask(&["configure", &root, r#"{"base":"develop","nested":false}"#]);
+    wait_until(|| {
+        ws.poll();
+        ws.borrow().state.projects[0].base.as_deref() == Some("develop")
+    });
+    assert!(!ws.borrow().state.projects[0].sandbox.nested);
+    let listed: Vec<projects::SharedProject> = serde_json::from_slice(&ask(&[])).unwrap();
+    assert_eq!(
+        listed[0].config,
+        Some(ws.borrow().state.projects[0].config())
+    );
+    ws.stop_serving();
+}

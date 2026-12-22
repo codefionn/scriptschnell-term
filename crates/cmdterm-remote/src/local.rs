@@ -198,8 +198,7 @@ pub fn run_vmd(paths: &Paths) -> io::Result<()> {
     crate::create_runtime_dir()?;
     let socket = vmd_socket(paths);
     let lock = std::fs::File::create(socket.with_extension("lock"))?;
-    lock.lock()?;
-    if UnixStream::connect(&socket).is_ok() {
+    if !crate::client::lock_or_find(&lock, &socket)? {
         println!("ready");
         return Ok(());
     }

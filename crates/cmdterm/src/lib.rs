@@ -34,10 +34,12 @@ mod memory;
 mod monitor;
 mod notifications;
 mod open_url;
+mod pairing;
 mod project_env;
 mod remote_sandbox;
 mod runtime;
 mod search;
+mod served;
 pub mod state;
 mod tasks;
 mod taskview;
@@ -269,7 +271,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => ws.serve_from_settings(),
     }
+    ws.migrate_book();
     ws.fuse_from_settings();
+    ws.refresh_fused_machines();
     if let Some(size) = cli.font_size {
         ws.override_font_size(size);
     }

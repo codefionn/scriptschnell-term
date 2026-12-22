@@ -32,6 +32,86 @@ pub struct SharedProject {
     pub root: PathBuf,
     /// `git`, `mercurial` or `jujutsu`, as `state.json` names it.
     pub vcs: String,
+    /// The project's settings, which follow it to every device. `None` from
+    /// a server that does not keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ProjectConfig>,
+}
+
+/// The settings of a project that belong to the machine it is on, so every
+/// device of its owner works with the same ones. Named as in `state.json`.
+///
+/// What a device allows agents to do without asking, its compute
+/// environments and the values of variables are not among them: a server
+/// must not decide those for the devices that connect to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectConfig {
+    /// `host`, `devcontainer` or `sandbox`; `None` follows the device's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jj: Option<bool>,
+    /// The branch or revision reviews compare against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Folders on the machine the project's sandboxes may write.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writable: Vec<String>,
+    /// Folders on the machine the project's sandboxes may read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<String>,
+    /// Whether its sandboxes may start containers and VMs. `None` is yes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested: Option<bool>,
+}
+
+/// Most folders a list of a [`ProjectConfig`] may have.
+const MAX_FOLDERS: usize = 256;
+
+impl ProjectConfig {
+    /// Checks a configuration from another machine. The base ends up among
+    /// the arguments of git, so it must not look like an option.
+    pub fn check(&self) -> Result<(), String> {
+        let line = |text: &str| {
+            !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
+        };
+        if let Some(runtime) = &self.runtime
+            && !matches!(runtime.as_str(), "host" | "devcontainer" | "sandbox")
+        {
+            return Err("unknown runtime".into());
+        }
+        if (self.base.as_deref()).is_some_and(|base| !line(base) || base.starts_with('-')) {
+            return Err("the base is no branch or revision".into());
+        }
+        for list in [&self.writable, &self.readable] {
+            if list.len() > MAX_FOLDERS || !list.iter().all(|folder| line(folder)) {
+                return Err("a folder of the sandbox is not valid".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings of `project`, an entry of `state.json`.
+    fn of_state(project: &serde_json::Value) -> Self {
+        let text = |key: &str| Some(project.get(key)?.as_str()?.to_owned());
+        let sandbox = project.get("sandbox");
+        let folders = |key: &str| {
+            (sandbox.and_then(|s| s.get(key)?.as_array()))
+                .into_iter()
+                .flatten()
+                .filter_map(|folder| Some(folder.as_str()?.to_owned()))
+                .collect()
+        };
+        Self {
+            runtime: text("runtime"),
+            jj: project.get("jj").and_then(serde_json::Value::as_bool),
+            base: text("base"),
+            writable: folders("writable"),
+            readable: folders("readable"),
+            nested: (sandbox.and_then(|s| s.get("nested")?.as_bool())).filter(|nested| !nested),
+        }
+    }
 }
 
 /// The repositories on this machine in `state`, a scriptschnell-term
@@ -60,9 +140,182 @@ pub fn list(state: &Path) -> Vec<SharedProject> {
                 root: PathBuf::from(project.get("root")?.as_str()?),
                 // Global sessions have no repository.
                 vcs: project.get("vcs")?.as_str()?.to_owned(),
+                config: Some(ProjectConfig::of_state(project)),
             })
         })
         .collect()
+}
+
+/// Where a desktop that serves from the app keeps its projects: the app's
+/// own list, so a project a paired machine adds shows in its sidebar too.
+pub trait ProjectHost: Send + Sync {
+    fn list(&self) -> Vec<SharedProject>;
+    /// Adds `project`, checked by [`check`]. Adding one that is there
+    /// already is no error.
+    fn add(&self, project: SharedProject) -> Result<(), String>;
+    /// Removes the project at `root`. Returns whether there was one.
+    fn remove(&self, root: &Path) -> Result<bool, String>;
+    /// Gives the project at `root` the settings `config`, checked by
+    /// [`ProjectConfig::check`]. Returns whether there is one.
+    fn configure(&self, root: &Path, config: ProjectConfig) -> Result<bool, String>;
+}
+
+/// The projects clients added on a server, per account:
+/// `remote-projects.json` in the state directory.
+pub struct Registry {
+    path: PathBuf,
+}
+
+type Lists = std::collections::BTreeMap<String, Vec<SharedProject>>;
+
+static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Registry {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn load(&self) -> Lists {
+        std::fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, lists: &Lists) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(lists).map_err(io::Error::other)?;
+        crate::accounts::write_private(&self.path, &bytes)
+    }
+
+    /// The projects of `owner`.
+    pub fn list(&self, owner: &str) -> Vec<SharedProject> {
+        let mut list = self.load().remove(owner).unwrap_or_default();
+        for project in &mut list {
+            // Tells the client that this server keeps settings.
+            project.config.get_or_insert_default();
+        }
+        list
+    }
+
+    /// Gives the project of `owner` at `root` new settings. Returns whether
+    /// there is one.
+    pub fn configure(&self, owner: &str, root: &Path, config: ProjectConfig) -> io::Result<bool> {
+        let _lock = REGISTRY_LOCK.lock().unwrap();
+        let mut lists = self.load();
+        let Some(project) =
+            (lists.get_mut(owner)).and_then(|list| list.iter_mut().find(|p| p.root == root))
+        else {
+            return Ok(false);
+        };
+        project.config = Some(config);
+        self.save(&lists)?;
+        Ok(true)
+    }
+
+    pub fn add(&self, owner: &str, project: SharedProject) -> io::Result<()> {
+        let _lock = REGISTRY_LOCK.lock().unwrap();
+        let mut lists = self.load();
+        let list = lists.entry(owner.to_owned()).or_default();
+        if list.iter().any(|p| p.root == project.root) {
+            return Ok(());
+        }
+        list.push(project);
+        self.save(&lists)
+    }
+
+    pub fn remove(&self, owner: &str, root: &Path) -> io::Result<bool> {
+        let _lock = REGISTRY_LOCK.lock().unwrap();
+        let mut lists = self.load();
+        let Some(list) = lists.get_mut(owner) else {
+            return Ok(false);
+        };
+        let before = list.len();
+        list.retain(|p| p.root != root);
+        let removed = list.len() != before;
+        if list.is_empty() {
+            lists.remove(owner);
+        }
+        if removed {
+            self.save(&lists)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// Checks a project a client wants to add: a known VCS, a name of one line,
+/// and a folder that exists on this machine. `~/` becomes the home folder.
+pub fn check(name: &str, root: &str, vcs: &str) -> Result<SharedProject, String> {
+    if !matches!(vcs, "git" | "mercurial" | "jujutsu") {
+        return Err(format!("unknown version control {vcs}"));
+    }
+    let root = match root.strip_prefix("~/").or((root == "~").then_some("")) {
+        Some(rest) => {
+            let home = std::env::var_os("HOME").ok_or("this machine has no home folder")?;
+            PathBuf::from(home).join(rest)
+        }
+        None => PathBuf::from(root),
+    };
+    if !root.is_absolute() {
+        return Err("the folder must be an absolute path or start with ~/".into());
+    }
+    if !root.is_dir() {
+        return Err(format!("{} is no folder here", root.display()));
+    }
+    let name = crate::accounts::clean_name(name);
+    let name = if name.is_empty() {
+        root.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        name
+    };
+    Ok(SharedProject {
+        name,
+        root,
+        vcs: vcs.to_owned(),
+        config: Some(ProjectConfig::default()),
+    })
+}
+
+/// Adds a project on the remote machine `env`, under this machine's
+/// account there, so every device of the same person lists it.
+pub fn add(env: &Environment, project: &SharedProject, timeout: Duration) -> io::Result<()> {
+    let root = project.root.to_string_lossy();
+    run(env, &["add", &project.name, &root, &project.vcs], timeout)
+}
+
+/// Removes the project at `root` from the remote machine `env`'s list.
+pub fn remove(env: &Environment, root: &Path, timeout: Duration) -> io::Result<()> {
+    run(env, &["remove", &root.to_string_lossy()], timeout)
+}
+
+/// Gives the project at `root` on the remote machine `env` new settings.
+pub fn configure(
+    env: &Environment,
+    root: &Path,
+    config: &ProjectConfig,
+    timeout: Duration,
+) -> io::Result<()> {
+    let config = serde_json::to_string(config).map_err(io::Error::other)?;
+    run(
+        env,
+        &["configure", &root.to_string_lossy(), &config],
+        timeout,
+    )
+}
+
+fn run(env: &Environment, args: &[&str], timeout: Duration) -> io::Result<()> {
+    let output = env
+        .command(PROGRAM)
+        .args(args.iter().copied())
+        .output_within(timeout)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(io::Error::other(crate::sanitize_terminal_text(
+        stderr.trim(),
+    )))
 }
 
 /// Answers channel `id` with `projects`.
@@ -112,7 +365,9 @@ mod tests {
         std::fs::write(
             &state,
             r#"{"version": 1, "projects": [
-                {"id": 1, "name": "app", "env": {"kind": "local"}, "root": "/srv/app", "vcs": "git"},
+                {"id": 1, "name": "app", "env": {"kind": "local"}, "root": "/srv/app", "vcs": "git",
+                 "base": "develop", "sandbox": {"writable": ["/srv/data"], "gui": true},
+                 "allows_launches": true},
                 {"id": 2, "name": "old", "root": "/srv/old", "vcs": "mercurial"},
                 {"id": 3, "name": "far", "env": {"kind": "ssh", "host": "x"}, "root": "/a", "vcs": "git"},
                 {"id": 4, "name": "there", "env": {"kind": "remote", "address": "b:7722"}, "root": "/b", "vcs": "git"},
@@ -122,6 +377,18 @@ mod tests {
         .unwrap();
         let names: Vec<_> = list(&state).into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["app", "old"]);
+        let config = ProjectConfig {
+            base: Some("develop".into()),
+            writable: vec!["/srv/data".into()],
+            ..ProjectConfig::default()
+        };
+        assert_eq!(list(&state)[0].config, Some(config.clone()));
+        assert!(config.check().is_ok());
+        let option = ProjectConfig {
+            base: Some("--output=x".into()),
+            ..ProjectConfig::default()
+        };
+        assert!(option.check().is_err());
         assert_eq!(list(&dir.path().join("missing.json")), []);
     }
 }

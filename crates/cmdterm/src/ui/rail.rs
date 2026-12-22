@@ -219,7 +219,7 @@ fn projects(mut list: Column, ws: &Workspace, inner: &Inner, matches: Option<&Ma
             (false, trouble) => trouble.clone(),
         };
         let mut row = ListRow::new(project.name.clone())
-            .trailing(project.env.label().to_owned())
+            .trailing(machine_label(&project.env).to_owned())
             .tooltip(project.env.label().to_owned())
             .trailing_after_title()
             .title_size(15.0)
@@ -702,6 +702,20 @@ pub(crate) fn waiting_name(tr: &Strings, waiting: &crate::state::WaitingOpen) ->
             "~"
         })
         .to_owned()
+}
+
+/// The machine of a project as the rail and the status bar name it: without
+/// the default port, so a machine of the book goes by its name alone.
+pub(crate) fn machine_label(env: &cmdterm_env::Environment) -> &str {
+    let label = env.label();
+    match label.strip_suffix(":7722") {
+        Some(host)
+            if !label.contains(',') && matches!(env, cmdterm_env::Environment::Remote(_)) =>
+        {
+            host
+        }
+        _ => label,
+    }
 }
 
 /// Why a location waits, in a few words: the last check of its machine,

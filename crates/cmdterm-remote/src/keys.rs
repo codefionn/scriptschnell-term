@@ -289,6 +289,9 @@ pub struct KeyOptions {
     /// (see [`crate::vault`]). It may keep and read back entries of its
     /// own and do nothing else: no commands, no projects.
     pub storage: bool,
+    /// Not in any file: a key the server does not know, let in only to
+    /// pair or log in ([`crate::enroll`]). It may open nothing else.
+    pub guest: bool,
 }
 
 impl KeyOptions {
@@ -662,7 +665,8 @@ mod tests {
             Some(KeyOptions {
                 storage: false,
                 host: Some(false),
-                projects: None
+                projects: None,
+                guest: false,
             })
         );
         assert_eq!(authorized(&path, c.public()).unwrap(), None);
@@ -677,7 +681,8 @@ mod tests {
             Some(KeyOptions {
                 storage: false,
                 host: Some(true),
-                projects: Some(false)
+                projects: Some(false),
+                guest: false,
             })
         );
         let e = Identity::from_seed(&[5; 64]);
@@ -716,6 +721,7 @@ mod tests {
             storage: false,
             host: Some(true),
             projects: Some(true),
+            guest: false,
         };
         set_options(&keys, b.public(), grant).unwrap();
         assert_eq!(authorized(&keys, b.public()).unwrap(), Some(grant));

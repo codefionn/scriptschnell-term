@@ -270,6 +270,31 @@ fn exec_shares_a_master_connection() {
     }
 }
 
+/// The app starts several commands at once when it first reaches a machine.
+/// Each finds no master and starts one; all but one of those give way.
+#[test]
+fn commands_started_together_share_the_first_master() {
+    let setup = setup(ServerConfig::default(), "");
+    let started = Instant::now();
+    let children: Vec<_> = (0..6)
+        .map(|_| {
+            Command::new(BIN)
+                .arg("--config-dir")
+                .arg(&setup.client.config_dir)
+                .args(["exec", "--target", &setup.address, "--", "echo", "hi"])
+                .env("CMDTERM_REMOTE_PERSIST_SECS", "20")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(text(&out.stdout), "hi\n");
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
 #[test]
 fn untrusted_and_unauthorized_logins_fail_with_guidance() {
     let s = setup(ServerConfig::default(), "");

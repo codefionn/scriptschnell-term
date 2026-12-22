@@ -35,6 +35,8 @@ const LINKS_RESCAN: Duration = Duration::from_secs(10);
 /// How long a client may take to finish the whole handshake, however
 /// slowly it sends.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a guest may stay to pair or log in ([`crate::enroll`]).
+const GUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// `server.json`. A missing file means the defaults: the host is offered,
 /// VMs are not.
@@ -76,6 +78,9 @@ pub struct ServerConfig {
     /// minutes.
     #[serde(default)]
     pub sign_wait_secs: Option<u64>,
+    /// How people log in to this server (see [`crate::enroll`]).
+    #[serde(default)]
+    pub login: crate::enroll::LoginConfig,
 }
 
 /// `vault` in `server.json`.
@@ -105,6 +110,7 @@ impl Default for ServerConfig {
             allow_jump: true,
             vault: VaultConfig::default(),
             sign_wait_secs: None,
+            login: crate::enroll::LoginConfig::default(),
         }
     }
 }
@@ -128,6 +134,7 @@ impl ServerConfig {
                 storage: false,
                 host: Some(false),
                 projects: Some(false),
+                guest: false,
             }
         } else {
             KeyOptions::default()
@@ -220,6 +227,10 @@ pub struct Server {
     attempts: crate::rate::Attempts,
     /// Clients' sandboxes with this server's proxy, and the vault.
     sandboxes: Arc<crate::sandboxes::Sandboxes>,
+    /// Pairing, logins and accounts ([`crate::enroll`]).
+    enroll: Mutex<crate::enroll::Context>,
+    /// The app's own project list, on a desktop that serves from the app.
+    project_host: Mutex<Option<Arc<dyn projects::ProjectHost>>>,
 }
 
 impl Server {
@@ -260,6 +271,8 @@ impl Server {
             hidden,
         );
         sandboxes.set_sign_wait(config.sign_wait());
+        let mut enroll = crate::enroll::Context::new(paths.clone(), identity.public().clone());
+        enroll.login = config.login.clone();
         Arc::new(Self {
             identity,
             paths,
@@ -274,7 +287,39 @@ impl Server {
             linked: Mutex::default(),
             attempts: crate::rate::Attempts::new(),
             sandboxes,
+            enroll: Mutex::new(enroll),
+            project_host: Mutex::new(None),
         })
+    }
+
+    /// Marks this server as a desktop that serves from the app: it belongs
+    /// to one person, and machines paired with it are theirs.
+    pub fn set_personal(&self, personal: bool) {
+        self.enroll.lock().unwrap().personal = personal;
+    }
+
+    /// The addresses this machine tells machines it pairs with.
+    pub fn set_advertise(&self, addresses: Vec<String>) {
+        self.enroll.lock().unwrap().advertise = addresses;
+    }
+
+    /// Called when a device joined or a project list changed.
+    pub fn set_on_change(&self, on_change: crate::enroll::OnChange) {
+        self.enroll.lock().unwrap().on_change = Some(on_change);
+    }
+
+    /// Lets clients list, add and remove the app's own projects.
+    pub fn set_project_host(&self, host: Arc<dyn projects::ProjectHost>) {
+        *self.project_host.lock().unwrap() = Some(host);
+    }
+
+    /// Makes a pairing code for `account` (see [`crate::enroll`]).
+    pub fn invite(
+        &self,
+        account: &str,
+        label: Option<&str>,
+    ) -> Result<crate::enroll::Invite, String> {
+        self.enroll.lock().unwrap().clone().invite(account, label)
     }
 
     pub fn public_key(&self) -> &PublicKey {
@@ -406,6 +451,8 @@ impl Server {
             server: self,
             client: session.peer.clone(),
             options,
+            account: None,
+            enroll: self.enroll.lock().unwrap().clone(),
         };
         let result =
             mux::serve_closing(session.reader, session.writer, &backend, closer(&control)?);
@@ -504,20 +551,53 @@ impl Server {
         let control = stream.try_clone()?;
         let deadline = handshake_deadline(&stream)?;
         let authorized_keys = self.paths.authorized_keys();
+        let enroll = self.enroll.lock().unwrap().clone();
+        let accounts_path = self.paths.accounts();
+        let mut account = None;
         let session = handshake::server(stream, &self.identity, |key| {
-            keys::authorized(&authorized_keys, key)
+            if let Some(options) = keys::authorized(&authorized_keys, key)? {
+                account = (crate::accounts::Accounts::load(&accounts_path).ok())
+                    .and_then(|a| a.of_key(key).map(|a| a.id.clone()));
+                return Ok(Some(options));
+            }
+            if let Ok(accounts) = crate::accounts::Accounts::load(&accounts_path)
+                && let Some(found) = accounts.of_key(key)
+            {
+                account = Some(found.id.clone());
+                return Ok(Some(crate::accounts::Accounts::options(found)));
+            }
+            // A key nobody knows may only pair or log in, and only while
+            // a code waits or single sign-on is on.
+            Ok(enroll.accepts_guests().then(|| KeyOptions {
+                guest: true,
+                ..KeyOptions::default()
+            }))
         })?;
         drop(deadline);
         control.set_read_timeout(None)?;
         // A login with an authorized key does not count against the
         // address, so `exec --direct` can run many commands a minute.
-        if let Ok(peer) = control.peer_addr() {
+        if !session.options.guest
+            && let Ok(peer) = control.peer_addr()
+        {
             self.attempts.forgive(peer.ip());
         }
+        // A guest has long enough to pair or log in, and no longer, so
+        // guests cannot hold the connection slots.
+        let _guest = if session.options.guest {
+            let expired = control.try_clone()?;
+            Some(crate::transport::deadline(GUEST_TIMEOUT, move || {
+                let _ = expired.shutdown(Shutdown::Both);
+            }))
+        } else {
+            None
+        };
         let backend = ConnectionBackend {
             server: self,
             client: session.peer.clone(),
             options: session.options,
+            account,
+            enroll,
         };
         mux::serve_closing(session.reader, session.writer, &backend, closer(&control)?)
     }
@@ -564,10 +644,36 @@ struct ConnectionBackend<'a> {
     server: &'a Server,
     client: PublicKey,
     options: KeyOptions,
+    /// The account the key is a device of.
+    account: Option<String>,
+    enroll: crate::enroll::Context,
 }
 
 impl Backend for ConnectionBackend<'_> {
     fn open(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
+        let plain = !spec.shell && spec.vm.is_empty();
+        if plain && spec.program == crate::enroll::PAIR {
+            return Ok(self
+                .enroll
+                .open_pair(id, spec.args.clone(), self.client.clone(), out));
+        }
+        if plain && spec.program == crate::enroll::LOGIN {
+            return Ok(self
+                .enroll
+                .open_login(id, spec.args.clone(), self.client.clone(), out));
+        }
+        if self.options.guest {
+            return Err("this key is not allowed here yet: pair it with a code or log in".into());
+        }
+        if plain && spec.program == crate::enroll::ACCOUNT && !self.options.storage {
+            return Ok(self.enroll.open_account(
+                id,
+                spec.args.clone(),
+                self.client.clone(),
+                self.options.vm_only(),
+                out,
+            ));
+        }
         // Signing and the SSH agent for a terminal on this host or in a
         // VM, which the client asks for among its variables (see
         // `sandboxes/forward.rs`).
@@ -579,7 +685,7 @@ impl Backend for ConnectionBackend<'_> {
                 .any(|(key, _)| key == crate::sandboxes::FORWARD_VAR)
             && self.may_run(&spec.vm).is_ok()
         {
-            let owner = self.client.short_id();
+            let owner = self.owner();
             forwarded = if spec.vm.is_empty() {
                 self.server.sandboxes.forward(&owner, spec)
             } else {
@@ -603,17 +709,14 @@ impl Backend for ConnectionBackend<'_> {
         }
         if special && spec.program == crate::sandboxes::PROGRAM {
             self.may_run("")?;
-            return Ok(self.server.sandboxes.open(id, self.client.short_id(), out));
+            return Ok(self.server.sandboxes.open(id, self.owner(), out));
         }
         if special && spec.program == crate::sandboxes::EVENTS {
             self.may_run("")?;
-            return Ok(self
-                .server
-                .sandboxes
-                .events(id, &self.client.short_id(), out));
+            return Ok(self.server.sandboxes.events(id, &self.owner(), out));
         }
         if !spec.shell && spec.program == projects::PROGRAM && spec.vm.is_empty() {
-            return self.projects(id, out);
+            return self.projects(id, &spec.args, out);
         }
         if !spec.shell && spec.program == crate::jump::PROGRAM && spec.vm.is_empty() {
             self.may_run("")?;
@@ -623,7 +726,7 @@ impl Backend for ConnectionBackend<'_> {
             return crate::jump::open(id, spec, out);
         }
         if !spec.shell && spec.program == LIST_PROGRAM && spec.vm.is_empty() {
-            let owner = self.client.short_id();
+            let owner = self.owner();
             return Ok(self.server.sessions.open_list(&owner, id, out));
         }
         if !spec.session.is_empty() && (spec.pty.is_some() || spec.program == END_PROGRAM) {
@@ -633,13 +736,12 @@ impl Backend for ConnectionBackend<'_> {
             if spec.shell || spec.program != END_PROGRAM {
                 self.may_run(&spec.vm)?;
             }
-            return self.server.sessions.open(
-                &self.client.short_id(),
-                id,
-                spec,
-                out,
-                |spec, out| self.start(0, spec, out),
-            );
+            return self
+                .server
+                .sessions
+                .open(&self.owner(), id, spec, out, |spec, out| {
+                    self.start(0, spec, out)
+                });
         }
         self.start(id, spec, out)
     }
@@ -650,7 +752,7 @@ impl ConnectionBackend<'_> {
     fn vault(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
         let vault = self.server.sandboxes.vault()?;
         let caller = crate::vault::Caller {
-            owner: self.client.short_id(),
+            owner: self.owner(),
             storage: self.options.storage,
         };
         let sandboxes = Arc::downgrade(&self.server.sandboxes);
@@ -669,14 +771,89 @@ impl ConnectionBackend<'_> {
         ))
     }
 
-    /// Answers a [`projects::PROGRAM`] open. A key that may not run
+    /// What sessions, vault entries, sandboxes and projects are kept
+    /// under: the account, so all devices of one person share them, else
+    /// the key.
+    fn owner(&self) -> String {
+        match &self.account {
+            Some(account) => format!("acct-{account}"),
+            None => self.client.short_id(),
+        }
+    }
+
+    /// Answers a [`projects::PROGRAM`] open: the list without arguments,
+    /// `add NAME ROOT VCS`, `configure ROOT JSON` and `remove ROOT`. A key that may not run
     /// commands on the host learns nothing about it.
-    fn projects(&self, id: u32, out: Outbox) -> Result<Box<dyn Channel>, String> {
+    fn projects(&self, id: u32, args: &[String], out: Outbox) -> Result<Box<dyn Channel>, String> {
         if !self.server.config.projects_for(&self.options) {
             return Err("this server shares no projects".into());
         }
-        let shared = projects::list(&self.server.paths.app_state());
-        Ok(projects::open(id, &shared, out))
+        let host = self.server.project_host.lock().unwrap().clone();
+        let registry = projects::Registry::new(self.server.paths.project_registry());
+        let owner = self.owner();
+        let changed = || {
+            if let Some(on_change) = &self.enroll.on_change {
+                on_change(crate::enroll::Change::Projects);
+            }
+        };
+        match args.first().map(String::as_str) {
+            None => {
+                // The app's projects are the owner's; a key without an
+                // account sees them as before accounts.
+                let mut shared = if self.enroll.personal || self.account.is_none() {
+                    match &host {
+                        Some(host) => host.list(),
+                        None => projects::list(&self.server.paths.app_state()),
+                    }
+                } else {
+                    Vec::new()
+                };
+                for project in registry.list(&owner) {
+                    if !shared.iter().any(|p| p.root == project.root) {
+                        shared.push(project);
+                    }
+                }
+                Ok(projects::open(id, &shared, out))
+            }
+            Some("add") if args.len() == 4 => {
+                let project = projects::check(&args[1], &args[2], &args[3])?;
+                match &host {
+                    Some(host) if self.enroll.personal => host.add(project)?,
+                    _ => registry.add(&owner, project).map_err(|e| e.to_string())?,
+                }
+                changed();
+                Ok(crate::enroll::answer(id, out, |_| Ok(Vec::new())))
+            }
+            Some("configure") if args.len() == 3 => {
+                let root = std::path::Path::new(&args[1]);
+                let config: projects::ProjectConfig =
+                    serde_json::from_str(&args[2]).map_err(|e| e.to_string())?;
+                config.check()?;
+                let known = match &host {
+                    Some(host) if self.enroll.personal => host.configure(root, config)?,
+                    _ => (registry.configure(&owner, root, config)).map_err(|e| e.to_string())?,
+                };
+                if !known {
+                    return Err(format!("{} is no project here", root.display()));
+                }
+                changed();
+                Ok(crate::enroll::answer(id, out, |_| Ok(Vec::new())))
+            }
+            Some("remove") if args.len() == 2 => {
+                let root = std::path::PathBuf::from(&args[1]);
+                let mut removed = registry.remove(&owner, &root).map_err(|e| e.to_string())?;
+                if let Some(host) = &host
+                    && self.enroll.personal
+                {
+                    removed |= host.remove(&root)?;
+                }
+                if removed {
+                    changed();
+                }
+                Ok(crate::enroll::answer(id, out, |_| Ok(Vec::new())))
+            }
+            _ => Err("usage: [add NAME ROOT VCS | configure ROOT JSON | remove ROOT]".into()),
+        }
     }
 
     /// Whether this key may run commands in `vm`, or on the host when it
@@ -700,7 +877,7 @@ impl ConnectionBackend<'_> {
         self.may_run(&spec.vm)?;
         match &self.server.vms {
             Some(vms) if !spec.vm.is_empty() => {
-                let owner = self.client.short_id();
+                let owner = self.owner();
                 // The guest reaches the forwards `open` started for it.
                 let booted = spec
                     .vars

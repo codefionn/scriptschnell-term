@@ -44,6 +44,8 @@ const MAX_ANSWER_LEN: usize = 1024;
 const ACCEPT: u8 = 0;
 const REJECT: u8 = 1;
 const FLAG_VM_ONLY: u8 = 1;
+/// The server let the client in only to pair or log in.
+const FLAG_GUEST: u8 = 2;
 
 /// A stream that can be split into a read half and a write half.
 pub trait Duplex: Read + Write + Send + Sized + 'static {
@@ -166,6 +168,7 @@ pub fn client<S: Duplex>(
                     .is_some_and(|f| f & FLAG_VM_ONLY != 0)
                     .then_some(false),
                 projects: None,
+                guest: flags.first().is_some_and(|f| f & FLAG_GUEST != 0),
             },
         }),
         Some((&REJECT, message)) => Err(io::Error::new(
@@ -256,7 +259,8 @@ pub fn server<S: Duplex>(
             format!("key {} is not authorized", client_key.grouped_fingerprint()),
         ));
     };
-    let flags = if options.vm_only() { FLAG_VM_ONLY } else { 0 };
+    let flags = if options.vm_only() { FLAG_VM_ONLY } else { 0 }
+        | if options.guest { FLAG_GUEST } else { 0 };
     writer.write_frame(&[ACCEPT, flags])?;
     Ok(Session {
         reader,

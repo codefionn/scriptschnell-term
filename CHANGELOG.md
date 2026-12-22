@@ -24,9 +24,10 @@ All notable changes to scriptschnell-term are in this file. The format is
   socket's `/v1/compute` endpoints do the same, and agents cannot suggest `compute`.
 
 - "Open project…", "Open project temporarily…" and "New global session…" have an
-  Environment dropdown above the folder input: this machine (the default), its VMs, the
-  trusted remote machines and the SSH hosts of your projects and of `~/.ssh/config`.
-  With another machine picked, the field takes the path there and starts in its home,
+  Environment dropdown above the folder input: this machine (the default), its VMs and
+  the machines set up on the Remote machines page, which are your other computers,
+  servers and SSH hosts. Machines trusted before and the SSH hosts of your projects are
+  put there on the first start. With another machine picked, the field takes the path there and starts in its home,
   and a repository URL clones to that machine first.
 - A folder explorer under the folder input lists the folders on the picked machine: a
   click moves into one, Up moves to the folder above, even above the home, and New
@@ -39,6 +40,28 @@ All notable changes to scriptschnell-term are in this file. The format is
   machine's home and starts every agent set up there in a tab of its own, so you can
   run each agent's login flow. Without set up agents a notice points to the Agents
   settings page.
+- The Remote machines page starts with who you are and your machines: your name, this
+  machine's name, and every machine you pair, join or add as an SSH host, each with
+  Open, Session, Remove and a switch that shows its projects in the sidebar. "Show a
+  pairing code" serves this machine and shows a one-time code for 10 minutes; on the
+  other device, "Pair my computer" pairs two of your computers both ways and "Join
+  server" gets you an account on a shared server without giving it access back. Servers
+  may offer "Log in with single sign-on" instead. Keys, machines trusted by key only and
+  allowed keys moved behind "Show advanced".
+- Machines have names. A location such as `cmdterm://laptop/~/src` reaches a paired
+  machine on any of its addresses and only with the key it was paired with. Your
+  computers tell each other about the ones you pair, and one you remove loses its access
+  on all of them once they next compare their lists.
+- Servers for several people keep an account per person. Every device of an account,
+  joined with a pairing code or with single sign-on (OpenID Connect, `login` in
+  `server.json`), sees the same projects, and a project you open on a server or on
+  another computer of yours is added to that machine's own list.
+- The settings of a project on a server or another computer live there and follow it to
+  your other devices: where its worktrees run, the review base, Jujutsu, and its
+  sandboxes' folders and nested containers. Changes made offline are sent once the
+  machine is back. What agents may do without asking stays on each device.
+- `scriptschnell-term-remote` has `invite`, `accounts`, `pair`, `login`, `machines` and
+  `forget` for the same on machines without the app.
 - "Relaunch idle Claude Code sessions" in the command palette stops every Claude Code
   that waits at its prompt, in all projects and worktrees, and resumes its session in
   the same terminal, so it picks up an update or changed settings. Sessions that work,
@@ -156,6 +179,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- The first commands on a remote machine no longer hang for up to 40 seconds when several
+  start at once, as they do when the app starts with projects there.
 - Antigravity CLI in a bubblewrap sandbox remembers the folders you trust. It saves
   `settings.json` by renaming a new file over it, and the sandbox's copy was bound over
   the file, which refused the rename with "Failed to save settings". The sandbox now sees

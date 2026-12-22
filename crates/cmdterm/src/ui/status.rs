@@ -79,8 +79,12 @@ fn status_items(ws: &Workspace) -> Vec<(Part, String)> {
     parts.push((
         machine,
         match trouble {
-            Some(trouble) => format!("{} · {}", project.env.label(), trouble.short(inner.tr)),
-            None => project.env.label().to_owned(),
+            Some(trouble) => format!(
+                "{} · {}",
+                super::rail::machine_label(&project.env),
+                trouble.short(inner.tr)
+            ),
+            None => super::rail::machine_label(&project.env).to_owned(),
         },
     ));
     let tr = inner.tr;

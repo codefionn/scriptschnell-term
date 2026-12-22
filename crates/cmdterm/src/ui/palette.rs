@@ -815,7 +815,7 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
     out.push(plain(tr.palette_add_machine, Action::AddMachine));
     // The trusted remote machines, so a project or a session on one is a
     // search for its name away.
-    for address in &inner.settings_ui.machines.known {
+    for address in &inner.settings_ui.machines.offered {
         out.push(plain(
             &(tr.palette_open_on)(address),
             Action::OpenOn(address.clone()),

@@ -30,6 +30,46 @@ struct Cli {
 enum Command {
     /// Print this machine's public key, creating the key pair if needed.
     Keygen,
+    /// Make a pairing code that lets one device join an account here. The
+    /// code lasts ten minutes; type it on the device with `pair` or in the
+    /// app's Add machine.
+    Invite {
+        /// The account the device joins.
+        #[arg(long, conflicts_with = "new")]
+        account: Option<String>,
+        /// Make a new account with this name first.
+        #[arg(long)]
+        new: Option<String>,
+        /// A note on what the code is for.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List the accounts on this server and their devices.
+    Accounts,
+    /// Join an account on another machine with the code it showed.
+    Pair {
+        /// The machine, host or host:port.
+        address: String,
+        /// The code, like AB-CDEFG-HJKMN.
+        code: String,
+        /// The other machine is your own computer: it may connect to this
+        /// one too, with full access. Leave it out for a server.
+        #[arg(long)]
+        own: bool,
+    },
+    /// Remove a machine from the ones this one knows. A computer of your own
+    /// loses its access here, and your other computers drop it as well.
+    Forget {
+        /// Its name, as `machines` lists it.
+        name: String,
+    },
+    /// Log in to a server with single sign-on. Its key must be trusted.
+    Login {
+        /// The server, host or host:port.
+        address: String,
+    },
+    /// List the machines this one knows by name.
+    Machines,
     /// Serve this machine to authorized clients.
     Serve {
         /// Address to listen on.
@@ -234,6 +274,100 @@ fn main() -> ExitCode {
 
 fn run(paths: &Paths, command: Command) -> io::Result<u8> {
     match command {
+        Command::Invite {
+            account,
+            new,
+            label,
+        } => {
+            let identity = keys::Identity::load_or_generate(&paths.identity())?;
+            let account = match (account, new) {
+                (Some(account), _) => account,
+                (None, Some(name)) => {
+                    let id = cmdterm_remote::accounts::id_from_name(&name).ok_or_else(|| {
+                        io::Error::other("the account name needs letters or digits")
+                    })?;
+                    let mut accounts = cmdterm_remote::accounts::Accounts::load(&paths.accounts())?;
+                    if accounts.get(&id).is_some() {
+                        return Err(io::Error::other(format!(
+                            "an account {id} exists; use --account {id}"
+                        )));
+                    }
+                    accounts.ensure(&id, &name);
+                    accounts.save(&paths.accounts())?;
+                    id
+                }
+                (None, None) => {
+                    return Err(io::Error::other(
+                        "name the account: --account ID or --new NAME",
+                    ));
+                }
+            };
+            let context =
+                cmdterm_remote::enroll::Context::new(paths.clone(), identity.public().clone());
+            let invite = context
+                .invite(&account, label.as_deref())
+                .map_err(io::Error::other)?;
+            println!("{}", invite.code);
+            eprintln!(
+                "valid for {} minutes, for one device of {account}",
+                invite.expires_in / 60
+            );
+            Ok(0)
+        }
+        Command::Accounts => {
+            let accounts = cmdterm_remote::accounts::Accounts::load(&paths.accounts())?;
+            for account in &accounts.accounts {
+                println!("{}	{}", account.id, account.name);
+                for device in &account.devices {
+                    let fingerprint = device
+                        .public_key()
+                        .map(|k| k.grouped_fingerprint())
+                        .unwrap_or_default();
+                    println!("  {}	{fingerprint}", device.name);
+                }
+            }
+            Ok(0)
+        }
+        Command::Forget { name } => {
+            let forgotten = cmdterm_remote::enroll::forget_machine(paths, &name)?
+                .ok_or_else(|| io::Error::other(format!("no machine is called {name}")))?;
+            eprintln!("forgot {}", forgotten.name);
+            Ok(0)
+        }
+        Command::Pair { address, code, own } => {
+            let device = cmdterm_remote::enroll::me(paths, Vec::new());
+            let (name, joined) = cmdterm_remote::enroll::pair(paths, &address, &code, device, own)?;
+            if own && joined.server.kind != cmdterm_remote::book::Kind::Desktop {
+                eprintln!("{name} is a server for several people, so it gets no access here");
+            }
+            eprintln!("paired with {name}");
+            Ok(0)
+        }
+        Command::Login { address } => {
+            let device = cmdterm_remote::enroll::me(paths, Vec::new());
+            let (name, joined) =
+                cmdterm_remote::enroll::login(paths, &address, device, |prompt| {
+                    let url = prompt
+                        .verification_uri_complete
+                        .as_deref()
+                        .unwrap_or(&prompt.verification_uri);
+                    eprintln!("Open {url} and enter {}", prompt.user_code);
+                })?;
+            eprintln!("logged in to {name} as {}", joined.account.name);
+            Ok(0)
+        }
+        Command::Machines => {
+            let book = cmdterm_remote::book::Book::load(&paths.book());
+            for machine in &book.machines {
+                println!(
+                    "{}	{:?}	{}",
+                    machine.name,
+                    machine.kind,
+                    machine.addresses.join(" ")
+                );
+            }
+            Ok(0)
+        }
         Command::Keygen => {
             let identity = paths.load_identity()?;
             if let Err(error) = paths.keep_identity() {
@@ -376,6 +510,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
                 host: (vm_only || host).then_some(host),
                 projects: (projects || no_projects).then_some(projects),
                 storage,
+                guest: false,
             };
             let line = options.prefix(line.trim());
             keys::authorize(&paths.authorized_keys(), &line)?;

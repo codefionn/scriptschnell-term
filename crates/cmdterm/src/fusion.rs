@@ -15,6 +15,13 @@
 //! did not answer is asked again after [`RETRY`], doubling up to [`REFRESH`],
 //! and every machine is asked at once when this one wakes from sleep.
 //!
+//! A project's settings live with the project ([`ProjectConfig`]): the answer
+//! carries them, a change here goes to the machine at once, and a change
+//! made on another device arrives with the next answer. Each side's settings
+//! are compared with the ones both last agreed on, so an edit made while the
+//! machine was away is sent once it is back. When both sides changed, the
+//! machine's win.
+//!
 //! [`Project::fused`]: crate::state::Project::fused
 
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -22,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use cmdterm_env::{Environment, RemoteTarget};
-use cmdterm_remote::projects::{self, SharedProject};
+use cmdterm_remote::projects::{self, ProjectConfig, SharedProject};
 use schnellui::RedrawSignal;
 
 use crate::ext::Event;
@@ -65,6 +72,34 @@ pub struct Fusion {
     found: Shared<Vec<Listing>>,
     /// Asks every machine now. `None` until the first machine is fused.
     kick: Option<mpsc::Sender<()>>,
+    /// Project settings on their way to their machine, by project.
+    sent: std::collections::HashMap<u64, ProjectConfig>,
+}
+
+/// What to do about the settings of a project after its machine answered.
+#[derive(Debug, PartialEq, Eq)]
+enum Sync {
+    /// Both sides have the same.
+    Agree,
+    /// The machine's are newer.
+    Take,
+    /// This side's are newer.
+    Send,
+}
+
+/// Compares this side's settings with the machine's, given what both last
+/// agreed on.
+fn compare(here: &ProjectConfig, agreed: Option<&ProjectConfig>, there: &ProjectConfig) -> Sync {
+    // Before the first agreement, settings somebody made beat none.
+    let none = ProjectConfig::default();
+    let agreed = agreed.unwrap_or(&none);
+    if here == there {
+        Sync::Agree
+    } else if there == agreed {
+        Sync::Send
+    } else {
+        Sync::Take
+    }
 }
 
 /// When the worker asks one machine next.
@@ -280,6 +315,20 @@ impl Workspace {
     /// sidebar, or takes the ones it showed away again.
     pub fn set_fused(&self, address: &str, on: bool) {
         let address = RemoteTarget::new(address).address;
+        self.set_fused_quietly(&address, on);
+        self.fuse_from_settings();
+        let tr = self.tr();
+        if on {
+            self.toast_done((tr.toast_fused)(&address));
+        } else {
+            self.toast_done((tr.toast_unfused)(&address));
+        }
+        self.borrow_mut().dirty.settings = true;
+    }
+
+    /// [`Self::set_fused`] without asking the machines again or a toast.
+    pub(crate) fn set_fused_quietly(&self, address: &str, on: bool) {
+        let address = RemoteTarget::new(address).address;
         let gone: Vec<u64> = {
             let mut inner = self.borrow_mut();
             let fused = &mut inner.settings.remote.fused;
@@ -307,14 +356,6 @@ impl Workspace {
         for id in gone {
             self.drop_project(id);
         }
-        self.fuse_from_settings();
-        let tr = self.tr();
-        if on {
-            self.toast_done((tr.toast_fused)(&address));
-        } else {
-            self.toast_done((tr.toast_unfused)(&address));
-        }
-        self.borrow_mut().dirty.settings = true;
     }
 
     /// Keeps a fused project the user removes out of the sidebar, so the
@@ -354,6 +395,7 @@ impl Workspace {
     /// stays until the user leaves it.
     pub(crate) fn apply_fusion(&self) {
         let listings = self.borrow().fusion.found.get();
+        self.apply_configs(&listings);
         let mut added = Vec::new();
         let mut gone = Vec::new();
         {
@@ -405,6 +447,12 @@ impl Workspace {
                     );
                     if let Some(new) = inner.state.project_mut(id) {
                         new.fused = true;
+                        if let Some(config) = &project.config
+                            && config.check().is_ok()
+                        {
+                            new.set_config(config);
+                            new.shared_config = Some(config.clone());
+                        }
                     }
                     added.push(id);
                 }
@@ -449,11 +497,147 @@ impl Workspace {
         self.save();
     }
 
+    /// Brings the settings of projects known here in line with what their
+    /// machines answered.
+    fn apply_configs(&self, listings: &[Listing]) {
+        let mut take = Vec::new();
+        let mut agreed = false;
+        {
+            let mut inner = self.borrow_mut();
+            let inner = &mut *inner;
+            for listing in listings {
+                let Ok(shared) = &listing.projects else {
+                    continue;
+                };
+                let env = environment(&listing.address);
+                for project in &mut inner.state.projects {
+                    if project.is_global() || project.env != env {
+                        continue;
+                    }
+                    let Some(there) = (shared.iter())
+                        .find(|s| s.root == project.root)
+                        .and_then(|s| s.config.as_ref())
+                        .filter(|config| config.check().is_ok())
+                    else {
+                        continue;
+                    };
+                    inner.fusion.sent.remove(&project.id);
+                    let here = project.config();
+                    match compare(&here, project.shared_config.as_ref(), there) {
+                        Sync::Agree => {
+                            agreed |= project.shared_config.as_ref() != Some(there);
+                            project.shared_config = Some(there.clone());
+                        }
+                        Sync::Take => take.push((project.id, there.clone())),
+                        Sync::Send => {
+                            agreed |= project.shared_config.as_ref() != Some(there);
+                            project.shared_config = Some(there.clone());
+                            inner.fusion.sent.insert(project.id, here.clone());
+                            send_config(project.env.clone(), project.root.clone(), here, None);
+                        }
+                    }
+                }
+            }
+        }
+        for (id, config) in &take {
+            self.take_project_config(*id, config, true);
+        }
+        if agreed || !take.is_empty() {
+            self.save();
+        }
+    }
+
+    /// Gives project `id` the settings another device made. `agreed` when they
+    /// come from the project's own machine. The caller saves.
+    pub(crate) fn take_project_config(&self, id: u64, config: &ProjectConfig, agreed: bool) {
+        let jj = {
+            let mut inner = self.borrow_mut();
+            let inner = &mut *inner;
+            let Some(project) = inner.state.project_mut(id) else {
+                return;
+            };
+            let jj = project.jj != config.jj;
+            project.set_config(config);
+            if agreed {
+                project.shared_config = Some(config.clone());
+            }
+            for live in inner.live.get(&id).into_iter().flat_map(|w| w.values()) {
+                for (_, panel) in &live.panels {
+                    if let crate::workspace::LivePanel::Explore(explore) = panel {
+                        explore.set_project_base(config.base.clone());
+                    }
+                }
+            }
+            inner.dirty.settings |= inner.settings_ui.open;
+            jj
+        };
+        if jj {
+            self.reread_project(id);
+        }
+    }
+
+    /// Sends the settings of remote projects that changed here to their
+    /// machines. Called with every save: a comparison per remote project,
+    /// and a thread for each that changed.
+    pub(crate) fn push_project_configs(&self) {
+        let mut inner = self.borrow_mut();
+        let inner = &mut *inner;
+        for project in &inner.state.projects {
+            // Without an agreement the machine keeps no settings, or its
+            // first answer is still to come and settles it.
+            let Some(agreed) = &project.shared_config else {
+                continue;
+            };
+            let here = project.config();
+            if here == *agreed || inner.fusion.sent.get(&project.id) == Some(&here) {
+                continue;
+            }
+            inner.fusion.sent.insert(project.id, here.clone());
+            send_config(
+                project.env.clone(),
+                project.root.clone(),
+                here,
+                inner.fusion.kick.clone(),
+            );
+        }
+    }
+
     /// Sets what the worker found, as if it had asked. For tests.
     #[cfg(test)]
     pub fn fake_fusion(&self, listings: Vec<Listing>) {
         self.borrow().fusion.found.set(listings);
     }
+}
+
+/// Sends project settings to their machine on a thread, then asks the
+/// machines again through `kick`. One that does not take them now gets them
+/// after its next answer.
+fn send_config(
+    env: Environment,
+    root: std::path::PathBuf,
+    config: ProjectConfig,
+    kick: Option<mpsc::Sender<()>>,
+) {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(
+        move || match projects::configure(&env, &root, &config, ASK_TIMEOUT) {
+            Ok(()) => {
+                if let Some(kick) = kick {
+                    let _ = kick.send(());
+                }
+            }
+            Err(error) => crate::logs::info(
+                "remote",
+                format!(
+                    "{} did not take the settings of {}: {error}",
+                    env.label(),
+                    root.display()
+                ),
+            ),
+        },
+    );
 }
 
 /// The VCS of a shared project, as `state.json` names it.
@@ -475,6 +659,7 @@ mod tests {
             name: name.into(),
             root: PathBuf::from(root),
             vcs: "git".into(),
+            config: None,
         }
     }
 
@@ -584,6 +769,56 @@ mod tests {
         ws.set_fused(ADDRESS, false);
         assert!(fused_roots(&ws).is_empty());
         assert!(!ws.is_fused(ADDRESS));
+    }
+
+    #[test]
+    fn settings_follow_a_project_to_every_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("state.json")),
+            SettingsStore::new(root.join("settings.json")),
+            &root.join("extensions"),
+        );
+        ws.borrow_mut().settings.remote.fused.push(FusedMachine {
+            address: ADDRESS.into(),
+            hidden: Vec::new(),
+        });
+        let with = |config: &ProjectConfig| SharedProject {
+            config: Some(config.clone()),
+            ..shared("app", "/srv/app")
+        };
+        let base = |name: &str| ProjectConfig {
+            base: Some(name.into()),
+            ..ProjectConfig::default()
+        };
+        let here = || ws.borrow().state.projects[0].config();
+
+        // A new project comes with its settings, and later changes arrive.
+        let mut there = base("develop");
+        there.writable = vec!["/srv/data".into()];
+        there.runtime = Some("sandbox".into());
+        answer(&ws, vec![with(&there)]);
+        assert_eq!(here(), there);
+        answer(&ws, vec![with(&base("next"))]);
+        assert_eq!(here(), base("next"));
+
+        // A change here is sent once, and an answer from before it does not
+        // undo it.
+        let id = ws.borrow().state.projects[0].id;
+        ws.set_project_base(id, "mine");
+        assert_eq!(ws.borrow().fusion.sent.get(&id), Some(&base("mine")));
+        answer(&ws, vec![with(&base("next"))]);
+        assert_eq!(here(), base("mine"));
+        answer(&ws, vec![with(&base("mine"))]);
+        assert!(ws.borrow().fusion.sent.is_empty());
+
+        // One git would read as an option is not taken.
+        answer(&ws, vec![with(&base("--output=x"))]);
+        assert_eq!(here(), base("mine"));
+        // An older server that keeps no settings changes none.
+        answer(&ws, vec![shared("app", "/srv/app")]);
+        assert_eq!(here(), base("mine"));
     }
 
     #[test]

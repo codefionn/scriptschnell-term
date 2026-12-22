@@ -20,6 +20,7 @@ use super::settings::{
 use super::theme::Scheme;
 use super::{Fill, Named, truncate};
 use crate::machines::{FolderUse, ImageJob, MachineText, Probe, VmField};
+use crate::pairing::PairText;
 use crate::vpn::{Peer, State, Vpn};
 use crate::workspace::{FolderTarget, Workspace};
 use cmdterm_remote::image;
@@ -438,27 +439,14 @@ fn compute_form(ws: &Workspace) -> (String, String, Option<String>) {
 }
 
 pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
-    let (
-        files,
-        form_address,
-        key_line,
-        typing_key,
-        typing_address,
-        focus,
-        probe,
-        serving,
-        listen,
-        family,
-        tr,
-    ) = {
+    let (files, typing_address, typing_key, key_line, focus, probe, serving, listen, family, tr) = {
         let inner = ws.borrow();
         let ui = &inner.settings_ui.machines;
         (
             ui.files.clone(),
-            ui.form.address.clone(),
-            ui.form.key_line.clone(),
-            ui.form.typing_key,
             ui.form.typing_address,
+            ui.form.typing_key,
+            ui.form.key_line.clone(),
             inner.regions.settings_focus,
             ui.probe.get(),
             inner.serving.as_ref().map(|s| s.bound),
@@ -467,50 +455,329 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             inner.tr,
         )
     };
+    // The one field that keeps focus through a rebuild: the one typed in
+    // last.
+    let typing = ws.borrow().settings_ui.machines.pairing.typing;
+    let focus_for = |field: Option<PairText>| (typing_address && typing == field).then_some(focus);
     let mut column = Column::new().width(page_width()).gap(GAP / 2.0);
 
-    // This machine, with the steps that pair two machines first.
-    column = column.child(section_title(tr.this_machine));
-    column = column.child(note(scheme, tr.pairing_steps));
-    let fingerprint = files
-        .own_key
-        .as_ref()
-        .map(|k| grouped(&k.fingerprint()))
-        .unwrap_or_default();
-    let copy = ws.clone();
-    let copy_width = super::text_button_width(tr.copy_key_short, 13.0).max(BUTTON_WIDTH * 1.4);
-    // The fingerprint is set in the terminal font, where 0 and O or 1, l
-    // and I differ, because people compare it by eye to pair machines.
+    column = you_rows(ws, scheme, column, &files.book, focus_for);
+    column = book_rows(ws, scheme, column, &files, &probe);
+    column = add_rows(
+        ws,
+        scheme,
+        column,
+        &files,
+        probe,
+        family.as_deref(),
+        focus_for,
+    );
+    column = join_rows(ws, scheme, column, serving, family.as_deref());
+
+    // Other machines connecting to this one: off until the switch is on.
     column = column.child(
-        Row::new()
-            .width(page_width())
-            .align(Align::Center)
-            .child(
-                Pad::insets(EdgeInsets {
-                    left: ROW_PAD,
-                    ..EdgeInsets::default()
-                })
+        Pad::insets(EdgeInsets {
+            top: GAP / 2.0,
+            ..EdgeInsets::default()
+        })
+        .child(section_title(tr.connections_here)),
+    );
+    let serve = ws.clone();
+    // 0.0.0.0 is no address anyone dials; it means every interface.
+    let shown = |address: &str| match address.rsplit_once(':') {
+        Some(("0.0.0.0" | "[::]" | "::", port)) => (tr.any_address)(port),
+        _ => address.to_owned(),
+    };
+    let status = match serving {
+        Some(bound) => (tr.serving_on)(&shown(&bound.to_string())),
+        None => (tr.serve_on)(&shown(&listen)),
+    };
+    column = column.child(switch(
+        scheme,
+        tr.serve_machine,
+        status,
+        serving.is_some(),
+        move |on| serve.set_serving(on),
+    ));
+    // What connecting machines reach does nothing while nobody may
+    // connect, so the section shows only once serving is on.
+    if serving.is_some() {
+        column = column.child(
+            Pad::insets(EdgeInsets {
+                top: GAP / 2.0,
+                ..EdgeInsets::default()
+            })
+            .child(section_title(tr.when_machines_connect)),
+        );
+        let offer = ws.clone();
+        let vms_note = if files.config.firecracker.is_some() {
+            tr.offer_host_note
+        } else {
+            tr.offer_host_no_vms
+        };
+        column = column.child(switch(
+            scheme,
+            tr.offer_host,
+            vms_note.to_owned(),
+            files.config.offer_host,
+            move |on| offer.set_offer_host(on),
+        ));
+        let share = ws.clone();
+        column = column.child(switch(
+            scheme,
+            tr.share_projects,
+            tr.share_projects_note.to_owned(),
+            files.config.offer_host && files.config.share_projects,
+            move |on| share.set_share_projects(on),
+        ));
+        let web_links = ws.clone();
+        column = column.child(switch(
+            scheme,
+            tr.web_links_vm_only,
+            tr.web_links_vm_only_note.to_owned(),
+            files.config.web_links_vm_only,
+            move |on| web_links.set_web_links_vm_only(on),
+        ));
+    }
+    if let Some(error) = &files.config_error {
+        column = column.child(label(scheme, (tr.error)(&truncate(error, 70))));
+    }
+
+    // What terminals on those machines may do with this machine's keys.
+    column = column.child(section_title(tr.keys_on_machines));
+    let (signing_on, agent_on) = ws.forwards_on();
+    let signing = ws.clone();
+    column = column.child(switch(
+        scheme,
+        tr.forward_signing,
+        tr.forward_signing_note.to_owned(),
+        signing_on,
+        move |on| signing.set_forward_signing(on),
+    ));
+    let agent = ws.clone();
+    column = column.child(switch(
+        scheme,
+        tr.forward_ssh_agent,
+        tr.forward_ssh_agent_note.to_owned(),
+        agent_on,
+        move |on| agent.set_forward_ssh_agent(on),
+    ));
+
+    let compute = ws.borrow().settings.compute.clone();
+    column = compute_section(ws, scheme, column, None, &compute, compute_form(ws));
+
+    // Keys, machines trusted the old way and allowed keys: still there,
+    // out of the way.
+    let advanced = ws.borrow().settings_ui.machines.pairing.advanced;
+    let toggle = ws.clone();
+    let toggle_text = if advanced {
+        tr.hide_advanced
+    } else {
+        tr.show_advanced
+    };
+    column = column.child(
+        Pad::insets(EdgeInsets {
+            top: GAP,
+            ..EdgeInsets::default()
+        })
+        .child(
+            quiet_button(toggle_text, toggle_text)
+                .width(super::text_button_width(toggle_text, 13.0).max(BUTTON_WIDTH))
+                .on_click(move || toggle.toggle_remote_advanced()),
+        ),
+    );
+    if advanced {
+        column = column.child(section_title(tr.advanced_title));
+        column = own_key_row(ws, scheme, column, &files, family.as_deref());
+        column = column.child(section_title(tr.trusted_by_key));
+        column = column.child(note(scheme, tr.trusted_by_key_note));
+        // Machines the book lists have their row above.
+        let hosts: Vec<(String, PublicKey)> = (files.known_hosts.iter())
+            .filter(|(address, key)| {
+                files.book.resolve(address).is_none() && files.book.by_key(key).is_none()
+            })
+            .cloned()
+            .collect();
+        if hosts.is_empty() {
+            column = column.child(label(scheme, tr.no_known_machines));
+        }
+        column = known_host_rows(ws, scheme, column, &hosts, &family);
+        let trust = ws.clone();
+        let address_empty = ws
+            .borrow()
+            .settings_ui
+            .machines
+            .form
+            .address
+            .trim()
+            .is_empty();
+        let trust_width = super::text_button_width(tr.trust_by_key, 13.0).max(BUTTON_WIDTH);
+        column = column.child(
+            Row::new()
+                .width(page_width())
+                .align(Align::Center)
+                .gap(GAP)
                 .child(
                     Column::new()
-                        .width(page_width() - copy_width - ROW_PAD)
-                        .gap(4.0)
-                        .child(Text::new(tr.your_key).size(13.0))
-                        .child(mono_line(
-                            scheme,
-                            &fingerprint,
-                            family.as_deref(),
-                            (tr.your_key_named)(&fingerprint),
-                        )),
+                        .width(page_width() - trust_width - GAP)
+                        .child(label(scheme, tr.trust_by_key_note)),
+                )
+                .child(
+                    button(tr.add_machine, tr.trust_by_key)
+                        .width(trust_width)
+                        .disabled(address_empty)
+                        .on_click(move || trust.probe_machine()),
                 ),
+        );
+        column = allowed_key_rows(
+            ws, scheme, column, &files, serving, key_line, typing_key, focus, &family,
+        );
+    }
+
+    page(tr.section_remote, column)
+}
+
+/// A field of the page's own, see [`PairText`]: named `name`, with `hint`
+/// shown while it is empty, and `submit` on Enter.
+#[allow(clippy::too_many_arguments)]
+fn pair_input(
+    ws: &Workspace,
+    scheme: &Scheme,
+    field: PairText,
+    name: &'static str,
+    hint: String,
+    value: String,
+    width: f32,
+    focus: Option<ComponentRef>,
+    submit: impl Fn() + 'static,
+) -> Box<dyn View> {
+    let typed = ws.clone();
+    let input = TextInput::new(value)
+        .text_size(INPUT_TEXT_SIZE)
+        .hint(hint)
+        .height(INPUT_HEIGHT)
+        .width(width)
+        .on_input(move |value| typed.set_pair_text(field, value))
+        .on_submit(submit);
+    match focus {
+        Some(focus) => Box::new(hinted(scheme, Named(name.into(), input.with_ref(focus)))),
+        None => Box::new(hinted(scheme, Named(name.into(), input))),
+    }
+}
+
+/// Text in the danger color, for what failed.
+fn danger(scheme: &Scheme, text: String) -> impl View + use<> {
+    Column::new().width(page_width()).child(ThemeProvider::new(
+        schnellui::widgets::Theme {
+            text: scheme.lanes[3],
+            ..scheme.theme()
+        },
+        Text::new(text).size(13.0).wrap(WrapMode::Word),
+    ))
+}
+
+/// You: what pairing means, the person's name and this machine's.
+fn you_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    book: &cmdterm_remote::book::Book,
+    focus_for: impl Fn(Option<PairText>) -> Option<ComponentRef>,
+) -> Column {
+    let tr = ws.tr();
+    column = column.child(section_title(tr.you_title));
+    column = column.child(note(scheme, tr.you_note));
+    let (owner, this_name) = {
+        let inner = ws.borrow();
+        let pairing = &inner.settings_ui.machines.pairing;
+        (
+            pairing.owner.clone().unwrap_or_else(|| book.owner.clone()),
+            pairing
+                .this_name
+                .clone()
+                .unwrap_or_else(|| book.name.clone()),
+        )
+    };
+    let half = ((page_width() - GAP) / 2.0).floor();
+    let (save_owner, save_name) = (ws.clone(), ws.clone());
+    column.child(
+        Row::new()
+            .width(page_width())
+            .gap(GAP)
+            .child(
+                Column::new()
+                    .width(half)
+                    .gap(4.0)
+                    .child(label(scheme, tr.owner_name))
+                    .child(pair_input(
+                        ws,
+                        scheme,
+                        PairText::Owner,
+                        tr.owner_name,
+                        tr.owner_name.to_owned(),
+                        owner,
+                        half,
+                        focus_for(Some(PairText::Owner)),
+                        move || save_owner.save_owner(),
+                    )),
             )
             .child(
-                button(tr.copy_key_short, tr.copy_key_short)
-                    .width(copy_width)
-                    .on_click(move || copy.copy_own_key()),
+                Column::new()
+                    .width(half)
+                    .gap(4.0)
+                    .child(label(scheme, tr.this_machine_name))
+                    .child(pair_input(
+                        ws,
+                        scheme,
+                        PairText::ThisName,
+                        tr.this_machine_name,
+                        book.this_name(),
+                        this_name,
+                        half,
+                        focus_for(Some(PairText::ThisName)),
+                        move || save_name.save_this_name(),
+                    )),
             ),
-    );
-    // Machines this one connects to.
-    column = column.child(section_title(tr.known_machines));
+    )
+}
+
+/// What a machine of the book is: its kind, with the account on a server.
+fn kind_text(tr: &'static crate::i18n::Strings, machine: &cmdterm_remote::book::Machine) -> String {
+    use cmdterm_remote::book::Kind;
+    match (machine.kind, &machine.account) {
+        (Kind::Desktop, _) => tr.kind_desktop.to_owned(),
+        (Kind::Server, Some(account)) => (tr.kind_server_account)(account),
+        (Kind::Server, None) => tr.kind_server.to_owned(),
+        (Kind::Ssh, _) => tr.kind_ssh.to_owned(),
+    }
+}
+
+/// Your machines: one row per machine of the book, desktops first, then
+/// servers and SSH hosts, and after them the machines projects wait for
+/// but this one does not trust.
+fn book_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    files: &crate::machines::MachineFiles,
+    probe: &Probe,
+) -> Column {
+    use crate::machines::{Reach, Trouble};
+    use cmdterm_remote::book::Kind;
+    let tr = ws.tr();
+    column = column.child(section_title(tr.your_machines));
+    column = column.child(note(scheme, tr.your_machines_note));
+    let mut machines: Vec<&cmdterm_remote::book::Machine> = files.book.machines.iter().collect();
+    let rank = |kind: Kind| match kind {
+        Kind::Desktop => 0,
+        Kind::Server => 1,
+        Kind::Ssh => 2,
+    };
+    machines.sort_by(|a, b| {
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut untrusted: Vec<String> = {
         let inner = ws.borrow();
         let projects = (inner.state.projects.iter())
@@ -520,15 +787,581 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             .chain(projects)
             .map(|address| cmdterm_remote::jump::split(address).1)
             .filter(|address| !files.known_hosts.iter().any(|(known, _)| known == address))
+            .filter(|address| files.book.resolve(address).is_none())
             .map(str::to_owned)
             .collect()
     };
     untrusted.sort();
     untrusted.dedup();
-    if files.known_hosts.is_empty() && untrusted.is_empty() {
-        column = column.child(label(scheme, tr.no_known_machines));
-        column = column.child(note(scheme, tr.headless_hint));
+    if machines.is_empty() && untrusted.is_empty() {
+        column = column.child(label(scheme, tr.no_machines));
     }
+    let reach = ws.borrow().settings_ui.machines.reach.get();
+    let armed = ws.borrow().settings_ui.machines.forget_armed.clone();
+    // The buttons fit their words, which are longer in German.
+    let action_width = |text: &str| super::text_button_width(text, 13.0).max(BUTTON_WIDTH);
+    let (open_width, session_width, remove_width) = (
+        action_width(tr.open),
+        action_width(tr.session),
+        action_width(tr.remove).max(action_width(tr.remove_confirm)),
+    );
+    let actions_width = open_width + session_width + remove_width + CONTROL_GAP * 2.0;
+    for (index, machine) in machines.into_iter().enumerate() {
+        // A little more room between machines than inside one.
+        if index > 0 {
+            column = column.child(Fill::new(1.0, 4.0, schnellui::scene::Color::TRANSPARENT));
+        }
+        let name = machine.name.clone();
+        let remote = machine.kind != Kind::Ssh;
+        let mut subtitle = kind_text(tr, machine);
+        if !machine.addresses.is_empty() {
+            subtitle.push_str(" · ");
+            subtitle.push_str(&machine.addresses.join(", "));
+        }
+        let (open, session, remove) = (ws.clone(), ws.clone(), ws.clone());
+        let (home, session_name, remove_name) = (machine.home(), name.clone(), name.clone());
+        // Checks go by the address locations carry.
+        let checked = cmdterm_env::RemoteTarget::new(&name).address;
+        let found = match reach.get(&checked) {
+            Some(Reach::Trouble(trouble)) if remote => Some(trouble.clone()),
+            _ => None,
+        };
+        let is_armed = armed.as_deref() == Some(format!("book:{name}").as_str());
+        let mut buttons = Row::new().align(Align::Center).gap(CONTROL_GAP).child(
+            button((tr.open_on)(&name), tr.open)
+                .width(open_width)
+                .on_click(move || open.open_project_at(&home)),
+        );
+        if remote {
+            buttons = buttons.child(
+                button((tr.session_on)(&name), tr.session)
+                    .width(session_width)
+                    .disabled(found.is_some())
+                    .on_click(move || session.open_session_on(&session_name)),
+            );
+        }
+        // Quiet on every row; the second click it asks for is outlined.
+        let remove_button = if is_armed {
+            button((tr.remove_confirm_named)(&name), tr.remove_confirm)
+        } else {
+            quiet_button((tr.remove_named)(&name), tr.remove)
+        };
+        buttons = buttons.child(
+            remove_button
+                .width(remove_width)
+                .on_click(move || remove.remove_machine_clicked(&remove_name)),
+        );
+        let about = Column::new()
+            .width(page_width() - actions_width - CONTROL_GAP)
+            .gap(2.0)
+            .child(Text::new(name.clone()).size(14.0).ellipsis())
+            .child(ThemeProvider::new(
+                scheme.muted_theme(),
+                Text::new(subtitle).size(12.5).wrap(WrapMode::Word),
+            ));
+        column = column.child(
+            Row::new()
+                .width(page_width())
+                .align(Align::Center)
+                .gap(CONTROL_GAP)
+                .justify(Justify::SpaceBetween)
+                .child(about)
+                .child(buttons),
+        );
+        // What the check on opening the page found, in the danger color
+        // when it keeps this machine from working.
+        if remote {
+            let status = match (reach.get(&checked), &found) {
+                (_, Some(trouble)) => trouble.short(tr),
+                (Some(Reach::Online), None) => tr.machine_online.to_owned(),
+                _ => tr.machine_checking.to_owned(),
+            };
+            column = column.child(if found.is_some() {
+                Box::new(danger(scheme, status)) as Box<dyn View>
+            } else {
+                Box::new(Column::new().width(page_width()).child(ThemeProvider::new(
+                    scheme.muted_theme(),
+                    Text::new(status).size(12.5).wrap(WrapMode::Word),
+                )))
+            });
+        }
+        if is_armed {
+            let note = if machine.kind == Kind::Desktop {
+                tr.remove_desktop_note
+            } else {
+                tr.remove_machine_note
+            };
+            column = column.child(label(scheme, note(&name)));
+        }
+        // A machine that does not let this one in has no projects to show.
+        if !remote
+            || matches!(
+                found,
+                Some(Trouble::Changed(_) | Trouble::Refused(_) | Trouble::Untrusted)
+            )
+        {
+            continue;
+        }
+        let fuse = ws.clone();
+        let fused = name.clone();
+        column = column.child(
+            Row::new()
+                .width(page_width())
+                .align(Align::Center)
+                .gap(GAP)
+                .child(Named(
+                    (tr.fuse_named)(&name).into(),
+                    ThemeProvider::new(
+                        scheme.switch_theme(),
+                        Switch::new(machine.projects)
+                            .on_toggle(move |on| fuse.set_machine_projects(&fused, on)),
+                    ),
+                ))
+                .child(label(scheme, tr.show_projects)),
+        );
+        if machine.projects
+            && let Some(shared) = ws.fused_shared(&name)
+        {
+            column = column.child(label(
+                scheme,
+                match shared {
+                    0 => tr.shares_none.to_owned(),
+                    count => (tr.shares_projects)(count),
+                },
+            ));
+        }
+    }
+    untrusted_rows(ws, scheme, column, untrusted, probe)
+}
+
+/// Machines that projects wait for but this one does not trust (any
+/// more): the way to fetch their key and trust them.
+fn untrusted_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    untrusted: Vec<String>,
+    probe: &Probe,
+) -> Column {
+    let tr = ws.tr();
+    for address in untrusted {
+        let trust = ws.clone();
+        let target = address.clone();
+        let trust_width = super::text_button_width(tr.trust_machine, 13.0).max(BUTTON_WIDTH);
+        // While its key is fetched or shown under the address field, that
+        // is the one way to trust it.
+        // A fetch the machine turned away: say so, and Trust… waits.
+        let busy = matches!(
+            &probe,
+            Probe::Failed { address: fetched, error } if *fetched == address
+                && matches!(crate::machines::Trouble::of(error), Some(crate::machines::Trouble::Busy(_)))
+        );
+        let probed = match &probe {
+            Probe::Fetching(fetched) => *fetched == address,
+            Probe::Unknown {
+                address: fetched, ..
+            }
+            | Probe::Failed {
+                address: fetched, ..
+            } => *fetched == address,
+            _ => false,
+        };
+        let mut row = Row::new()
+            .width(page_width())
+            .align(Align::Center)
+            .justify(Justify::SpaceBetween)
+            .gap(CONTROL_GAP)
+            .child(
+                Column::new()
+                    .width(page_width() - trust_width - CONTROL_GAP)
+                    .gap(2.0)
+                    .child(Text::new(address.clone()).size(14.0).ellipsis())
+                    .child(ThemeProvider::new(
+                        schnellui::widgets::Theme {
+                            text: scheme.lanes[3],
+                            ..scheme.theme()
+                        },
+                        Text::new(if busy {
+                            tr.machine_busy
+                        } else {
+                            tr.waiting_untrusted
+                        })
+                        .size(12.5)
+                        .wrap(WrapMode::Word),
+                    )),
+            );
+        if !probed || busy {
+            row = row.child(
+                button((tr.trust_machine_named)(&address), tr.trust_machine)
+                    .width(trust_width)
+                    .disabled(busy)
+                    .on_click(move || trust.compare_machine_key(&target)),
+            );
+        }
+        column = column.child(row);
+    }
+    column
+}
+
+/// Add a machine: pairing with a code, single sign-on on a server, and
+/// SSH hosts.
+fn add_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    files: &crate::machines::MachineFiles,
+    probe: Probe,
+    family: Option<&str>,
+    focus_for: impl Fn(Option<PairText>) -> Option<ComponentRef>,
+) -> Column {
+    use crate::pairing::PairJob;
+    let tr = ws.tr();
+    let (address, code, ssh, ssh_error, job) = {
+        let inner = ws.borrow();
+        let ui = &inner.settings_ui.machines;
+        (
+            ui.form.address.clone(),
+            ui.pairing.code.clone(),
+            ui.pairing.ssh.clone(),
+            ui.pairing.ssh_error.clone(),
+            ui.pairing.job.get(),
+        )
+    };
+    column = column.child(section_title(tr.add_a_machine));
+    column = column.child(note(scheme, tr.add_machine_note));
+    let own_width = super::text_button_width(tr.pair_own, 13.0).max(BUTTON_WIDTH);
+    let join_width = super::text_button_width(tr.join_server, 13.0).max(BUTTON_WIDTH);
+    let code_width = 160.0;
+    let address_width = page_width() - code_width - GAP / 2.0;
+    let (own, join) = (ws.clone(), ws.clone());
+    let typed = ws.clone();
+    // Enter pairs nothing: whether the other machine is the user's own is
+    // theirs to say, with one of the two buttons.
+    let address_field = TextInput::new(address)
+        .text_size(INPUT_TEXT_SIZE)
+        .hint(tr.machine_address)
+        .height(INPUT_HEIGHT)
+        .width(address_width)
+        .on_input(move |value| typed.set_pair_address(value));
+    let address_view: Box<dyn View> = match focus_for(None) {
+        Some(focus) => Box::new(hinted(scheme, address_field.with_ref(focus))),
+        None => Box::new(hinted(scheme, address_field)),
+    };
+    column = column.child(
+        Row::new()
+            .width(page_width())
+            .align(Align::Center)
+            .gap(GAP / 2.0)
+            .child(address_view)
+            .child(pair_input(
+                ws,
+                scheme,
+                PairText::Code,
+                tr.pairing_code,
+                tr.pairing_code.to_owned(),
+                code,
+                code_width,
+                focus_for(Some(PairText::Code)),
+                || {},
+            )),
+    );
+    // Two buttons, since only the user knows whether the other machine is
+    // their own.
+    column = column.child(
+        Row::new()
+            .align(Align::Center)
+            .gap(GAP / 2.0)
+            .child(
+                button(tr.pair_own, tr.pair_own)
+                    .width(own_width)
+                    .disabled(job.busy())
+                    .on_click(move || own.pair_machine(true)),
+            )
+            .child(
+                button(tr.join_server, tr.join_server)
+                    .width(join_width)
+                    .disabled(job.busy())
+                    .on_click(move || join.pair_machine(false)),
+            ),
+    );
+    column = column.child(note(scheme, tr.pair_kinds_note));
+    // What pairing or the login is doing.
+    let cancel_button = |name: &'static str| {
+        let cancel = ws.clone();
+        button(name, tr.cancel)
+            .width(BUTTON_WIDTH)
+            .on_click(move || cancel.cancel_pair_job())
+    };
+    match &job {
+        PairJob::Idle => {}
+        PairJob::Pairing(address) => {
+            column = column.child(label(scheme, (tr.pairing_with)(address)))
+        }
+        PairJob::Asking(address) => column = column.child(label(scheme, (tr.sso_asking)(address))),
+        PairJob::Paired(name) => column = column.child(label(scheme, (tr.paired_with)(name))),
+        PairJob::LoggedIn { name, account } => {
+            column = column.child(label(scheme, (tr.logged_in)(name, account)));
+        }
+        PairJob::Failed(error) => column = column.child(danger(scheme, error.clone())),
+        PairJob::TrustFirst(_) => {}
+        PairJob::Prompt { url, code } => {
+            let copy = ws.clone();
+            let copied = code.clone();
+            let copy_width = super::text_button_width(tr.copy_code, 13.0).max(BUTTON_WIDTH);
+            column = column
+                .child(label(scheme, (tr.sso_prompt)(url, code)))
+                .child(mono_line(scheme, code, family, (tr.code_named)(code)))
+                .child(
+                    Row::new()
+                        .gap(GAP)
+                        .child(
+                            button(tr.copy_code, tr.copy_code)
+                                .width(copy_width)
+                                .on_click(move || copy.copy_login_code(copied.clone())),
+                        )
+                        .child(cancel_button(tr.cancel_login)),
+                );
+        }
+    }
+    // A login that waits for the server's key to be trusted: the fetched
+    // key with Trust and log in.
+    let login_key = match (&job, &probe) {
+        (PairJob::TrustFirst(waiting), Probe::Unknown { address, key }) if waiting == address => {
+            Some((address.clone(), grouped(&key.fingerprint())))
+        }
+        _ => None,
+    };
+    match login_key {
+        Some((address, fingerprint)) => {
+            let trust = ws.clone();
+            let trust_width = super::text_button_width(tr.trust_and_login, 13.0).max(BUTTON_WIDTH);
+            column = column.child(
+                Column::new()
+                    .width(page_width())
+                    .gap(GAP / 2.0)
+                    .child(label(scheme, (tr.compare_key)(&address)))
+                    .child(mono_line(
+                        scheme,
+                        &fingerprint,
+                        family,
+                        (tr.server_key_named)(&address, &fingerprint),
+                    ))
+                    .child(
+                        Row::new()
+                            .gap(GAP)
+                            .child(
+                                button((tr.trust_and_login_named)(&address), tr.trust_and_login)
+                                    .width(trust_width)
+                                    .on_click(move || trust.trust_and_login()),
+                            )
+                            .child(cancel_button(tr.cancel)),
+                    ),
+            );
+        }
+        None => column = column.child(probe_view(ws, scheme, probe)),
+    }
+    // Single sign-on, for servers that offer it.
+    let login = ws.clone();
+    let login_width = super::text_button_width(tr.sso_login, 13.0).max(BUTTON_WIDTH);
+    column = column.child(
+        Row::new()
+            .width(page_width())
+            .align(Align::Center)
+            .gap(GAP)
+            .child(
+                Column::new()
+                    .width(page_width() - login_width - GAP)
+                    .child(label(scheme, tr.sso_note)),
+            )
+            .child(
+                quiet_button(tr.sso_login, tr.sso_login)
+                    .width(login_width)
+                    .disabled(job.busy())
+                    .on_click(move || login.login_with_sso()),
+            ),
+    );
+
+    // SSH hosts, with the ones ~/.ssh/config names that are not added yet.
+    column = column.child(section_title(tr.add_ssh_title));
+    let add = ws.clone();
+    let add_submit = ws.clone();
+    let add_width = super::text_button_width(tr.add, 13.0).max(BUTTON_WIDTH);
+    column = column.child(
+        Row::new()
+            .width(page_width())
+            .align(Align::Center)
+            .gap(GAP / 2.0)
+            .child(pair_input(
+                ws,
+                scheme,
+                PairText::Ssh,
+                tr.ssh_destination,
+                tr.ssh_destination.to_owned(),
+                ssh,
+                page_width() - add_width - GAP / 2.0,
+                focus_for(Some(PairText::Ssh)),
+                move || add_submit.add_ssh_machine(None),
+            ))
+            .child(
+                button(tr.add_ssh, tr.add)
+                    .width(add_width)
+                    .on_click(move || add.add_ssh_machine(None)),
+            ),
+    );
+    if let Some(error) = ssh_error {
+        column = column.child(danger(scheme, error));
+    }
+    let suggested: Vec<&String> = (files.ssh_hosts.iter())
+        .filter(|host| {
+            !files.book.machines.iter().any(|m| {
+                m.kind == cmdterm_remote::book::Kind::Ssh && m.addresses.first() == Some(*host)
+            })
+        })
+        .take(12)
+        .collect();
+    if !suggested.is_empty() {
+        column = column.child(label(scheme, tr.ssh_from_config));
+        for chunk in suggested.chunks(4) {
+            let mut row = Row::new().gap(CONTROL_GAP).align(Align::Center);
+            for host in chunk {
+                let add = ws.clone();
+                let target = (*host).clone();
+                row = row.child(
+                    quiet_button((tr.add_ssh_named)(host), "")
+                        .display((*host).clone())
+                        .width(super::text_button_width(host, 13.0).max(BUTTON_WIDTH))
+                        .on_click(move || add.add_ssh_machine(Some(&target))),
+                );
+            }
+            column = column.child(row);
+        }
+    }
+    column
+}
+
+/// Let another device join: the pairing code this machine shows, and the
+/// addresses to type with it.
+fn join_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    serving: Option<SocketAddr>,
+    family: Option<&str>,
+) -> Column {
+    use schnellui::widgets::{TerminalCell, TerminalGrid, TerminalGridModel, TerminalGridPoint};
+    let tr = ws.tr();
+    let (shown, error) = {
+        let inner = ws.borrow();
+        let pairing = &inner.settings_ui.machines.pairing;
+        (pairing.shown.clone(), pairing.code_error.clone())
+    };
+    column = column.child(section_title(tr.join_title));
+    let Some(shown) = shown.filter(|_| serving.is_some()) else {
+        column = column.child(note(scheme, tr.join_note));
+        let show = ws.clone();
+        column = column.child(
+            button(tr.show_code, tr.show_code)
+                .width(super::text_button_width(tr.show_code, 13.0).max(BUTTON_WIDTH))
+                .on_click(move || show.show_pairing_code()),
+        );
+        if let Some(error) = error {
+            column = column.child(danger(scheme, error));
+        }
+        return column;
+    };
+    // Large, in the terminal font, where 0 and O differ, since it is read
+    // off this screen and typed on another.
+    let columns = shown.code.chars().count().max(1);
+    let mut model = TerminalGridModel::with_colors(columns, 1, scheme.ink, scheme.rail);
+    for (index, ch) in shown.code.chars().enumerate() {
+        if let Some(cell) = model.cell_mut(TerminalGridPoint {
+            row: 0,
+            column: index,
+        }) {
+            *cell = TerminalCell::new(ch.to_string(), scheme.ink, scheme.rail);
+        }
+    }
+    let grid = TerminalGrid::new(model)
+        .font_size(26.0)
+        .label((tr.code_named)(&shown.code));
+    let grid: Box<dyn View> = match family {
+        Some(family) => Box::new(grid.font_family(family.to_owned())),
+        None => Box::new(grid),
+    };
+    column = column.child(grid).child(note(scheme, tr.code_note));
+    let addresses = match serving {
+        Some(bound) => {
+            let vpn: Vec<std::net::IpAddr> = (ws.borrow().settings_ui.machines.vpn.get().networks)
+                .iter()
+                .filter_map(|network| network.this.as_ref())
+                .flat_map(|peer| peer.ips.iter().copied())
+                .collect();
+            crate::served::reachable_addresses(bound, &vpn)
+        }
+        None => Vec::new(),
+    };
+    if !addresses.is_empty() {
+        column = column.child(label(scheme, (tr.code_addresses)(&addresses.join(", "))));
+    }
+    let cancel = ws.clone();
+    column.child(
+        button(tr.cancel_code, tr.cancel)
+            .width(BUTTON_WIDTH)
+            .on_click(move || cancel.cancel_pairing_code()),
+    )
+}
+
+/// This machine's key fingerprint with Copy key.
+fn own_key_row(
+    ws: &Workspace,
+    scheme: &Scheme,
+    column: Column,
+    files: &crate::machines::MachineFiles,
+    family: Option<&str>,
+) -> Column {
+    let tr = ws.tr();
+    let fingerprint = files
+        .own_key
+        .as_ref()
+        .map(|k| grouped(&k.fingerprint()))
+        .unwrap_or_default();
+    let copy = ws.clone();
+    let copy_width = super::text_button_width(tr.copy_key_short, 13.0).max(BUTTON_WIDTH * 1.4);
+    // The fingerprint is set in the terminal font, where 0 and O or 1, l
+    // and I differ, because people compare it by eye.
+    column.child(
+        Row::new()
+            .width(page_width())
+            .align(Align::Center)
+            .child(
+                Column::new()
+                    .width(page_width() - copy_width)
+                    .gap(4.0)
+                    .child(Text::new(tr.your_key).size(13.0))
+                    .child(mono_line(
+                        scheme,
+                        &fingerprint,
+                        family,
+                        (tr.your_key_named)(&fingerprint),
+                    )),
+            )
+            .child(
+                button(tr.copy_key_short, tr.copy_key_short)
+                    .width(copy_width)
+                    .on_click(move || copy.copy_own_key()),
+            ),
+    )
+}
+
+/// The rows of machines `known_hosts` trusts that the book does not list.
+fn known_host_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    hosts: &[(String, PublicKey)],
+    family: &Option<String>,
+) -> Column {
+    let tr = ws.tr();
     let reach = ws.borrow().settings_ui.machines.reach.get();
     let waiting_for: Vec<String> = (ws.borrow().state.waiting.iter())
         .map(|w| w.address.clone())
@@ -544,7 +1377,7 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     );
     let forget_armed = ws.borrow().settings_ui.machines.forget_armed.clone();
     let actions_width = open_width + session_width + forget_width + CONTROL_GAP * 2.0;
-    for (address, key) in &files.known_hosts {
+    for (address, key) in hosts {
         let open = ws.clone();
         let session = ws.clone();
         let forget = ws.clone();
@@ -746,199 +1579,24 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             );
         }
     }
-    // Machines that projects wait for but this one does not trust (any
-    // more): the way to fetch their key and trust them.
-    for address in untrusted {
-        let trust = ws.clone();
-        let target = address.clone();
-        let trust_width = super::text_button_width(tr.trust_machine, 13.0).max(BUTTON_WIDTH);
-        // While its key is fetched or shown under the address field, that
-        // is the one way to trust it.
-        // A fetch the machine turned away: say so, and Trust… waits.
-        let busy = matches!(
-            &probe,
-            Probe::Failed { address: fetched, error } if *fetched == address
-                && matches!(crate::machines::Trouble::of(error), Some(crate::machines::Trouble::Busy(_)))
-        );
-        let probed = match &probe {
-            Probe::Fetching(fetched) => *fetched == address,
-            Probe::Unknown {
-                address: fetched, ..
-            }
-            | Probe::Failed {
-                address: fetched, ..
-            } => *fetched == address,
-            _ => false,
-        };
-        let mut row = Row::new()
-            .width(page_width())
-            .align(Align::Center)
-            .justify(Justify::SpaceBetween)
-            .gap(CONTROL_GAP)
-            .child(
-                Column::new()
-                    .width(page_width() - trust_width - CONTROL_GAP)
-                    .gap(2.0)
-                    .child(Text::new(address.clone()).size(14.0).ellipsis())
-                    .child(ThemeProvider::new(
-                        schnellui::widgets::Theme {
-                            text: scheme.lanes[3],
-                            ..scheme.theme()
-                        },
-                        Text::new(if busy {
-                            tr.machine_busy
-                        } else {
-                            tr.waiting_untrusted
-                        })
-                        .size(12.5)
-                        .wrap(WrapMode::Word),
-                    )),
-            );
-        if !probed || busy {
-            row = row.child(
-                button((tr.trust_machine_named)(&address), tr.trust_machine)
-                    .width(trust_width)
-                    .disabled(busy)
-                    .on_click(move || trust.compare_machine_key(&target)),
-            );
-        }
-        column = column.child(row);
-    }
-    let connect = ws.clone();
-    let add_width = super::text_button_width(tr.add, 13.0).max(BUTTON_WIDTH);
-    let no_address = form_address.trim().is_empty();
-    let fetching = matches!(probe, Probe::Fetching(_));
-    // The fetched key under the field has its own Trust and Cancel.
-    let shown_for_field = matches!(
-        &probe,
-        Probe::Unknown { address, .. } if address == form_address.trim()
-    );
-    column = column.child(
-        Row::new()
-            .width(page_width())
-            .align(Align::Center)
-            .gap(GAP / 2.0)
-            .child({
-                let field = input(
-                    ws,
-                    MachineText::Address,
-                    tr.machine_address,
-                    form_address,
-                    page_width() - add_width - GAP / 2.0,
-                );
-                // Enter adds the machine, like the Add button beside it.
-                let enter = connect.clone();
-                let field = if fetching {
-                    field
-                } else {
-                    field.on_submit(move || enter.probe_machine())
-                };
-                let view: Box<dyn View> = if typing_address {
-                    Box::new(hinted(scheme, field.with_ref(focus)))
-                } else {
-                    Box::new(hinted(scheme, field))
-                };
-                view
-            })
-            .child(
-                button(tr.add_machine, tr.add)
-                    .width(add_width)
-                    .height(INPUT_HEIGHT)
-                    .disabled(no_address || fetching || shown_for_field)
-                    .on_click(move || connect.probe_machine()),
-            ),
-    );
-    column = column.child(probe_view(ws, scheme, probe));
-    column = column.child(label(scheme, tr.remote_note));
+    column
+}
 
-    // What terminals on those machines may do with this machine's keys.
-    column = column.child(section_title(tr.keys_on_machines));
-    let (signing_on, agent_on) = ws.forwards_on();
-    let signing = ws.clone();
-    column = column.child(switch(
-        scheme,
-        tr.forward_signing,
-        tr.forward_signing_note.to_owned(),
-        signing_on,
-        move |on| signing.set_forward_signing(on),
-    ));
-    let agent = ws.clone();
-    column = column.child(switch(
-        scheme,
-        tr.forward_ssh_agent,
-        tr.forward_ssh_agent_note.to_owned(),
-        agent_on,
-        move |on| agent.set_forward_ssh_agent(on),
-    ));
-    // Other machines connecting to this one: off until the switch is on.
-    column = column.child(
-        Pad::insets(EdgeInsets {
-            top: GAP / 2.0,
-            ..EdgeInsets::default()
-        })
-        .child(section_title(tr.connections_here)),
-    );
-    let serve = ws.clone();
-    // 0.0.0.0 is no address anyone dials; it means every interface.
-    let shown = |address: &str| match address.rsplit_once(':') {
-        Some(("0.0.0.0" | "[::]" | "::", port)) => (tr.any_address)(port),
-        _ => address.to_owned(),
-    };
-    let status = match serving {
-        Some(bound) => (tr.serving_on)(&shown(&bound.to_string())),
-        None => (tr.serve_on)(&shown(&listen)),
-    };
-    column = column.child(switch(
-        scheme,
-        tr.serve_machine,
-        status,
-        serving.is_some(),
-        move |on| serve.set_serving(on),
-    ));
-    // What connecting machines reach does nothing while nobody may
-    // connect, so the section shows only once serving is on.
-    if serving.is_some() {
-        column = column.child(
-            Pad::insets(EdgeInsets {
-                top: GAP / 2.0,
-                ..EdgeInsets::default()
-            })
-            .child(section_title(tr.when_machines_connect)),
-        );
-        let offer = ws.clone();
-        let vms_note = if files.config.firecracker.is_some() {
-            tr.offer_host_note
-        } else {
-            tr.offer_host_no_vms
-        };
-        column = column.child(switch(
-            scheme,
-            tr.offer_host,
-            vms_note.to_owned(),
-            files.config.offer_host,
-            move |on| offer.set_offer_host(on),
-        ));
-        let share = ws.clone();
-        column = column.child(switch(
-            scheme,
-            tr.share_projects,
-            tr.share_projects_note.to_owned(),
-            files.config.offer_host && files.config.share_projects,
-            move |on| share.set_share_projects(on),
-        ));
-        let web_links = ws.clone();
-        column = column.child(switch(
-            scheme,
-            tr.web_links_vm_only,
-            tr.web_links_vm_only_note.to_owned(),
-            files.config.web_links_vm_only,
-            move |on| web_links.set_web_links_vm_only(on),
-        ));
-    }
-    if let Some(error) = &files.config_error {
-        column = column.child(label(scheme, (tr.error)(&truncate(error, 70))));
-    }
-
+/// The keys allowed to connect to this machine, and the field to allow one.
+#[allow(clippy::too_many_arguments)]
+fn allowed_key_rows(
+    ws: &Workspace,
+    scheme: &Scheme,
+    mut column: Column,
+    files: &crate::machines::MachineFiles,
+    serving: Option<SocketAddr>,
+    key_line: String,
+    typing_key: bool,
+    focus: ComponentRef,
+    family: &Option<String>,
+) -> Column {
+    let tr = ws.tr();
+    let forget_armed = ws.borrow().settings_ui.machines.forget_armed.clone();
     // Keys that may connect to this machine.
     column = column.child(section_title(tr.allowed_keys));
     // Keys can be allowed ahead of time, but they do nothing until the
@@ -1090,10 +1748,7 @@ pub fn remote_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     }
     column = column.child(note(scheme, tr.vms_only_note));
 
-    let compute = ws.borrow().settings.compute.clone();
-    column = compute_section(ws, scheme, column, None, &compute, compute_form(ws));
-
-    page(tr.section_remote, column)
+    column
 }
 
 /// The switches under an allowed key: whether it gets the host's shell and
