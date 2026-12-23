@@ -5,6 +5,18 @@ organized by version-control project and worktree (Git, Mercurial and optional J
 Worktrees run locally, over SSH, on remote machines or VMs, in devcontainers or in
 sandboxes, with built-in coding agent integrations and Lua extensions.
 
+## This project solves
+
+- Agent to agent communication
+- Spawning of agent threads
+- Cross-agent communication and spawning
+- Solving "I need human" via UI issues so the user doesn't have frequently check threads
+- Handle memory OOM's gracefully
+- Recover crashed agents and running agents after a restart
+- Sandboxing (on Linux, other platforms have to limited containerization features)
+- Virtualization for agents
+- Cross-machine communication and management
+
 ![scriptschnell-term with a project of three worktrees in the rail, a terminal after a test run and the file panel showing a Rust source file](docs/screenshot.png)
 
 Built on [SchnellUI](https://github.com/codefionn/schnellui), `cmdterm-vt`,
