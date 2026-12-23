@@ -31,6 +31,7 @@ use super::rail::branch_name;
 use super::settings::SettingsSection;
 use super::{Closed, Fill, Named, tail_path, truncate};
 use crate::agents::Agent;
+use crate::closing::Close;
 use crate::i18n::Strings;
 use crate::keymap;
 use crate::workspace::{FolderTarget, Inner, Workspace, clone_url, parse_location};
@@ -1809,7 +1810,7 @@ impl Workspace {
             Action::MovePaneToTab => self.move_pane_to_tab(),
             Action::CloseTab => {
                 if let Some(index) = self.with_active(|live| live.map(|live| live.active)) {
-                    self.close_tab(index);
+                    self.ask_close(Close::Tab(index));
                 }
             }
             Action::RemoveWorktree { project, path } => self.remove_worktree(project, &path, false),

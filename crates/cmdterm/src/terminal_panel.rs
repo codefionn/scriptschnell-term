@@ -229,6 +229,9 @@ pub struct TerminalPanel {
     pub remote_session: Option<String>,
     /// Where [`Self::remote_session`] runs, to end it when the panel closes.
     pub remote_env: Option<cmdterm_env::Environment>,
+    /// Whether the terminal attached to a remote session of an earlier run,
+    /// which may still run what was started then.
+    pub attached: bool,
     /// The control socket as the shell in [`Self::remote_session`] knows
     /// it, saved with the panel.
     pub session_control: Option<crate::state::SessionControl>,
@@ -287,6 +290,7 @@ impl TerminalPanel {
             control: None,
             remote_session: None,
             remote_env: None,
+            attached: false,
             session_control: None,
             told_hidden: Cell::new(false),
             clipboard: None,

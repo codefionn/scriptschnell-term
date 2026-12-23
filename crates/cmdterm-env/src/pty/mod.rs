@@ -21,7 +21,7 @@ mod windows;
 #[cfg(unix)]
 pub use unix::{Child, ChildKiller, Pty, PtyReader, PtyWriter};
 #[cfg(windows)]
-pub use windows::{Child, ChildKiller, Pty, PtyReader, PtyWriter};
+pub use windows::{Child, ChildKiller, Pty, PtyReader, PtyWriter, descendants};
 
 /// The terminal name a child gets unless the builder sets or removes `TERM`.
 pub const DEFAULT_TERM: &str = "xterm-256color";

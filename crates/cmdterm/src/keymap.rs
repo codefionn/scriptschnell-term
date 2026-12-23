@@ -14,6 +14,7 @@ use crate::state::{DEFAULT_KEYMAP, SplitAxis};
 use schnellui::raw_keyboard::{Key, NamedKey};
 use schnellui::{RawInputState, RawKeyEvent, Shortcut};
 
+use crate::closing::Close;
 use crate::workspace::{MAX_PANES, Workspace};
 
 /// Most chords in one sequence, such as tmux's `Ctrl+B %`.
@@ -1127,7 +1128,7 @@ impl Workspace {
             Action::Tasks => self.open_tasks(),
             Action::ClosePanel => {
                 if let Some(id) = self.pane_panel_id(pane) {
-                    self.close_panel(id);
+                    self.ask_close(Close::Pane(id));
                 }
             }
             Action::ClosePane => self.close_pane(),
@@ -1141,7 +1142,7 @@ impl Workspace {
             Action::Tab(n) => self.select_tab(usize::from(*n) - 1),
             Action::CloseTab => {
                 if let Some(index) = self.with_active(|live| live.map(|live| live.active)) {
-                    self.close_tab(index);
+                    self.ask_close(Close::Tab(index));
                 }
             }
             Action::MovePaneToTab => self.move_pane_to_tab(),

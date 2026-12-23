@@ -22,6 +22,7 @@ use schnellui_icons_md::{MdIcon, outlined};
 
 use super::theme::active_lane;
 use super::{Fill, TAB_HEIGHT};
+use crate::closing::Close;
 use crate::workspace::{LivePanel, Workspace};
 
 /// Side of the square `+` button after the last tab.
@@ -737,7 +738,7 @@ pub fn tabs(ws: &Workspace, width: f32) -> impl View + use<> {
                             let tab = if icon_only {
                                 tab
                             } else {
-                                tab.on_close(move || close.close_tab(index))
+                                tab.on_close(move || close.ask_close(Close::Tab(index)))
                                     .close_in_tab_order(active)
                             };
                             // The shown tab takes focus for `focus_tabs`.
@@ -1095,11 +1096,13 @@ fn tab_menu(
         let others = ws.clone();
         menu = menu.item(
             ContextMenuItem::new(tr.close_other_tabs)
-                .on_select(move || others.close_other_tabs(index)),
+                .on_select(move || others.ask_close(Close::OtherTabs(index))),
         );
     }
     let close = ws.clone();
-    menu.item(ContextMenuItem::new(tr.close_tab).on_select(move || close.close_tab(index)))
+    menu.item(
+        ContextMenuItem::new(tr.close_tab).on_select(move || close.ask_close(Close::Tab(index))),
+    )
 }
 
 #[cfg(test)]

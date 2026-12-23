@@ -27,6 +27,7 @@ use super::theme::Scheme;
 use super::{Closed, truncate};
 use crate::state::{GuardEntry, Project};
 
+use crate::closing::Close;
 use crate::control::{FileChange, Outcome, SettingOp, Target};
 use crate::workspace::Workspace;
 
@@ -196,7 +197,8 @@ impl Workspace {
 
     pub fn approval_is_open(&self) -> bool {
         let inner = self.borrow();
-        inner.pending_approval().is_some()
+        inner.closing.is_some()
+            || inner.pending_approval().is_some()
             || inner.pending_change().is_some()
             || inner.pending_suggestion().is_some()
             || inner.pending_launch().is_some()
@@ -706,6 +708,11 @@ impl Workspace {
 /// The overlay: a dialog while a question waits, an empty slot otherwise.
 pub fn approval(ws: &Workspace, viewport: Size) -> Box<dyn View> {
     let inner = ws.borrow();
+    // The user asked for this one just now, so it comes before what waits.
+    if inner.closing.is_some() {
+        drop(inner);
+        return closing(ws, viewport);
+    }
     let Some(question) = inner.pending_approval() else {
         let (change_waits, suggestion_waits) = (
             inner.pending_change().is_some(),
@@ -935,6 +942,53 @@ fn dialog(name: &'static str, scheme: &Scheme, width: f32, body: Column, footer:
         .gap(12.0)
         .child(body)
         .child(footer)
+}
+
+/// The question before a tab or pane closes: what still runs there.
+fn closing(ws: &Workspace, viewport: Size) -> Box<dyn View> {
+    let inner = ws.borrow();
+    let Some(closing) = inner.closing.clone() else {
+        return Box::new(Closed);
+    };
+    let (scheme, tr, focus) = (inner.scheme, inner.tr, inner.regions.approval_focus);
+    drop(inner);
+    let width = content_width(viewport);
+    let question = match closing.what {
+        Close::Pane(_) => tr.close_pane_question,
+        Close::Tab(_) => tr.close_tab_question,
+        Close::OtherTabs(_) => tr.close_other_tabs_question,
+    };
+    let mut programs = Column::new().width(width).gap(2.0);
+    const SHOWN: usize = 12;
+    for running in closing.running.iter().take(SHOWN) {
+        let name = truncate(&running.name, LONG);
+        programs = programs.child(line(if running.certain {
+            name
+        } else {
+            (tr.close_maybe_running)(&name)
+        }));
+    }
+    if closing.running.len() > SHOWN {
+        let more = closing.running.len() - SHOWN;
+        programs = programs.child(note(scheme, (tr.close_more_running)(more)));
+    }
+    let body = Column::new()
+        .width(width)
+        .gap(6.0)
+        .child(heading(question))
+        .child(note(scheme, tr.close_note))
+        .child(programs);
+    let (close, cancel, dismiss) = (ws.clone(), ws.clone(), ws.clone());
+    let footer = footer(
+        width,
+        Vec::new(),
+        refuse_button(tr.cancel, move || cancel.answer_close(false)).with_ref(focus),
+        allow_button(tr.close_anyway, move || close.answer_close(true)),
+    );
+    Box::new(
+        dialog(tr.close_dialog, scheme, width, body, footer)
+            .on_dismiss(move || dismiss.answer_close(false)),
+    )
 }
 
 /// The dialog for an extension change: which terminal asks, what it

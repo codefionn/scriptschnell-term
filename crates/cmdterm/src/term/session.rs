@@ -108,6 +108,8 @@ struct Shared {
     attention: Arc<AttentionCell>,
     /// The child wrote something, so it runs its own code by now.
     heard: AtomicBool,
+    /// The child got keys, a paste or other text, from the user or the app.
+    got_input: AtomicBool,
 }
 
 /// Writes go to the PTY. Shared between the reader thread (replies), input
@@ -156,12 +158,14 @@ impl Shared {
     }
 
     fn key_down(&self, code: KeyCode, mods: Mods) {
+        self.got_input.store(true, Ordering::Release);
         self.send(|term, out| {
             term.encode_key(code, mods, KeyEventKind::Press, None, out);
         });
     }
 
     fn paste(&self, text: &str) {
+        self.got_input.store(true, Ordering::Release);
         self.send(|term, out| term.encode_paste(text, out));
     }
 }
@@ -207,6 +211,7 @@ impl TerminalSession {
             exit: AtomicU64::new(EXIT_NONE),
             attention,
             heard: AtomicBool::new(false),
+            got_input: AtomicBool::new(false),
         });
 
         let reader_shared = shared.clone();
@@ -394,6 +399,11 @@ impl TerminalSession {
         self.shared.attention.note_input();
     }
 
+    /// Whether the program got keys, a paste or other text since it started.
+    pub fn got_input(&self) -> bool {
+        self.shared.got_input.load(Ordering::Acquire)
+    }
+
     pub fn size(&self) -> TermSize {
         self.size.lock().map(|size| *size).unwrap_or(TermSize {
             cols: 80,
@@ -448,6 +458,7 @@ impl TerminalSession {
 
     /// Writes raw bytes to the child's input.
     pub fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.shared.got_input.store(true, Ordering::Release);
         self.writer.send(bytes)
     }
 

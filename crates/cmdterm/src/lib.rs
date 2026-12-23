@@ -8,6 +8,7 @@ mod blocklists;
 mod browser;
 mod bundle;
 mod clipboard;
+mod closing;
 pub mod container;
 // The control socket needs Unix sockets, and `fix` relays a Unix PTY.
 #[cfg_attr(not(unix), allow(dead_code))]

@@ -92,6 +92,12 @@ A new terminal (`Ctrl+Shift+T`) opens a new tab. Splitting (`Ctrl+Shift+D` side 
 Closing a pane (`Ctrl+Shift+X`) stops its shell; closing a tab (`Ctrl+Shift+W`) stops
 every shell in it. Each tab holds up to 8 panes.
 
+When a program still runs there, such as a build, an editor or a coding agent, the app
+lists it and asks first. `Enter` cancels. A shell waiting at its prompt closes without a
+question, and jobs it runs in the background do not count. Over SSH, on remote machines
+and in containers the app cannot see the processes, so it asks once you typed into the
+shell, unless the shell marks its prompts (OSC 133, as fish does) and waits at one.
+
 You can also rearrange tabs and panes with the mouse:
 
 - Drag a tab along the strip to reorder tabs.

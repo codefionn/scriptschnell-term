@@ -1697,7 +1697,7 @@ fn each_tab_keeps_its_own_panes() {
     assert_eq!(ws.focused_pane(), 1);
 
     // Closing a tab stops every shell in it.
-    ws.close_tab(1);
+    ws.ask_close(crate::closing::Close::Tab(1));
     assert_eq!(tab_count(&ws), 1);
     assert_eq!(panel_ids(&ws), first_tab);
 
@@ -1711,10 +1711,126 @@ fn each_tab_keeps_its_own_panes() {
     assert_eq!((tabs.len(), active), (2, 0));
 
     // Closing the other tabs from the second tab's menu leaves it, shown.
-    ws.close_other_tabs(1);
+    ws.ask_close(crate::closing::Close::OtherTabs(1));
     assert_eq!(tab_count(&ws), 1);
     assert_eq!(panel_ids(&ws), [first_tab[1]]);
     assert_eq!(shown(&ws), [first_tab[1]]);
+}
+
+/// Closing a tab with a running program asks, with Cancel focused; a shell
+/// at its prompt and a program that ended close right away.
+#[test]
+fn closing_a_tab_with_a_running_program_asks_first() {
+    use crate::closing::Close;
+    use crate::i18n::EN;
+    use schnellui::a11y::Role;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    crate::fit_grid(&ws, VIEWPORT);
+    use_plain_sh(&ws);
+    let run = |script: &str, title: &str| {
+        let argv = vec!["sh".into(), "-c".into(), script.into()];
+        ws.open_terminal(Some(argv), Some(title.into()));
+    };
+
+    // An idle shell closes without a question.
+    ws.open_terminal(Some(vec!["sh".into()]), None);
+    assert_eq!(tab_count(&ws), 2);
+    ws.ask_close(Close::Tab(1));
+    assert!(!ws.approval_is_open());
+    assert_eq!(tab_count(&ws), 1);
+
+    // So does a program that ended.
+    run("exit 0", "over");
+    let over = ws.active_terminal().unwrap();
+    wait_until(|| over.session.exit_code().is_some());
+    ws.ask_close(Close::Tab(1));
+    assert!(!ws.approval_is_open());
+    assert_eq!(tab_count(&ws), 1);
+
+    run("sleep 60", "long build");
+    let ids = panel_ids(&ws);
+    ws.take_dirty();
+    ws.ask_close(Close::Tab(1));
+    assert!(ws.take_dirty().approval);
+    assert!(ws.approval_is_open());
+    assert_eq!(panel_ids(&ws), ids, "nothing closes before the answer");
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.replace_subtree(ws.regions().approval, crate::ui::approval(&ws, VIEWPORT))
+        .unwrap();
+    app.frame();
+    let json = app.a11y_json();
+    assert!(json.contains(EN.close_tab_question), "{json}");
+    assert!(json.contains("long build"), "{json}");
+    let cancel = app.find_widget(Role::Button, Some(EN.cancel)).unwrap();
+    assert_eq!(app.resolve_ref(ws.regions().approval_focus), Some(cancel));
+    app.dispatch_click(cancel);
+    assert!(!ws.approval_is_open());
+    assert_eq!(panel_ids(&ws), ids);
+
+    // The question for the other tabs leaves the idle shell out, and the
+    // answer closes those tabs even if their order changed meanwhile.
+    run("sleep 60", "server");
+    ws.ask_close(Close::OtherTabs(2));
+    let running: Vec<String> = (ws.borrow().closing.as_ref().unwrap().running.iter())
+        .map(|running| running.name.clone())
+        .collect();
+    assert_eq!(running, ["long build"]);
+    ws.reorder_tab(2, 0);
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let close = app
+        .find_widget(Role::Button, Some(EN.close_anyway))
+        .unwrap();
+    app.dispatch_click(close);
+    assert!(!ws.approval_is_open());
+    assert_eq!(tab_count(&ws), 1);
+    assert_eq!(ws.active_terminal().unwrap().title(), "server");
+
+    // The focused pane asks as well.
+    ws.close_pane();
+    assert!(ws.approval_is_open());
+    ws.answer_close(true);
+    assert!(panel_ids(&ws).is_empty());
+}
+
+/// The program a shell runs is found by its process group, also in a
+/// sandbox, where the shell has a group of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_counts_as_running_only_while_it_runs_a_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    crate::fit_grid(&ws, VIEWPORT);
+    let runtimes = if bwrap_works() {
+        vec![crate::state::Runtime::Sandbox, crate::state::Runtime::Host]
+    } else {
+        vec![crate::state::Runtime::Host]
+    };
+    for runtime in runtimes {
+        ws.borrow_mut().settings.default_runtime = runtime;
+        ws.open_terminal(None, None);
+        let terminal = ws.active_terminal().unwrap();
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        app.frame();
+        assert_eq!(terminal.running(), None);
+        wait_until(|| terminal.session.revision() > 1);
+        let typed = app.dispatch_focused_input(FocusedInputEvent::Ime(RawImeEvent::Commit(
+            "sleep 60\r".into(),
+        )));
+        assert!(typed.is_handled(), "the terminal has focus");
+        wait_until(|| {
+            terminal
+                .running()
+                .is_some_and(|running| running.certain && running.name == "sleep 60")
+        });
+        app.dispatch_focused_input(FocusedInputEvent::Ime(RawImeEvent::Commit("\u{3}".into())));
+        wait_until(|| terminal.running().is_none());
+    }
 }
 
 #[test]

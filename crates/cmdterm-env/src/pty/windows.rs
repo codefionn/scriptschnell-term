@@ -22,6 +22,9 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -48,6 +51,51 @@ impl Drop for Handle {
             CloseHandle(self.0);
         }
     }
+}
+
+/// The program names of the processes below process `pid`, such as
+/// `cargo.exe`: its children, theirs and so on. Empty when the process
+/// table cannot be read. A parent's id may have gone to another process
+/// since, so a stranger can be among them.
+pub fn descendants(pid: u32) -> Vec<String> {
+    // SAFETY: the call takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snapshot = Handle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut processes = Vec::new();
+    // SAFETY: the snapshot is open and `entry` is a live local with its
+    // size set, here and in the loop.
+    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while more != 0 {
+        let name = &entry.szExeFile;
+        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        processes.push((
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+            String::from_utf16_lossy(&name[..end]),
+        ));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    let mut known = vec![pid];
+    let mut names = Vec::new();
+    let mut next = 0;
+    while let Some(&parent) = known.get(next) {
+        next += 1;
+        for (id, of, name) in &processes {
+            if *of == parent && !known.contains(id) {
+                known.push(*id);
+                names.push(name.clone());
+            }
+        }
+    }
+    names
 }
 
 fn coord(size: PtySize) -> COORD {

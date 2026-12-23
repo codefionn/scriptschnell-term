@@ -30,6 +30,7 @@ use schnellui::text::TextShaper;
 use schnellui::widgets::{DockPosition, TerminalCellMetrics};
 
 use crate::browser::BrowserPanel;
+use crate::closing::Close;
 use crate::debug_browser::DebugBrowserPanel;
 use crate::explore::{ExplorePanel, Mode as ExploreMode};
 use crate::files::FilesPanel;
@@ -401,6 +402,17 @@ impl LiveWorktree {
             }
         }
         self.panel(focused)
+    }
+
+    /// The panels in the tabs `pick` picks by index.
+    pub(crate) fn panels_of_tabs(&self, pick: impl Fn(usize) -> bool) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if pick(index) {
+                tab.layout.for_each(&mut |id| ids.push(id));
+            }
+        }
+        ids
     }
 
     /// Index of the tab that holds panel `id`.
@@ -964,6 +976,8 @@ pub struct Inner {
     control: Option<Option<crate::control::Server>>,
     /// The control socket's revision the approval overlay last showed.
     control_seen: u64,
+    /// The close that waits for an answer because programs still run.
+    pub(crate) closing: Option<crate::closing::Closing>,
     /// Allowed launches waiting for their new worktree, by project.
     pub(crate) launches: Vec<(u64, crate::control::Launch)>,
     /// Allowed launches into another project, waiting for its repository
@@ -1206,6 +1220,7 @@ impl Workspace {
             control: None,
             control_seen: 0,
             pending_login: None,
+            closing: None,
             launches: Vec::new(),
             unloaded_launches: Vec::new(),
             launches_allowed: Vec::new(),
@@ -2429,33 +2444,9 @@ impl Workspace {
         self.save();
     }
 
-    /// Stops every panel of tab `index` and removes the tab.
-    pub fn close_tab(&self, index: usize) {
-        self.close_tabs(|tab| tab == index);
-    }
-
-    /// Stops the panels of every tab but `index` and removes those tabs,
-    /// so tab `index` is left, shown.
-    pub fn close_other_tabs(&self, index: usize) {
-        self.select_tab(index);
-        self.close_tabs(|tab| tab != index);
-    }
-
-    /// Stops every panel of the tabs `close` picks by index and removes
-    /// the tabs.
-    fn close_tabs(&self, close: impl Fn(usize) -> bool) {
-        let ids: Vec<u64> = self.with_active(|live| {
-            let mut ids = Vec::new();
-            for (index, tab) in live
-                .into_iter()
-                .flat_map(|live| live.tabs.iter().enumerate())
-            {
-                if close(index) {
-                    tab.layout.for_each(&mut |id| ids.push(id));
-                }
-            }
-            ids
-        });
+    /// Stops the panels `ids` of the active worktree. Tabs without a pane
+    /// left go away.
+    pub(crate) fn close_panels(&self, ids: &[u64]) {
         let mut inner = self.0.borrow_mut();
         if let Some(live) = inner.active_live_mut() {
             live.panels.retain(|(id, panel)| {
@@ -2467,6 +2458,7 @@ impl Workspace {
             });
             live.normalize();
             inner.dirty.main = true;
+            inner.mark_agent_focus();
         }
         drop(inner);
         self.resize_active();
@@ -2769,10 +2761,11 @@ impl Workspace {
         self.save();
     }
 
-    /// Stops the panel in the focused pane, which closes the pane.
+    /// Closes the focused pane, after a question when a program still runs
+    /// in it.
     pub fn close_pane(&self) {
         if let Some(id) = self.pane_panel_id(self.focused_pane()) {
-            self.close_panel(id);
+            self.ask_close(Close::Pane(id));
         }
     }
 
@@ -6232,12 +6225,11 @@ impl Inner {
                     crate::runtime::TermEnv::Ready(_) => (None, None),
                     crate::runtime::TermEnv::Waiting(_) => (None, session.clone()),
                 };
+                let attached = remote_env.is_some() && session.is_some();
                 // The agent saved with the terminal resumes its session, unless
                 // the terminal attaches to a remote session it still runs in.
                 let resume = match (env, agent) {
-                    (crate::runtime::TermEnv::Ready(_), Some(agent))
-                        if !(remote_env.is_some() && session.is_some()) =>
-                    {
+                    (crate::runtime::TermEnv::Ready(_), Some(agent)) if !attached => {
                         crate::agents::resume_command(agent)
                     }
                     _ => None,
@@ -6269,7 +6261,6 @@ impl Inner {
                 // the user's systemd.
                 let cpu = match env {
                     crate::runtime::TermEnv::Ready(env) if !cfg!(test) => {
-                        let attached = remote_env.is_some() && session.is_some();
                         let id = remote_session
                             .clone()
                             .unwrap_or_else(|| crate::control::random_hex(16));
@@ -6444,6 +6435,7 @@ impl Inner {
                                 panel.thaw_signal = Some(self.thaw_signal.clone());
                                 panel.wake = Some(panel_wake);
                                 panel.remote_env = remote_env;
+                                panel.attached = attached;
                                 panel.cpu = cpu.map(|(_, control)| control);
                                 panel.agent_copies = agent_copies;
                                 if let crate::runtime::TermEnv::Ready(env) = env {

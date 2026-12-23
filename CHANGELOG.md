@@ -6,6 +6,14 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Added
+
+- Closing a tab, a pane or the other tabs asks first when a program still runs there,
+  such as a build, an editor or a coding agent, and lists what would end. A shell waiting
+  at its prompt closes without a question. Over SSH, on remote machines and in containers,
+  where the app cannot see the processes, it asks once you typed into the shell, unless
+  the shell marks its prompts (OSC 133).
+
 ### Fixed
 
 - The Nix flake builds again. It failed in `aws-lc-sys`, which looked for a system

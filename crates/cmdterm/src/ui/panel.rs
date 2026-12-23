@@ -18,6 +18,7 @@ use super::{
     DIVIDER, Fill, PANE_BORDER, PANE_FRAME, PANE_PAD, PANE_SEPARATOR, PANE_TITLE, PANEL_INSET,
 };
 use crate::browser::WEB_CONTENT_NAMES;
+use crate::closing::Close;
 use crate::debug_browser::DEBUG_BROWSER_NAMES;
 use crate::explore::EXPLORE_NAMES;
 use crate::files::FILES_NAMES;
@@ -260,7 +261,7 @@ fn pane_menu(
             out.move_pane_to_tab();
         }),
     )
-    .item(ContextMenuItem::new(tr.close_pane).on_select(move || close.close_panel(id)))
+    .item(ContextMenuItem::new(tr.close_pane).on_select(move || close.ask_close(Close::Pane(id))))
 }
 
 /// Share of the lane, out of 256, in the focused pane's title strip.
@@ -378,7 +379,7 @@ fn pane_title(
                             // A drag source clicks on release, so a press
                             // slid off the button closes nothing.
                             .on_drag_start(|| {})
-                            .on_click(move || close.close_panel(id)),
+                            .on_click(move || close.ask_close(Close::Pane(id))),
                     ),
                 ),
         );
