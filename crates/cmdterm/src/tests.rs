@@ -710,6 +710,25 @@ fn log_in_to_agents_starts_the_machines_agents_in_a_global_session() {
     };
     let before = panel_titles(&ws).len();
 
+    // Windows opens no terminal for a program that is not there, and test
+    // machines have no agents, so stand-ins go on the session's `PATH`.
+    if cfg!(windows) {
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["claude.cmd", "pi.cmd"] {
+            std::fs::write(bin.join(name), "@pause\r\n").unwrap();
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+        (ws.borrow_mut().state.project_mut(global).unwrap().env_vars).push(
+            crate::state::ProjectEnvVar {
+                name: "PATH".into(),
+                value: Some(path.into_string().unwrap()),
+            },
+        );
+    }
+
     // With agents, each starts in the session, also when another project
     // was shown meanwhile.
     let other = (ws.borrow().state.projects.iter())

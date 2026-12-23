@@ -114,10 +114,12 @@ pub const EXPAND_HOME: &str = "x() { case $1 in '~') r=$HOME ;; '~/'*) r=$HOME/$
 /// Changes into the base directory `$1` when one is given, then packs
 /// the file or directory `$2` (relative to it, or absolute) with the
 /// `tar` options after it. Exits with [`PACK_MISSING`] when either is
-/// missing.
+/// missing. As in [`UNPACK`], `cygpath` turns `C:\x` into `/c/x` for Git for
+/// Windows' `tar`.
 const PACK: &str = "b=$(x \"$1\"); s=$(x \"$2\"); shift 2; \
 if [ -n \"$b\" ]; then cd -- \"$b\" || exit 3; fi; \
 [ -e \"$s\" ] || [ -L \"$s\" ] || { echo \"$s: no such file or directory\" >&2; exit 3; }; \
+if command -v cygpath >/dev/null 2>&1; then s=$(cygpath -u -- \"$s\") || exit 1; fi; \
 p=$(dirname -- \"$s\") && n=$(basename -- \"$s\") || exit 3; \
 exec tar \"$@\" -cf - -C \"$p\" -- \"$n\"";
 
