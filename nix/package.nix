@@ -4,6 +4,7 @@
   rustToolchain,
   pkg-config,
   patchelf,
+  aws-lc,
   fontconfig,
   freetype,
   libGL,
@@ -74,6 +75,9 @@ rustPlatform.buildRustPackage {
     patchelf
   ];
   buildInputs = [
+    # nixpkgs' Cargo hook sets AWS_LC_SYS_USE_SYSTEM, so aws-lc-sys links this
+    # instead of building its bundled copy.
+    aws-lc
     fontconfig
     freetype
     # Oximond compiles against ffi.h and reads the soname of libffi.so.

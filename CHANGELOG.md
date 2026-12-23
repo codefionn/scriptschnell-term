@@ -6,6 +6,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Fixed
+
+- The Nix flake builds again. It failed in `aws-lc-sys`, which looked for a system
+  AWS-LC that the package did not list as a dependency.
+
 ## [0.1.7] - 2026-12-23
 
 ### Added
