@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "cmdterm"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "allocation-counter",
  "base64 0.23.1",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "cmdterm-env"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "cmdterm-remote"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "cmdterm-update"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "cmdterm-vt"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "allocation-counter",
  "cmdterm-env",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "cmdterm-web"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "argon2",
  "axum",

@@ -6,6 +6,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-23
+
 ### Added
 
 - Record a scriptschnell-term window as a silent WebM video with
@@ -929,7 +931,8 @@ Initial release.
 - Self-updates from GitHub releases and the codefionn.eu mirror, with signed release
   manifests.
 
-[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.7
 [0.1.6]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.6
 [0.1.5]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.5
 [0.1.4]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.4
