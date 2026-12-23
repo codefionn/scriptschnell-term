@@ -183,6 +183,10 @@ All notable changes to scriptschnell-term are in this file. The format is
   app's requests, the sandbox proxy, `scriptschnell-term-remote` and
   `scriptschnell-term-web` now use rustls with aws-lc-rs instead of ring, which
   rustls deprecated because it has no post-quantum algorithms.
+- Text fields select and step over words by Unicode's rules, with dictionaries for
+  languages written without spaces, on double-click, drag and word navigation. Text
+  committed by an input method is one undo step, and edits never split a grapheme
+  cluster.
 
 ### Fixed
 
