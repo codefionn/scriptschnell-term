@@ -656,7 +656,11 @@ impl SandboxPolicy {
                 // appimagetool with its static libcurl, read the system
                 // bundle. The proxy's bundle holds the system roots too, so
                 // it goes over them.
-                for system in system_ca_bundles(SYSTEM_CA_BUNDLES) {
+                let systems = match &proxy.system_ca_bundles {
+                    Some(systems) => systems.clone(),
+                    None => system_ca_bundles(),
+                };
+                for system in systems {
                     args.push("--ro-bind".into());
                     args.push(bundle.clone().into_os_string());
                     args.push(system.into_os_string());
@@ -1033,10 +1037,15 @@ const SYSTEM_CA_BUNDLES: &[&str] = &[
     "/etc/ssl/ca-bundle.pem",
 ];
 
+/// This machine's CA bundles, for [`SandboxProxy::system_ca_bundles`].
+pub fn system_ca_bundles() -> Vec<PathBuf> {
+    existing_bundles(SYSTEM_CA_BUNDLES)
+}
+
 /// The files of `candidates` that exist, with symlinks resolved, each once.
 /// bwrap cannot mount over a symlink, and the links of one distribution
 /// often lead to the same file.
-fn system_ca_bundles(candidates: &[&str]) -> Vec<PathBuf> {
+fn existing_bundles(candidates: &[&str]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for candidate in candidates {
         let Ok(path) = crate::canonicalize(Path::new(candidate)) else {
@@ -1665,6 +1674,7 @@ mod tests {
             socket: PathBuf::from("/run/p.sock"),
             port: 9,
             ca_bundle: None,
+            system_ca_bundles: None,
             token: None,
         });
         assert!(policy.shell_startup_stand_ins().is_empty());
@@ -2237,6 +2247,7 @@ mod tests {
             socket: PathBuf::from("unused"),
             port: 4321,
             ca_bundle: Some(PathBuf::from("C:/c/bundle.pem")),
+            system_ca_bundles: None,
             token: None,
         });
         policy.appcontainer = Some("cmdterm-sandbox-7".into());
@@ -2494,6 +2505,7 @@ mod tests {
             socket: PathBuf::from("/run/p.sock"),
             port: 4321,
             ca_bundle: None,
+            system_ca_bundles: None,
             token: Some(token.clone()),
         });
         policy
@@ -2544,10 +2556,36 @@ mod tests {
         let (real_s, link_s) = (real.to_str().unwrap(), link.to_str().unwrap());
         let missing = dir.join("missing.crt");
         assert_eq!(
-            system_ca_bundles(&[link_s, missing.to_str().unwrap(), real_s]),
+            existing_bundles(&[link_s, missing.to_str().unwrap(), real_s]),
             [real]
         );
-        assert!(system_ca_bundles(&[dir.to_str().unwrap()]).is_empty());
+        assert!(existing_bundles(&[dir.to_str().unwrap()]).is_empty());
+    }
+
+    /// The proxy of another machine names that machine's CA bundles. The
+    /// paths of this one, such as NixOS' store, may not exist there.
+    #[test]
+    fn a_proxy_elsewhere_covers_only_the_bundles_it_names() {
+        let mut policy = SandboxPolicy::local(vec![], &[], false);
+        policy.kind = SandboxKind::Bwrap;
+        let covered = |policy: &SandboxPolicy| -> Vec<String> {
+            (strings(&policy.args(true)).windows(3))
+                .filter(|w| w[0] == "--ro-bind" && w[1] == "/c/bundle.pem")
+                .map(|w| w[2].clone())
+                .collect()
+        };
+        for named in [vec![], vec!["/nix/store/x-nss-cacert/ca-bundle.crt"]] {
+            policy.proxy = Some(SandboxProxy {
+                socket: PathBuf::from("/run/p.sock"),
+                port: 4321,
+                ca_bundle: Some(PathBuf::from("/c/bundle.pem")),
+                system_ca_bundles: Some(named.iter().map(PathBuf::from).collect()),
+                token: None,
+            });
+            let mut expected = vec![INNER_CA];
+            expected.extend(named);
+            assert_eq!(covered(&policy), expected);
+        }
     }
 
     #[test]
@@ -2556,6 +2594,7 @@ mod tests {
             socket: PathBuf::from("/run/p.sock"),
             port: 4321,
             ca_bundle: Some(PathBuf::from("/c/bundle.pem")),
+            system_ca_bundles: None,
             token: None,
         };
         let mut policy = SandboxPolicy::local(vec![], &[], false);
@@ -2732,6 +2771,7 @@ mod tests {
             socket: "/run/p.sock".into(),
             port: 99,
             ca_bundle: None,
+            system_ca_bundles: None,
             token: None,
         });
         let args = lower(&policy);

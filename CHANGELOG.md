@@ -10,6 +10,11 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 - The Nix flake builds again. It failed in `aws-lc-sys`, which looked for a system
   AWS-LC that the package did not list as a dependency.
+- Sandboxed terminals of projects on a remote machine start again when the two machines
+  keep their CA certificates in different places, as with the app on NixOS and a server
+  on another distribution. They exited at once with "bwrap: Can't mkdir parents for
+  /nix/store/...", because the app mounted the proxy's certificates over its own
+  machine's paths instead of the server's.
 
 ## [0.1.7] - 2026-12-23
 

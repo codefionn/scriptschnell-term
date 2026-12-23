@@ -3142,6 +3142,7 @@ mod tests {
             socket: path("proxy.sock"),
             port: 1,
             ca_bundle: None,
+            system_ca_bundles: None,
             token: None,
         };
         let policy = |proxy: Option<&cmdterm_env::SandboxProxy>| {
@@ -3384,6 +3385,7 @@ mod tests {
             socket: PathBuf::from("unused"),
             port: 1,
             ca_bundle: Some(bundle.clone()),
+            system_ca_bundles: None,
             token: None,
         });
         let mut settings = SandboxSettings::default();
@@ -3423,6 +3425,7 @@ mod tests {
                 socket: PathBuf::from("unused"),
                 port: 1,
                 ca_bundle: None,
+                system_ca_bundles: None,
                 token: None,
             });
             let settings = SandboxSettings {

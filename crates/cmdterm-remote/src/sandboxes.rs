@@ -904,6 +904,8 @@ impl Sandboxes {
         }
         let mut endpoint = proxy.endpoint.clone();
         endpoint.ca_bundle = inspects.then(|| proxy.ca_bundle.clone());
+        // The client builds bwrap's arguments and cannot look here itself.
+        endpoint.system_ca_bundles = Some(cmdterm_env::system_ca_bundles());
         let in_home = |list: &[String]| -> Vec<PathBuf> {
             let Some(home) = &self.home else {
                 return Vec::new();
@@ -1712,6 +1714,10 @@ mod tests {
         assert!(
             grant.proxy.ca_bundle.is_some(),
             "secrets need HTTPS inspection"
+        );
+        assert_eq!(
+            grant.proxy.system_ca_bundles,
+            Some(cmdterm_env::system_ca_bundles())
         );
 
         // The sandbox gets a copy with fakes; the host's file stays.

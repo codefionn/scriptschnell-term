@@ -209,7 +209,12 @@ pub(crate) fn fingerprint(request: &SandboxRequest) -> u64 {
 /// Puts the server's proxy into `policy`, the sandbox of a remote project
 /// as `runtime::sandbox_env` built it, with the variables of `rules`.
 pub(crate) fn apply(policy: &mut SandboxPolicy, grant: &SandboxGrant, rules: &SandboxRules) {
-    policy.proxy = Some(grant.proxy.clone());
+    let mut proxy = grant.proxy.clone();
+    // Servers up to 0.1.7 do not name their system's CA bundles. None is
+    // covered then: this machine's paths may not exist there. Programs that
+    // read the CA variables still trust the proxy.
+    proxy.system_ca_bundles.get_or_insert_default();
+    policy.proxy = Some(proxy);
     policy.bridge = Some(grant.bridge.clone());
     // Its own network namespace, which reaches out through the bridge only.
     policy.host_network = false;
@@ -757,6 +762,7 @@ mod tests {
                 socket: "/run/x/proxy.sock".into(),
                 port: 1,
                 ca_bundle: None,
+                system_ca_bundles: None,
                 token: None,
             },
             bridge: vec!["/usr/bin/scriptschnell-term-proxy-bridge".into()],
@@ -777,7 +783,12 @@ mod tests {
         let mut policy = SandboxPolicy::local(Vec::new(), &[], true);
         policy.host_network = true;
         apply(&mut policy, &grant, &rules);
-        assert!(!policy.host_network && policy.proxy.is_some());
+        assert!(!policy.host_network);
+        assert_eq!(
+            policy.proxy.as_ref().unwrap().system_ca_bundles,
+            Some(Vec::new()),
+            "an older server's sandbox must not cover this machine's CA bundles"
+        );
         assert_eq!(policy.bridge.as_deref(), Some(&grant.bridge[..]));
         assert!(
             policy

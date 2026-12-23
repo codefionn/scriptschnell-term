@@ -302,6 +302,7 @@ impl NetworkProxy {
                 socket: socket.to_path_buf(),
                 port,
                 ca_bundle: None,
+                system_ca_bundles: None,
                 token: Some(token),
             },
             scoped: Mutex::new(Vec::new()),
@@ -327,6 +328,7 @@ impl NetworkProxy {
                     socket: socket.to_path_buf(),
                     port,
                     ca_bundle: None,
+                    system_ca_bundles: None,
                     token: Some(token),
                 };
                 scoped.push((scope.to_owned(), endpoint.clone()));

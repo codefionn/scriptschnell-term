@@ -114,6 +114,13 @@ pub struct SandboxProxy {
     /// this machine's roots plus the proxy's CA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_bundle: Option<PathBuf>,
+    /// The system's CA bundles on the proxy's machine, by their real paths,
+    /// which bubblewrap covers with [`Self::ca_bundle`]. `None` for a proxy
+    /// on this machine, which is looked at when a sandbox starts. A proxy
+    /// elsewhere has to name them: a path of this machine, such as one in
+    /// NixOS' store, may not exist there, and bwrap then fails to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_ca_bundles: Option<Vec<PathBuf>>,
     /// The password [`Self::port`] takes. `None` for a sandbox that only
     /// reaches the socket, through the bridge, which needs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,6 +407,7 @@ mod tests {
             socket: PathBuf::from("/run/p.sock"),
             port: 4321,
             ca_bundle: None,
+            system_ca_bundles: None,
             token: Some(token.clone()),
         };
         assert_eq!(
