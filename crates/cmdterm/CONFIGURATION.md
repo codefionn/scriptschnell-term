@@ -812,6 +812,15 @@ machine's row under Remote machines, or by hand:
 - `remote.fused[].hidden`: roots of that machine's projects you removed from the
   sidebar. They stay out until you delete them from this list.
 
+Projects that a desktop shares from its app run with that desktop's settings, not with
+those of this machine: `default_runtime`, `jj`, `container_engine`, and of `sandbox`
+the keys `network`, `restrict_network`, `allowed_hosts`, `writable`, `hidden`,
+`pass_env` and `memory_percent`. Change them on that desktop; a change arrives with the
+next answer, within five minutes. The Project page names the desktop. What agents may do
+without asking (`sandbox.guards`, `sandbox.change_requests`) stays this machine's choice,
+since the questions show here. A server without the app, or with one from before, sends no
+settings, and this machine's apply. `state.json` keeps the last ones as `machine`.
+
 ### Sandboxes on other machines
 
 A remote machine's server runs the proxy of sandboxes there (see Sandboxes above), so
@@ -823,7 +832,8 @@ secrets there, which the server keeps and never sends back.
 Such a sandbox hides the `sandbox.hidden` paths in the home and makes the
 `sandbox.writable` ones writable, both in the server's home and only where they exist
 there. Paths outside your home on this machine are left out, since they mean nothing
-on the server. A writable path never uncovers a hidden one or the server's own
+on the server. For a project a desktop shares, both lists are that desktop's own, so its
+paths outside the home count too. A writable path never uncovers a hidden one or the server's own
 directories. The project's own folders from its Project page (`sandbox` in
 `state.json`) go to the server as typed, and the server resolves them, see state.json
 below.
@@ -1371,7 +1381,9 @@ task (`term.task`) last ran, per project; delete an entry to make that task due 
 A terminal on a remote machine or a local VM saves the name of its `session`. The shell
 keeps running on that machine when the connection drops or the app quits, and the
 terminal attaches to it again on the next start (see Sessions in the `scriptschnell-term-remote`
-README). Closing the terminal ends the session. With the name it saves `control`: the
+README). When that machine restarted meanwhile, or its server did, the session is gone:
+the terminal starts again in its pane, in a new session, and resumes its coding agent.
+Closing the terminal ends the session. With the name it saves `control`: the
 name of the control socket forwarded to the shell and the shell's token, so the shell
 still reaches the socket after the terminal attaches again. Changing where a worktree's
 terminals run, or rebuilding its devcontainer, ends their sessions and forgets both.
@@ -1413,6 +1425,9 @@ same pane on that session, as on the next start: resumed, with the prompt to con
 when it was in the middle of a turn, and a notice in the status bar. A session on a remote
 machine or a local VM ends and a new one starts. An agent that crashes again within a
 minute of such a restart closes its pane.
+When a signal ends a terminal, or an agent reports its end, the saved layout keeps that
+terminal as it was for ten more seconds. At a logout or shutdown terminals can get the
+signal before the app does, and the next start brings them back.
 The Codex integration sets `daemon_auto_start = false` under `[features]` in
 `~/.codex/config.toml`, marked with a `# scriptschnell-term` comment, unless the file
 sets it already. By default Codex moves sessions into a shared background server, and

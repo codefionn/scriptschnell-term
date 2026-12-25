@@ -57,7 +57,7 @@ all keyed on the `Agent` enum (agents.rs:754):
    attention.rs:185) and OSC 9;4 progress. An agent that emits any of these gets coarse
    attention marks with no integration at all.
 9. **Environment setup.** Only Claude Code has an extension that copies its config into
-   devcontainers, VMs and remotes (`extensions/claude-code/`).
+   local devcontainers and VMs (`extensions/claude-code/`). Remote machines use their own.
 
 So a full integration needs hook events that map to busy, done, input and permission, a
 way to inject session context, a skills directory, an MCP config file, known state

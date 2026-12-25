@@ -944,7 +944,9 @@ impl Workspace {
         // The app serves a desktop: one person, whose paired devices see
         // and add its projects.
         server.set_personal(true);
-        let projects = crate::served::ServedProjects::new(paths.app_state(), self.redraw_handle());
+        let settings = self.borrow().settings_store.path().to_path_buf();
+        let projects =
+            crate::served::ServedProjects::new(paths.app_state(), settings, self.redraw_handle());
         server.set_project_host(Arc::new(crate::served::AppProjects(projects.clone())));
         let hook = projects.clone();
         server.set_on_change(Arc::new(move |change| hook.changed(change)));

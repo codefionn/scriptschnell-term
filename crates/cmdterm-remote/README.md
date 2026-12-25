@@ -317,6 +317,14 @@ open fails with `session NAME no longer runs`. A client whose connection
 dropped before the exit reached it then exits too, instead of running the
 program a second time.
 
+`exec --session NAME --attach` only attaches, which the app uses for the sessions it
+saved. When the server does not have the session, that `exec` exits with 213 and
+starts nothing, and so does one whose session is gone when it reconnects, as after the
+server restarted. The app then starts the terminal again in its pane, in a new session,
+and resumes the coding agent that ran in it. A server that stops drops its
+connections before it ends the sessions, so their terminals wait for it with
+`reconnecting…` instead of closing.
+
 A client whose connection dropped before `Attached` arrived cannot tell
 whether its open reached the server. It opens again with the `exit_if_ended`
 flag, which follows everything older servers read. A running session attaches as
@@ -547,7 +555,13 @@ sandbox's `writable` and `readable` folders, and `nested`, named as in
 `state.json`. `configure ROOT JSON` replaces them. On a desktop they are the
 project's own settings in the app. The app sends a change when it is made and takes
 over the changes of other devices with the next answer. When both sides changed
-while apart, the machine's win. What agents may do without asking, compute
+while apart, the machine's win.
+
+A desktop's app also sends `machine` with each project: those of its own settings that say
+how projects run there (`default_runtime`, `jj`, `container_engine`, and the sandbox's
+`network`, `restrict_network`, `allowed_hosts`, `writable`, `hidden`, `pass_env` and
+`memory_percent`). Clients use them for the project in place of their own and cannot
+change them. Paths in the desktop's home start with `~/`. What agents may do without asking, compute
 environments and variables stay on the device, because a server must not decide those
 for the people who connect to it.
 

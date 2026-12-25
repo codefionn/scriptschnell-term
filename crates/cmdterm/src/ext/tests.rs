@@ -614,6 +614,7 @@ fn context_reflects_the_last_snapshot() {
         worktree: Some("/src/cmdterm".into()),
         branch: Some("main".into()),
         env: "nix".into(),
+        kind: "local".into(),
         runtime: "host".into(),
     });
     host.run_command("ctx.show").unwrap();
@@ -919,6 +920,72 @@ fn bundled_extensions_load_and_answer_environment_ready() {
     let names: Vec<_> = host.commands().iter().map(|c| c.name.clone()).collect();
     assert!(names.contains(&"claude-code.setup".to_owned()), "{names:?}");
     assert!(names.contains(&"dotfiles.copy".to_owned()), "{names:?}");
+}
+
+/// Claude Code's files go into containers and VMs on this machine only. A
+/// remote machine keeps its own and at most gets the program installed.
+#[test]
+fn claude_code_copies_nothing_to_remote_machines() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".claude")).unwrap();
+    for file in ["settings.json", ".credentials.json"] {
+        std::fs::write(home.path().join(".claude").join(file), "{}").unwrap();
+    }
+    let source = format!(
+        "local os_getenv = function() return {:?} end\n\
+         local settings = {{ kinds = {{ 'devcontainer', 'vm', 'remote', 'ssh' }}, \
+         copy = {{ 'settings.json' }}, credentials = true, install = true }}\n",
+        home.path().to_str().unwrap()
+    ) + &include_str!("../../../../extensions/claude-code/init.lua")
+        .replace("os.getenv(", "os_getenv(")
+        .replace("local settings = term.settings()\n", "");
+    let mut host = ExtensionHost::new();
+    host.load_source("claude-code", &source).unwrap();
+    let counts = |host: &mut ExtensionHost| {
+        let requests = drain(host);
+        let count = |pick: fn(&Request) -> bool| requests.iter().filter(|r| pick(r)).count();
+        (
+            count(|r| matches!(r, Request::Copy { .. })),
+            count(|r| matches!(r, Request::Run { .. })),
+        )
+    };
+    for (kind, machine, expected) in [
+        ("devcontainer", "local", (2, 1)),
+        ("vm", "dev", (2, 1)),
+        ("remote", "box", (0, 1)),
+        ("ssh", "box", (0, 1)),
+        ("devcontainer", "box", (0, 1)),
+        ("sandbox", "box", (0, 0)),
+    ] {
+        let errors = host.emit(&Event::EnvironmentReady {
+            project: "app".into(),
+            worktree: "/src/app".into(),
+            kind: kind.into(),
+            env: "env".into(),
+            host: machine.into(),
+            fresh: true,
+        });
+        assert!(errors.is_empty());
+        assert_eq!(counts(&mut host), expected, "{kind} on {machine}");
+    }
+    for (kind, runtime, expected) in [
+        ("local", "host", (0, 0)),
+        ("local", "devcontainer", (2, 1)),
+        ("vm", "host", (2, 1)),
+        ("remote", "host", (0, 1)),
+        ("remote", "devcontainer", (0, 1)),
+        ("remote", "sandbox", (0, 0)),
+    ] {
+        host.set_context(Context {
+            worktree: Some("/src/app".into()),
+            env: "box".into(),
+            kind: kind.into(),
+            runtime: runtime.into(),
+            ..Context::default()
+        });
+        host.run_command("claude-code.setup").unwrap();
+        assert_eq!(counts(&mut host), expected, "{runtime} on {kind}");
+    }
 }
 
 #[test]

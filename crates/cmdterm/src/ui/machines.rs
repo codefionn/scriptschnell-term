@@ -156,7 +156,7 @@ fn short_fingerprint(fingerprint: &str) -> String {
 }
 
 /// Muted text that breaks into lines at the page's width.
-fn note(scheme: &Scheme, text: &'static str) -> impl View + use<> {
+fn note<T: Into<std::borrow::Cow<'static, str>>>(scheme: &Scheme, text: T) -> impl View + use<T> {
     Column::new().width(page_width()).child(ThemeProvider::new(
         scheme.muted_theme(),
         Text::new(text).size(13.0).wrap(WrapMode::Word),
@@ -3308,7 +3308,7 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     let env_value = inner.settings_ui.machines.form.project_env_value.clone();
     let env_error = inner.settings_ui.machines.form.project_env_error.clone();
     let path_error = inner.settings_ui.machines.form.project_path_error.clone();
-    let network = inner.settings.sandbox.network;
+    let network = project.sandbox_settings(&inner.settings.sandbox).network;
     let keyring_available = inner.project_env.available();
     let has_locked_env = inner.project_env.has_locked_vars(&project);
     let env_rows: Vec<(String, crate::project_env::VarStorage)> = project
@@ -3351,7 +3351,11 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     // The project's name heads the page like the other pages' titles.
     column = column
         .child(section_title(project.name.clone()))
-        .child(label(scheme, place))
+        .child(label(scheme, place));
+    if project.machine.is_some() {
+        column = column.child(note(scheme, (tr.project_machine_note)(project.env.label())));
+    }
+    column = column
         // Room between where the project lives and its first setting.
         .child(Fill::new(1.0, 6.0, schnellui::scene::Color::TRANSPARENT));
     // The switches sit together under the project's name, before the

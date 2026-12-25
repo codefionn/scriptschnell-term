@@ -13,9 +13,37 @@ All notable changes to scriptschnell-term are in this file. The format is
   at its prompt closes without a question. Over SSH, on remote machines and in containers,
   where the app cannot see the processes, it asks once you typed into the shell, unless
   the shell marks its prompts (OSC 133).
+- `term.context()` tells extensions the `kind` of the project's environment: `local`,
+  `ssh`, `remote`, `vm` or `custom`.
+- `scriptschnell-term-remote exec --session NAME --attach` only attaches to a session. It
+  exits with 213 when the machine does not have it and starts nothing.
+
+### Changed
+
+- The `claude-code` extension no longer copies `~/.claude` or your login to remote
+  machines and SSH hosts, nor into devcontainers there. Claude Code on those machines uses
+  their own `~/.claude`. The extension still installs it where it is missing, and still
+  copies into devcontainers and VMs on this machine. Its README shows how to bring files
+  over with `control compute push`.
+- Projects that a desktop shares run with that desktop's default runtime, Jujutsu,
+  container engine and sandbox settings, such as the allowed hosts, instead of those of the
+  machine that connects to it. Both machines need this version. What agents may do without
+  asking stays a setting of the machine you sit at.
+- `control sandbox` reports the sharing desktop's settings in terminals of its projects,
+  and an agent there that suggests a change to one of them is told where to change it.
 
 ### Fixed
 
+- Terminals on a remote machine no longer close when that machine or its server restarts.
+  They wait for it, then start again in their panes, and coding agents resume their
+  session. Terminals of a machine that restarted while the app was closed come back with
+  their agent too, where Claude Code was missing before. Both machines need this version.
+- Terminals and agents that a logout or shutdown ends shortly before the app stay in the
+  saved layout, so the next start opens them again.
+- A terminal on a remote machine whose client process is killed attaches to its session
+  again instead of closing.
+- "copy failed" notices from `~/.claude/settings.json` and `~/.claude/plugins` no longer
+  show for sandboxed projects on remote machines.
 - Agents in sandboxes on a remote machine reach the app again after the connection
   dropped and came back. Their status, messages, `control` commands and browser tools
   stayed dead until the terminal was restarted. Both machines need this version.

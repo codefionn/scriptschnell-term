@@ -668,7 +668,7 @@ impl Inner {
 }
 
 /// The kind name extensions see for a project environment.
-fn env_kind(env: &Environment) -> &'static str {
+pub(crate) fn env_kind(env: &Environment) -> &'static str {
     match env.base() {
         Environment::Local => "local",
         Environment::Ssh(_) => "ssh",
@@ -1885,7 +1885,7 @@ impl Inner {
             .and_then(|snapshot| snapshot.repo.git.as_ref())
             .and_then(|git| git.git_dir(&project.root, path, project.env.is_local()));
         let mut env = sandbox_env(
-            &self.settings.sandbox,
+            &project.sandbox_settings(&self.settings.sandbox),
             self.ext.sandbox_rules(),
             project,
             path,
@@ -2001,6 +2001,22 @@ impl Inner {
         }
     }
 
+    /// Forgets what the server `env` runs on gave its projects' sandboxes:
+    /// it restarted, so their proxies are gone and new terminals ask again.
+    pub(crate) fn forget_grants(&mut self, env: &Environment) {
+        use crate::remote_sandbox::{RemotePhase, server_of};
+        let Some(address) = server_of(env.base()) else {
+            return;
+        };
+        for project in &self.state.projects {
+            if server_of(&project.env) == Some(address)
+                && let Some(RemotePhase::Ready { .. }) = self.runtimes.remote.get(&project.id)
+            {
+                self.runtimes.remote.remove(&project.id);
+            }
+        }
+    }
+
     /// Gives this machine's proxy and the proxies of remote projects'
     /// servers the settings' and the extensions' rules after they changed.
     pub(crate) fn update_proxies(&mut self) {
@@ -2013,7 +2029,7 @@ impl Inner {
     /// sandboxes run, so a renewed login or a new host of an extension
     /// reaches their proxies without a restart. Terminals started meanwhile
     /// wait for the answer as for the first one.
-    fn refresh_remote_sandboxes(&mut self) {
+    pub(crate) fn refresh_remote_sandboxes(&mut self) {
         use crate::remote_sandbox::{self as remote, RemotePhase};
         let ready: Vec<(u64, u64)> = (self.runtimes.remote.iter())
             .filter_map(|(id, phase)| match phase {
@@ -2211,7 +2227,11 @@ impl Inner {
         let sender = self.runtimes.done.0.clone();
         let wake = self.wake_handle();
         let worktree = path.to_path_buf();
-        let engine = self.settings.container_engine.clone();
+        let own = self.settings.container_engine.as_deref();
+        let engine = match self.state.project(id) {
+            Some(project) => project.container_engine(own),
+            None => own.map(str::to_owned),
+        };
         let mounts = self.control_mounts(&host);
         thread::spawn(move || {
             let result = match file {
@@ -2693,6 +2713,8 @@ impl Workspace {
     /// their own; without, terminals that waited for the runtime attach to
     /// the sessions they saved.
     pub fn restart_terminals(&self, id: u64, path: &Path, new_sessions: bool) {
+        // The saved layout is what starts again, so it has to be current.
+        self.borrow_mut().release_layout(id, path);
         self.save();
         let active = {
             let mut inner = self.borrow_mut();
@@ -2771,6 +2793,7 @@ impl Workspace {
             let default = inner.settings.default_runtime;
             inner.state.project_mut(id).map(|project| {
                 project.runtime = runtime;
+                let default = project.default_runtime(default);
                 let paths: Vec<PathBuf> =
                     project.worktrees.iter().map(|w| w.path.clone()).collect();
                 (project.env.clone(), paths, default)

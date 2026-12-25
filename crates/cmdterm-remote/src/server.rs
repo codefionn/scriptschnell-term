@@ -652,8 +652,20 @@ impl Server {
         result
     }
 
-    /// Ends sessions and stops VMs. Call before the process exits.
+    /// Drops the connections of all clients and accepts no login after.
+    fn drop_clients(&self) {
+        let clients = self.clients.lock().unwrap().take();
+        for client in clients.into_iter().flatten() {
+            let _ = client.1.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Ends sessions and stops VMs. Call before the process exits. Clients
+    /// lose their connection first, so their terminals wait for the server
+    /// and start again there instead of closing as if their program had
+    /// exited.
     pub fn shutdown(&self) {
+        self.drop_clients();
         self.sessions.stop_all();
         self.sandboxes.stop();
         if let Some(vms) = &self.vms {
@@ -662,8 +674,8 @@ impl Server {
     }
 
     /// Stops accepting connections on the address [`Server::spawn`] bound,
-    /// waits until the port is free, and stops VMs. Sessions already logged in run until their client
-    /// leaves; their channels into VMs end with the VMs.
+    /// waits until the port is free, drops the clients, and ends sessions
+    /// and VMs.
     pub fn stop(&self) {
         self.stop_accepting();
         self.shutdown();
@@ -676,10 +688,7 @@ impl Server {
     /// settings changed.
     pub fn hand_over(&self, next: &Self) {
         self.stop_accepting();
-        let clients = self.clients.lock().unwrap().take();
-        for client in clients.into_iter().flatten() {
-            let _ = client.1.shutdown(Shutdown::Both);
-        }
+        self.drop_clients();
         if !Arc::ptr_eq(&self.sessions, &next.sessions) {
             self.shutdown();
             return;

@@ -71,13 +71,13 @@ impl Relays {
 
     /// Ends `kept`, if it still is the relay of `key`.
     fn remove(&self, key: &Key, kept: &Arc<Kept>) {
-        {
-            let mut map = lock(&self.map);
-            if !map.get(key).is_some_and(|k| Arc::ptr_eq(k, kept)) {
-                return;
-            }
-            map.remove(key);
+        let mut map = lock(&self.map);
+        if !map.get(key).is_some_and(|k| Arc::ptr_eq(k, kept)) {
+            return;
         }
+        map.remove(key);
+        // Under the lock: whoever finds the relay gone from the map, such as
+        // [`Self::end`], finds its socket gone too.
         lock(&kept.channel).kill();
     }
 }

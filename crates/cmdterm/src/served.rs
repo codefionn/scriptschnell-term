@@ -26,6 +26,7 @@ use cmdterm_remote::enroll::Change;
 use cmdterm_remote::projects::{self, ProjectConfig, ProjectHost, SharedProject};
 use schnellui::RedrawSignal;
 
+use crate::state::SettingsStore;
 use crate::vcs::VcsKind;
 use crate::workspace::Workspace;
 
@@ -38,7 +39,7 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A change a device asked the server for, for the UI thread.
 enum Request {
-    Add(SharedProject),
+    Add(Box<SharedProject>),
     Remove(PathBuf),
     Configure(PathBuf, ProjectConfig),
 }
@@ -51,13 +52,17 @@ pub struct ServedProjects {
     pending: AtomicBool,
     joined: AtomicBool,
     state: PathBuf,
+    settings: PathBuf,
     wake: Arc<OnceLock<RedrawSignal>>,
 }
 
 impl ServedProjects {
-    pub fn new(state: PathBuf, wake: Arc<OnceLock<RedrawSignal>>) -> Arc<Self> {
+    /// Shares the projects of `state`, a `state.json`, with the settings of
+    /// `settings`, a `settings.json`.
+    pub fn new(state: PathBuf, settings: PathBuf, wake: Arc<OnceLock<RedrawSignal>>) -> Arc<Self> {
         Arc::new(Self {
             state,
+            settings,
             wake,
             ..Self::default()
         })
@@ -95,14 +100,31 @@ impl ProjectHost for AppProjects {
             if let Request::Add(project) = request
                 && !list.iter().any(|p| p.root == project.root)
             {
-                list.push(project.clone());
+                list.push((**project).clone());
             }
+        }
+        // The projects run on this machine, so its settings apply to them
+        // on every device.
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        match SettingsStore::new(&self.0.settings).load() {
+            Ok(settings) => {
+                let machine = settings.shared(home.as_deref());
+                for project in &mut list {
+                    project.machine = Some(machine.clone());
+                }
+            }
+            Err(error) => crate::logs::error(
+                "remote",
+                format!("could not share {}: {error}", self.0.settings.display()),
+            ),
         }
         list
     }
 
     fn add(&self, project: SharedProject) -> Result<(), String> {
-        self.0.push(Request::Add(project));
+        self.0.push(Request::Add(Box::new(project)));
         Ok(())
     }
 
@@ -360,6 +382,7 @@ impl Workspace {
             root: root.to_path_buf(),
             vcs: vcs_name(vcs).to_owned(),
             config: None,
+            machine: None,
         };
         std::thread::spawn(move || {
             if let Err(error) = projects::add(&env, &project, REGISTER_TIMEOUT) {

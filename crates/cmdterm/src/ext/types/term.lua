@@ -149,12 +149,15 @@
 
 ---@alias term.Runtime "host" | "devcontainer" | "sandbox"
 
+---@alias term.EnvKind "local" | "ssh" | "remote" | "vm" | "custom"
+
 ---@class term.Context
 ---@field project string?
 ---@field project_id string? the active project's id for `term.project_store`
 ---@field worktree string?
 ---@field branch string?
 ---@field env string?
+---@field kind term.EnvKind? what the project's environment is
 ---@field runtime term.Runtime?
 
 ---@alias term.Os "linux" | "macos" | "windows" | string

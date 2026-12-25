@@ -1113,9 +1113,10 @@ not reach them, since the app cannot forward Unix sockets through an arbitrary p
 
 ### State
 
-- `term.context()` returns `{ project, project_id, worktree, branch, env, runtime }` for the
-  active project. `runtime` is `host`, `devcontainer` or `sandbox`. Fields are `nil`
-  when nothing is selected.
+- `term.context()` returns `{ project, project_id, worktree, branch, env, kind, runtime }`
+  for the active project. `env` names the project's environment and `kind` says what it
+  is: `local`, `ssh`, `remote`, `vm` or `custom`. `runtime` is `host`, `devcontainer` or
+  `sandbox`. Fields are `nil` when nothing is selected.
 - `term.version` is the scriptschnell-term version string.
 - `term.os` is this machine's operating system: `"linux"`, `"macos"` or `"windows"`.
   Paths of this machine use `\` on Windows; `package.config:sub(1, 1)` is the separator.

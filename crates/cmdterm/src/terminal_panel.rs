@@ -563,7 +563,7 @@ impl TerminalPanel {
     /// closed, so an agent that cannot start does not start over and over.
     /// Cold: runs once when the program exits.
     pub fn crashed_agent(&self, code: Option<i32>) -> bool {
-        if code == Some(0) || (self.restarted.get() && self.started.elapsed() < CRASH_AGAIN) {
+        if code == Some(0) || !self.may_restart() {
             return false;
         }
         let agent = self.agent_session.borrow();
@@ -580,6 +580,18 @@ impl TerminalPanel {
             // that exited on its own was closed.
             None => code.is_none_or(|code| code > 128),
         }
+    }
+
+    /// Whether the app may start this terminal again: not when it did so
+    /// within [`CRASH_AGAIN`].
+    pub fn may_restart(&self) -> bool {
+        !self.restarted.get() || self.started.elapsed() >= CRASH_AGAIN
+    }
+
+    /// Whether exit `code` says that the machine no longer has the session
+    /// this terminal ran in.
+    pub fn session_gone(&self, code: Option<i32>) -> bool {
+        self.remote_session.is_some() && code == Some(cmdterm_remote::session::GONE_EXIT)
     }
 
     pub fn freeze_state(&self) -> Freeze {

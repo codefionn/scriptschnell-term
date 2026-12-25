@@ -255,6 +255,14 @@ pub enum SettingOp {
     Remove(String, Vec<Value>),
 }
 
+impl SettingOp {
+    fn path(&self) -> &str {
+        match self {
+            SettingOp::Set(path, _) | SettingOp::Add(path, _) | SettingOp::Remove(path, _) => path,
+        }
+    }
+}
+
 /// A settings change an agent suggests, waiting for the user.
 #[derive(Clone, Debug)]
 pub struct Suggestion {
@@ -328,9 +336,7 @@ pub type Ports = std::sync::Arc<dyn PortAccess>;
 pub fn apply_ops(settings: &Value, ops: &[SettingOp]) -> Result<Value, String> {
     let mut settings = settings.clone();
     for op in ops {
-        let path = match op {
-            SettingOp::Set(path, _) | SettingOp::Add(path, _) | SettingOp::Remove(path, _) => path,
-        };
+        let path = op.path();
         let keys: Vec<&str> = path.split('.').collect();
         if keys.iter().any(|key| key.is_empty()) {
             return Err(format!("{path:?} is not a key path"));
@@ -371,6 +377,25 @@ pub fn apply_ops(settings: &Value, ops: &[SettingOp]) -> Result<Value, String> {
         }
     }
     Ok(settings)
+}
+
+/// Whether the setting at `key` comes from the desktop that shares a project
+/// ([`cmdterm_remote::projects::MachineSettings`]), not from this machine.
+fn of_machine(key: &str) -> bool {
+    [
+        "default_runtime",
+        "jj",
+        "container_engine",
+        "sandbox",
+        "sandbox.network",
+        "sandbox.restrict_network",
+        "sandbox.allowed_hosts",
+        "sandbox.writable",
+        "sandbox.hidden",
+        "sandbox.pass_env",
+        "sandbox.memory_percent",
+    ]
+    .contains(&key)
 }
 
 /// The steps of a `POST /v1/settings` body: `{"set": {path: value},
@@ -427,6 +452,10 @@ type Staged = BTreeMap<String, Option<Vec<u8>>>;
 struct State {
     next: u64,
     terminals: HashMap<String, Terminal>,
+    /// The number of the [`Registration`] that holds each token now. A
+    /// terminal that takes over a session registers its token again before
+    /// the old terminal lets go of it.
+    holders: HashMap<String, u64>,
     staged: HashMap<(String, String), Staged>,
     pending: Vec<(Change, Staged)>,
     launches: Vec<Launch>,
@@ -438,6 +467,9 @@ struct State {
     settings: Value,
     /// What sandboxes may reach, as `GET /v1/sandbox` reports it.
     environment: Value,
+    /// The same for the projects other desktops share, by project id, whose
+    /// settings are those desktops'.
+    shared: HashMap<u64, Value>,
     refusals: Option<Refusals>,
     ports: Option<Ports>,
     /// The agents, their messages and locks.
@@ -530,21 +562,24 @@ impl Control {
     /// A new token for `terminal`.
     #[cfg(test)]
     pub fn register(&self, terminal: Terminal) -> String {
-        self.register_as(None, terminal)
+        self.register_as(None, terminal).0
     }
 
     /// Registers `terminal` with `token`, the one a shell in a remote
     /// session still has from an earlier start, else with a new one. A
     /// token that does not look like a new one, 64 hex digits, is replaced
-    /// too.
-    pub fn register_as(&self, token: Option<String>, terminal: Terminal) -> String {
+    /// too. Also returns the number [`Self::release`] takes.
+    fn register_as(&self, token: Option<String>, terminal: Terminal) -> (String, u64) {
         let token = token
             .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
             .unwrap_or_else(|| random_hex(32));
         let mut state = self.lock();
         state.bus.add(&token, terminal.clone());
         state.terminals.insert(token.clone(), terminal);
-        token
+        state.next += 1;
+        let holder = state.next;
+        state.holders.insert(token.clone(), holder);
+        (token, holder)
     }
 
     /// Lets the agent list read the state of `token`'s terminal, and the
@@ -574,10 +609,21 @@ impl Control {
         }
     }
 
+    /// Forgets the token of registration `holder` and what its terminal
+    /// staged, unless another terminal registered the token since.
+    fn release(&self, token: &str, holder: u64) {
+        let state = self.lock();
+        if state.holders.get(token) == Some(&holder) {
+            drop(state);
+            self.unregister(token);
+        }
+    }
+
     /// Forgets a terminal's token and what it staged, when it closes.
     pub fn unregister(&self, token: &str) {
         let mut state = self.lock();
         state.terminals.remove(token);
+        state.holders.remove(token);
         state.envs.remove(token);
         state.staged.retain(|(owner, _), _| owner != token);
         state.bus.remove(token);
@@ -708,6 +754,11 @@ impl Control {
         }
     }
 
+    /// Replaces the sandbox reports of the projects other desktops share.
+    pub fn publish_shared(&self, shared: HashMap<u64, Value>) {
+        self.lock().shared = shared;
+    }
+
     /// Sets the port hubs `GET /v1/ports` and the expose endpoints use.
     pub fn publish_ports(&self, ports: Option<Ports>) {
         self.lock().ports = ports;
@@ -752,6 +803,17 @@ impl Control {
             Ok(ops) => ops,
             Err(message) => return Response::error(400, &message),
         };
+        let shared = (terminal.project_id).is_some_and(|id| self.lock().shared.contains_key(&id));
+        if shared && let Some(key) = ops.iter().map(SettingOp::path).find(|key| of_machine(key)) {
+            return Response::error(
+                409,
+                &format!(
+                    "this project is shared by {}, whose own settings say {key} for it; \
+                     ask the user to change it there",
+                    terminal.machine
+                ),
+            );
+        }
         let current = self.lock().settings.clone();
         let changed = apply_ops(&current, &ops).and_then(|value| {
             check_settings(value).map_err(|e| format!("the result is no valid settings.json: {e}"))
@@ -1098,8 +1160,11 @@ impl Control {
             ("POST", ["v1", "runs", "done"]) => self.run_done(token, &request.body),
             ("GET", ["v1", "sandbox"]) => {
                 let state = self.lock();
-                let mut report = match &state.environment {
-                    Value::Object(_) => state.environment.clone(),
+                let environment = (terminal.project_id)
+                    .and_then(|id| state.shared.get(&id))
+                    .unwrap_or(&state.environment);
+                let mut report = match environment {
+                    Value::Object(_) => environment.clone(),
                     _ => json!({}),
                 };
                 let appcontainer =
@@ -2518,6 +2583,7 @@ fn socket_dir(state_dir: &Path) -> std::io::Result<PathBuf> {
 pub struct Registration {
     control: std::sync::Arc<Control>,
     token: String,
+    holder: u64,
 }
 
 impl Registration {
@@ -2527,9 +2593,11 @@ impl Registration {
         terminal: Terminal,
         token: Option<String>,
     ) -> Self {
+        let (token, holder) = control.register_as(token, terminal);
         Self {
-            token: control.register_as(token, terminal),
             control: control.clone(),
+            token,
+            holder,
         }
     }
 
@@ -2562,7 +2630,7 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.control.unregister(&self.token);
+        self.control.release(&self.token, self.holder);
     }
 }
 
@@ -3363,6 +3431,65 @@ mod tests {
         control.take_suggestion(pending.id).unwrap();
         control.finish(pending.id, Outcome::Denied);
         assert_eq!(request.join().unwrap().0, 403);
+    }
+
+    /// A project another desktop shares runs with that desktop's settings,
+    /// so its terminals read those, and changing them here does nothing.
+    #[test]
+    fn a_shared_projects_terminals_get_its_machines_sandbox_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        control.publish_settings(
+            serde_json::to_value(crate::state::Settings::default()).unwrap(),
+            json!({ "allowed_hosts": ["here.example"] }),
+            None,
+        );
+        control.publish_shared(HashMap::from([(
+            7,
+            json!({ "allowed_hosts": ["there.example"] }),
+        )]));
+        let socket = control.socket().to_path_buf();
+        let token = |project: u64| {
+            control.register(Terminal {
+                machine: "desk".into(),
+                project_id: Some(project),
+                ..terminal()
+            })
+        };
+        let (shared, own) = (token(7), token(8));
+        assert!(
+            call(&socket, "GET", "/v1/sandbox", &shared, b"")
+                .1
+                .contains("there.example")
+        );
+        assert!(
+            call(&socket, "GET", "/v1/sandbox", &own, b"")
+                .1
+                .contains("here.example")
+        );
+        let body = br#"{"reason": "npm", "add": {"sandbox.allowed_hosts": "x.org"}}"#;
+        let (status, answer) = call(&socket, "POST", "/v1/settings", &shared, body);
+        assert_eq!(status, 409, "{answer}");
+        assert!(answer.contains("shared by desk"), "{answer}");
+        assert!(control.pending_suggestion().is_none());
+    }
+
+    /// The terminal that attaches to a session again takes its token over
+    /// before the old terminal goes, which must not forget it.
+    #[test]
+    fn a_token_taken_over_outlives_its_old_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let old = Registration::new(&server.control, terminal(), None);
+        let token = old.token().to_owned();
+        let new = Registration::new(&server.control, terminal(), Some(token.clone()));
+        assert_eq!(new.token(), token);
+        drop(old);
+        let socket = server.control.socket();
+        assert_eq!(call(socket, "GET", "/v1/info", &token, b"").0, 200);
+        drop(new);
+        assert_eq!(call(socket, "GET", "/v1/info", &token, b"").0, 401);
     }
 
     #[test]

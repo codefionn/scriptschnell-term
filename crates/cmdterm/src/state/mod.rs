@@ -19,6 +19,7 @@
 //! live in `settings.json` in the configuration directory, so they can be edited or
 //! copied by hand without the project list.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use crate::forge::ForgeRepo;
 use crate::vcs::VcsKind;
 use cmdterm_env::{Environment, GuardKind, GuardMode};
+use cmdterm_remote::projects::{MachineSandbox, MachineSettings};
 use serde::{Deserialize, Serialize};
 
 mod pane;
@@ -179,20 +181,59 @@ pub struct Project {
     /// which side changed since. See `crate::fusion`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_config: Option<cmdterm_remote::projects::ProjectConfig>,
+    /// The settings of the desktop that shares this project, as it last
+    /// sent them. They apply to the project in place of this machine's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineSettings>,
 }
 
 impl Project {
+    /// The sandbox settings of this project: `own`, this machine's, or for
+    /// a project a desktop shares, that desktop's. What agents may do
+    /// without asking stays this machine's choice.
+    pub fn sandbox_settings<'a>(&self, own: &'a SandboxSettings) -> Cow<'a, SandboxSettings> {
+        let Some(MachineSettings { sandbox, .. }) = &self.machine else {
+            return Cow::Borrowed(own);
+        };
+        Cow::Owned(SandboxSettings {
+            network: sandbox.network,
+            restrict_network: sandbox.restrict_network,
+            allowed_hosts: sandbox.allowed_hosts.clone(),
+            writable: sandbox.writable.clone(),
+            hidden: sandbox.hidden.clone(),
+            pass_env: sandbox.pass_env.clone(),
+            memory_percent: sandbox.memory_percent,
+            ..own.clone()
+        })
+    }
+
+    /// Where this project's worktrees run without a choice of its own, with
+    /// `own` from this machine's [`Settings::default_runtime`].
+    pub fn default_runtime(&self, own: Runtime) -> Runtime {
+        (self.machine.as_ref())
+            .and_then(|machine| Runtime::from_id(&machine.default_runtime))
+            .unwrap_or(own)
+    }
+
+    /// The container engine of this project's devcontainers, with `own`
+    /// from this machine's [`Settings::container_engine`].
+    pub fn container_engine(&self, own: Option<&str>) -> Option<String> {
+        match &self.machine {
+            Some(machine) => machine.container_engine.clone(),
+            None => own.map(str::to_owned),
+        }
+    }
+
+    /// Whether this project uses Jujutsu without a choice of its own, with
+    /// `own` from this machine's [`Settings::jj`].
+    pub fn default_jj(&self, own: bool) -> bool {
+        self.machine.as_ref().map_or(own, |machine| machine.jj)
+    }
+
     /// The settings of this project that follow it to the owner's devices.
     pub fn config(&self) -> cmdterm_remote::projects::ProjectConfig {
         cmdterm_remote::projects::ProjectConfig {
-            runtime: self.runtime.map(|runtime| {
-                match runtime {
-                    Runtime::Host => "host",
-                    Runtime::Devcontainer => "devcontainer",
-                    Runtime::Sandbox => "sandbox",
-                }
-                .to_owned()
-            }),
+            runtime: self.runtime.map(|runtime| runtime.id().to_owned()),
             jj: self.jj,
             base: self.base.clone(),
             writable: self.sandbox.writable.clone(),
@@ -204,12 +245,7 @@ impl Project {
     /// Takes over `config`. The worktrees it knows keep their runtime, so no
     /// running terminal restarts because of another device.
     pub fn set_config(&mut self, config: &cmdterm_remote::projects::ProjectConfig) {
-        self.runtime = match config.runtime.as_deref() {
-            Some("host") => Some(Runtime::Host),
-            Some("devcontainer") => Some(Runtime::Devcontainer),
-            Some("sandbox") => Some(Runtime::Sandbox),
-            _ => None,
-        };
+        self.runtime = config.runtime.as_deref().and_then(Runtime::from_id);
         self.jj = config.jj;
         self.base.clone_from(&config.base);
         self.sandbox.writable.clone_from(&config.writable);
@@ -518,6 +554,21 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// The name `state.json` and `settings.json` give it.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Runtime::Host => "host",
+            Runtime::Devcontainer => "devcontainer",
+            Runtime::Sandbox => "sandbox",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        [Runtime::Host, Runtime::Devcontainer, Runtime::Sandbox]
+            .into_iter()
+            .find(|runtime| runtime.id() == id)
+    }
+
     /// Whether this is [`Runtime::default`], which state files leave out.
     pub fn is_default(&self) -> bool {
         *self == Runtime::default()
@@ -844,7 +895,7 @@ impl Project {
     /// Whether this project uses Jujutsu where it has a jj repository,
     /// with `default` from [`Settings::jj`].
     pub fn uses_jj(&self, default: bool) -> bool {
-        self.jj.unwrap_or(default)
+        self.jj.unwrap_or_else(|| self.default_jj(default))
     }
 
     /// The git repository the app recorded for this project, see
@@ -944,6 +995,7 @@ impl AppState {
             compute: Vec::new(),
             fused: false,
             shared_config: None,
+            machine: None,
         });
         id
     }
@@ -2119,6 +2171,39 @@ impl Settings {
 #[derive(Clone, Debug)]
 pub struct SettingsStore {
     path: PathBuf,
+}
+
+impl Settings {
+    /// The settings that apply to the projects this machine shares, on
+    /// every device. Paths in `home` start with `~/`, so the server finds
+    /// them whatever the device's own home is.
+    pub fn shared(&self, home: Option<&Path>) -> MachineSettings {
+        let paths = |list: &[String]| -> Vec<String> {
+            (list.iter())
+                .map(
+                    |path| match home.and_then(|home| Path::new(path).strip_prefix(home).ok()) {
+                        Some(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+                        None => path.clone(),
+                    },
+                )
+                .collect()
+        };
+        let sandbox = &self.sandbox;
+        MachineSettings {
+            default_runtime: self.default_runtime.id().to_owned(),
+            jj: self.jj,
+            container_engine: self.container_engine.clone(),
+            sandbox: MachineSandbox {
+                network: sandbox.network,
+                restrict_network: sandbox.restrict_network,
+                allowed_hosts: sandbox.allowed_hosts.clone(),
+                writable: paths(&sandbox.writable),
+                hidden: paths(&sandbox.hidden),
+                pass_env: sandbox.pass_env.clone(),
+                memory_percent: sandbox.memory_percent,
+            },
+        }
+    }
 }
 
 impl SettingsStore {

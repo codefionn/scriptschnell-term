@@ -218,12 +218,21 @@ global record Term
       "sandbox"
    end
 
+   enum EnvKind
+      "local"
+      "ssh"
+      "remote"
+      "vm"
+      "custom"
+   end
+
    record Context
       project: string
       project_id: string
       worktree: string
       branch: string
       env: string
+      kind: EnvKind
       runtime: Runtime
    end
 

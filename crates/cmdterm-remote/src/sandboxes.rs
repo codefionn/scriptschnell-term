@@ -129,6 +129,10 @@ pub struct SandboxRequest {
     /// see, such as `.ssh`: the client's hidden paths and its extensions'.
     #[serde(default)]
     pub home_hidden: Vec<String>,
+    /// Absolute paths on this server that the sandbox must not see, which
+    /// its app's own settings hide.
+    #[serde(default)]
+    pub hidden: Vec<String>,
     /// The project's own folders that sandboxes may write, as its Project
     /// page lists them: absolute paths on this server, or paths that start
     /// with `~/` in its home directory. One that is missing here, holds a
@@ -940,6 +944,10 @@ impl Sandboxes {
             .cloned()
             .collect();
         let mut hidden = in_home(&request.home_hidden);
+        hidden.extend(
+            (request.hidden.iter().map(PathBuf::from))
+                .filter(|path| path.is_absolute() && path.parent().is_some() && path.exists()),
+        );
         // The sockets of the server's session, such as its keyring's and
         // agents'. The sandbox gets an empty directory it may write, as
         // sandboxes on the app's machine do.
@@ -1642,6 +1650,32 @@ mod tests {
         let readable = [real("home/.ssh/known_hosts"), real("home/src")];
         assert_eq!(grant.readable, readable);
         assert_eq!(grant.read_only, readable);
+    }
+
+    /// Hidden paths outside the home directory, from the settings of a
+    /// desktop that shares the project.
+    #[test]
+    fn absolute_hidden_paths_are_hidden_and_never_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes = sandboxes(dir.path());
+        std::fs::create_dir_all(dir.path().join("srv/private")).unwrap();
+        let absolute = |p: &str| dir.path().join(p).to_string_lossy().into_owned();
+        let request = SandboxRequest {
+            project: "/srv/p".into(),
+            hidden: vec![
+                absolute("srv/private"),
+                "/".into(),
+                "relative".into(),
+                absolute("srv/missing"),
+            ],
+            project_writable: vec![absolute("srv/private")],
+            ..SandboxRequest::default()
+        };
+        let grant = sandboxes.prepare("o", &request).unwrap();
+        assert!(grant.hidden_dirs.contains(&absolute("srv/private")));
+        for left_out in ["/", "relative", &absolute("srv/missing")] {
+            assert!(!grant.hidden_dirs.iter().any(|dir| dir == left_out));
+        }
     }
 
     /// As on the app's own machine, programs in a sandbox get an empty

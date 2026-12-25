@@ -88,13 +88,15 @@ pub(crate) fn enabled(settings: &crate::state::Settings, address: &str) -> Vec<S
 }
 
 /// What the server's proxy needs for sandboxes of `project`, see the
-/// module docs. `None` when sandboxes there have no network, which needs
+/// module docs. `settings` are this machine's; a project a desktop shares
+/// takes that desktop's in their place. `None` when sandboxes there have no network, which needs
 /// no proxy.
 pub(crate) fn request(
     settings: &SandboxSettings,
     rules: &SandboxRules,
     project: &Project,
 ) -> Option<SandboxRequest> {
+    let settings = &*project.sandbox_settings(settings);
     if !settings.network {
         return None;
     }
@@ -126,12 +128,32 @@ pub(crate) fn request(
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     let relative = |path: &String| home_relative(path, home.as_deref());
-    home_writable.extend(settings.writable.iter().filter_map(relative));
+    let mut home_hidden: Vec<String> = Vec::new();
+    // As typed: the server reads `~/` as its own home directory.
+    let mut project_writable = project.sandbox.writable.clone();
+    let mut hidden = Vec::new();
+    if project.machine.is_some() {
+        // The settings of the project's machine name paths there.
+        let split = |list: &[String]| -> (Vec<String>, Vec<String>) {
+            let (home, rest): (Vec<String>, Vec<String>) = list
+                .iter()
+                .cloned()
+                .partition(|path| path.starts_with("~/"));
+            let home = (home.iter())
+                .filter_map(|path| home_relative(path, None))
+                .collect();
+            (home, rest)
+        };
+        let (home, rest) = split(&settings.writable);
+        home_writable.extend(home);
+        project_writable.extend(rest);
+        (home_hidden, hidden) = split(&settings.hidden);
+    } else {
+        home_writable.extend(settings.writable.iter().filter_map(relative));
+        home_hidden.extend(settings.hidden.iter().filter_map(relative));
+    }
     home_writable.extend(rules.writable.iter().filter_map(relative));
-    let home_hidden = (settings.hidden.iter())
-        .chain(&rules.hidden)
-        .filter_map(relative)
-        .collect();
+    home_hidden.extend(rules.hidden.iter().filter_map(relative));
     // Stand-ins in the home directory go to the server's; other absolute
     // paths stay as they are, which only a Unix path can.
     let files = (rules.files.iter())
@@ -179,8 +201,8 @@ pub(crate) fn request(
         home_writable,
         home_read_only,
         home_hidden,
-        // As typed: the server reads `~/` as its own home directory.
-        project_writable: project.sandbox.writable.clone(),
+        hidden,
+        project_writable,
         project_readable: project.sandbox.readable.clone(),
         files,
     })

@@ -1049,6 +1049,9 @@ pub struct Strings {
     /// An agent that ran as the terminal's program ended with an error and
     /// started again on its session: the agent and its exit code.
     pub agent_restarted: fn(&str, Option<i32>) -> String,
+    /// Terminals on this machine started again because it no longer had
+    /// their sessions.
+    pub sessions_gone: fn(&str) -> String,
     pub paste_image_failed: fn(&str) -> String,
     // Worktree runtimes: devcontainer, sandbox, host.
     pub run_on_host: &'static str,
@@ -1577,6 +1580,8 @@ pub struct Strings {
     pub project_none: &'static str,
     pub project_jj: &'static str,
     pub project_jj_note: &'static str,
+    /// Under the name of a project that this machine shares.
+    pub project_machine_note: fn(&str) -> String,
     pub project_launches: &'static str,
     pub section_project_allowed: &'static str,
     pub section_project_blocked: &'static str,
@@ -2881,6 +2886,9 @@ pub static EN: Strings = Strings {
         let status = code.map_or_else(|| "signal".to_owned(), |code| format!("code {code}"));
         format!("{agent} ended unexpectedly ({status}) and resumed its session")
     },
+    sessions_gone: |machine| {
+        format!("{machine} no longer had the sessions of its terminals, so they started again")
+    },
     terminal_failed_start: |code, output| {
         let status = code.map_or_else(|| "signal".to_owned(), |code| format!("code {code}"));
         if output.is_empty() {
@@ -3450,6 +3458,11 @@ pub static EN: Strings = Strings {
     project_none: "Open a project to change its settings.",
     project_jj: "Use Jujutsu",
     project_jj_note: "When the project contains a jj repository",
+    project_machine_note: |machine| {
+        format!(
+            "Shared by {machine}. Its defaults for runtime, Jujutsu, container engine and sandbox apply here, not those of this machine."
+        )
+    },
     project_launches: "Allow agents to open worktrees without asking",
     section_project_allowed: "Allowed",
     section_project_blocked: "Blocked",
@@ -4564,6 +4577,11 @@ pub static DE: Strings = Strings {
         let status = code.map_or_else(|| "Signal".to_owned(), |code| format!("Code {code}"));
         format!("{agent} wurde unerwartet beendet ({status}) und setzt seine Sitzung fort")
     },
+    sessions_gone: |machine| {
+        format!(
+            "{machine} hatte die Sitzungen seiner Terminals nicht mehr, sie wurden neu gestartet"
+        )
+    },
     terminal_failed_start: |code, output| {
         let status = code.map_or_else(|| "Signal".to_owned(), |code| format!("Code {code}"));
         if output.is_empty() {
@@ -5154,6 +5172,11 @@ pub static DE: Strings = Strings {
     project_none: "Öffne ein Projekt, um seine Einstellungen zu ändern.",
     project_jj: "Jujutsu verwenden",
     project_jj_note: "Wenn das Projekt ein jj-Repository enthält",
+    project_machine_note: |machine| {
+        format!(
+            "Von {machine} geteilt. Hier gelten dessen Vorgaben für Laufzeitumgebung, Jujutsu, Container-Engine und Sandbox, nicht die dieses Rechners."
+        )
+    },
     project_launches: "Agenten dürfen Worktrees ohne Nachfrage öffnen",
     section_project_allowed: "Erlaubt",
     section_project_blocked: "Blockiert",

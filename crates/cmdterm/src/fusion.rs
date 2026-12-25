@@ -22,14 +22,20 @@
 //! machine was away is sent once it is back. When both sides changed, the
 //! machine's win.
 //!
+//! A desktop also sends those of its own settings that say how its projects
+//! run ([`MachineSettings`]): the default runtime, Jujutsu, the container
+//! engine and what sandboxes may reach. They apply to its projects here in
+//! place of this machine's ([`Project::machine`]) and are only changed there.
+//!
 //! [`Project::fused`]: crate::state::Project::fused
+//! [`Project::machine`]: crate::state::Project::machine
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use cmdterm_env::{Environment, RemoteTarget};
-use cmdterm_remote::projects::{self, ProjectConfig, SharedProject};
+use cmdterm_remote::projects::{self, MachineSettings, ProjectConfig, SharedProject};
 use schnellui::RedrawSignal;
 
 use crate::ext::Event;
@@ -343,13 +349,18 @@ impl Workspace {
             } else {
                 fused.retain(|machine| machine.address != address);
                 let env = environment(&address);
-                inner
-                    .state
-                    .projects
-                    .iter()
-                    .filter(|project| project.fused && project.env == env)
-                    .map(|project| project.id)
-                    .collect()
+                let mut gone = Vec::new();
+                for project in &mut inner.state.projects {
+                    if project.env != env {
+                        continue;
+                    }
+                    if project.fused {
+                        gone.push(project.id);
+                    }
+                    // Nobody asks the machine for them any more.
+                    project.machine = None;
+                }
+                gone
             }
         };
         self.save_settings();
@@ -449,6 +460,7 @@ impl Workspace {
                     );
                     if let Some(new) = inner.state.project_mut(id) {
                         new.fused = true;
+                        new.machine = checked_machine(&listing.address, project).cloned();
                         if let Some(config) = &project.config
                             && config.check().is_ok()
                         {
@@ -495,6 +507,7 @@ impl Workspace {
             let mut inner = self.borrow_mut();
             inner.tasks.look_again();
             inner.dirty.sidebar = true;
+            inner.publish_environment();
         }
         self.save();
     }
@@ -504,6 +517,8 @@ impl Workspace {
     fn apply_configs(&self, listings: &[Listing]) {
         let mut take = Vec::new();
         let mut agreed = false;
+        let mut machines = false;
+        let mut reread = Vec::new();
         {
             let mut inner = self.borrow_mut();
             let inner = &mut *inner;
@@ -516,10 +531,20 @@ impl Workspace {
                     if project.is_global() || project.env != env {
                         continue;
                     }
-                    let Some(there) = (shared.iter())
-                        .find(|s| s.root == project.root)
-                        .and_then(|s| s.config.as_ref())
-                        .filter(|config| config.check().is_ok())
+                    let Some(listed) = shared.iter().find(|s| s.root == project.root) else {
+                        continue;
+                    };
+                    let machine = checked_machine(&listing.address, listed);
+                    if project.machine.as_ref() != machine {
+                        let jj = project.uses_jj(inner.settings.jj);
+                        project.machine = machine.cloned();
+                        machines = true;
+                        if project.uses_jj(inner.settings.jj) != jj {
+                            reread.push(project.id);
+                        }
+                    }
+                    let Some(there) =
+                        (listed.config.as_ref()).filter(|config| config.check().is_ok())
                     else {
                         continue;
                     };
@@ -544,7 +569,17 @@ impl Workspace {
         for (id, config) in &take {
             self.take_project_config(*id, config, true);
         }
-        if agreed || !take.is_empty() {
+        for id in reread {
+            self.reread_project(id);
+        }
+        if machines {
+            let mut inner = self.borrow_mut();
+            inner.dirty.settings |= inner.settings_ui.open;
+            // Sandboxes that run there get the new hosts too.
+            inner.refresh_remote_sandboxes();
+            inner.publish_environment();
+        }
+        if agreed || machines || !take.is_empty() {
             self.save();
         }
     }
@@ -642,6 +677,22 @@ fn send_config(
     );
 }
 
+/// The settings the machine at `address` sent with `project`. Ones that are
+/// not valid count as none.
+fn checked_machine<'a>(address: &str, project: &'a SharedProject) -> Option<&'a MachineSettings> {
+    let machine = project.machine.as_ref()?;
+    match machine.check() {
+        Ok(()) => Some(machine),
+        Err(error) => {
+            crate::logs::error(
+                "remote",
+                format!("the settings of {address} do not apply here: {error}"),
+            );
+            None
+        }
+    }
+}
+
 /// Whether terminals of `project` run in sessions on its machine.
 fn has_sessions(project: &Project) -> bool {
     (project
@@ -679,6 +730,7 @@ mod tests {
             root: PathBuf::from(root),
             vcs: "git".into(),
             config: None,
+            machine: None,
         }
     }
 
@@ -855,6 +907,92 @@ mod tests {
         // An older server that keeps no settings changes none.
         answer(&ws, vec![shared("app", "/srv/app")]);
         assert_eq!(here(), base("mine"));
+    }
+
+    #[test]
+    fn a_shared_project_runs_with_its_machines_settings() {
+        use crate::state::{Runtime, Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("state.json")),
+            SettingsStore::new(root.join("settings.json")),
+            &root.join("extensions"),
+        );
+        {
+            let settings = &mut ws.borrow_mut().settings;
+            settings.remote.fused.push(FusedMachine {
+                address: ADDRESS.into(),
+                hidden: Vec::new(),
+            });
+            settings.default_runtime = Runtime::Host;
+            settings.container_engine = Some("docker".into());
+            settings.sandbox.allowed_hosts = vec!["here.example".into()];
+        }
+        let mut there = Settings {
+            default_runtime: Runtime::Sandbox,
+            jj: true,
+            ..Settings::default()
+        };
+        there.sandbox.allowed_hosts = vec!["there.example".into()];
+        there.sandbox.writable = vec!["/home/anna/.cache/x".into(), "/srv/data".into()];
+        let machine = there.shared(Some(Path::new("/home/anna")));
+        assert_eq!(machine.sandbox.writable, ["~/.cache/x", "/srv/data"]);
+        assert_eq!(machine.check(), Ok(()));
+        let with = |machine: &MachineSettings| SharedProject {
+            machine: Some(machine.clone()),
+            ..shared("app", "/srv/app")
+        };
+        answer(&ws, vec![with(&machine)]);
+        let project = || ws.borrow().state.projects[0].clone();
+        let own = ws.borrow().settings.clone();
+        assert_eq!(
+            project().default_runtime(own.default_runtime),
+            Runtime::Sandbox
+        );
+        assert!(project().uses_jj(false));
+        let engine = own.container_engine.as_deref();
+        assert_eq!(project().container_engine(engine), None);
+        let request = |project: &Project| {
+            let rules = crate::ext::SandboxRules::default();
+            crate::remote_sandbox::request(&own.sandbox, &rules, project).unwrap()
+        };
+        let sent = request(&project());
+        let has = |host: &str| sent.allowed_hosts.iter().any(|h| h == host);
+        assert!(
+            has("there.example") && !has("here.example"),
+            "{:?}",
+            sent.allowed_hosts
+        );
+        assert!(sent.home_writable.contains(&".cache/x".to_owned()));
+        assert!(sent.project_writable.contains(&"/srv/data".to_owned()));
+
+        // A change there arrives, and it is kept for the next start.
+        let mut next = machine.clone();
+        next.jj = false;
+        next.sandbox.network = false;
+        answer(&ws, vec![with(&next)]);
+        assert_eq!(project().machine, Some(next.clone()));
+        let saved = StateStore::new(root.join("state.json")).load().unwrap();
+        assert_eq!(saved.projects[0].machine, Some(next.clone()));
+
+        // Settings that are not valid do not apply, nor do those of a
+        // machine that sends none.
+        next.sandbox.pass_env = vec!["A\nB".into()];
+        answer(&ws, vec![with(&next)]);
+        assert_eq!(project().machine, None);
+        answer(&ws, vec![with(&machine)]);
+        answer(&ws, vec![shared("app", "/srv/app")]);
+        assert_eq!(project().machine, None);
+        assert_eq!(
+            project().default_runtime(own.default_runtime),
+            Runtime::Host
+        );
+        assert!(
+            request(&project())
+                .allowed_hosts
+                .contains(&"here.example".to_owned())
+        );
     }
 
     #[test]

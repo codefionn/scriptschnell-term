@@ -34,6 +34,7 @@ use crate::handshake::{self, Session};
 use crate::keys::{self, HostTrust, PublicKey};
 use crate::mux::spawn_writer;
 use crate::proto::{Msg, OpenSpec};
+use crate::session::GONE_EXIT;
 use crate::sys::UnixStream;
 use crate::transport::{FrameRead, FrameWrite, Plain};
 
@@ -783,6 +784,9 @@ pub struct ExecOptions {
     pub forwards: Vec<(String, PathBuf)>,
     /// Connect straight to the server instead of through a master.
     pub direct: bool,
+    /// Only attach to `spec.session`: exit with [`GONE_EXIT`] instead of
+    /// starting the program when no such session runs.
+    pub attach: bool,
 }
 
 /// Runs one command remotely, wired to this process's stdio. Returns the
@@ -996,6 +1000,8 @@ enum Step {
     Fatal(io::Error),
     /// The connection failed or dropped; try again.
     Lost(String),
+    /// The server does not have the session.
+    Gone,
 }
 
 /// [`exec_inner`] for a session: survives lost connections.
@@ -1060,7 +1066,10 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
                 start_forwards(paths, options);
                 let mut spec = options.spec.clone();
                 spec.pty = Some(terminal_size().unwrap_or((80, 24)));
-                spec.resume = received;
+                // Every server with sessions answers a resume of one it does
+                // not have without starting anything, so `attach` asks for
+                // the output from its start.
+                spec.resume = received.or(options.attach.then_some(0));
                 spec.exit_if_ended = opened && received.is_none();
                 spec.run = run;
                 // Even a failed write may have reached the server.
@@ -1076,13 +1085,23 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
                         }
                     }
                 }
-                let step = session_connection(reader, &link, &mut received);
+                let step = session_connection(reader, &link, &mut received, &options.spec.session);
                 link.lock().unwrap().writer = None;
                 step
             }
         };
         match step {
+            // Its program ended before this `exec` was there to show it.
+            Step::Exit(_) if options.attach && received.is_none() => return Ok(GONE_EXIT),
             Step::Exit(code) => return Ok(code),
+            Step::Gone => {
+                eprintln!(
+                    "scriptschnell-term-remote: {}: {}",
+                    options.target,
+                    crate::session::gone(&options.spec.session)
+                );
+                return Ok(GONE_EXIT);
+            }
             Step::Fatal(error) => return Err(error),
             Step::Lost(problem) => {
                 if received.is_some() && shown_problem.is_empty() {
@@ -1128,6 +1147,7 @@ fn session_connection(
     mut reader: Box<dyn FrameRead>,
     link: &Mutex<Link>,
     received: &mut Option<u64>,
+    name: &str,
 ) -> Step {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
@@ -1169,6 +1189,9 @@ fn session_connection(
             }
             Msg::OpenFailed(_, message) => {
                 link.lock().unwrap().send(&Msg::Close(0));
+                if message == crate::session::gone(name) {
+                    return Step::Gone;
+                }
                 return Step::Fatal(io::Error::other(crate::sanitize_terminal_text(&message)));
             }
             _ => Ok(()),

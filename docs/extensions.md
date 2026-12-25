@@ -76,7 +76,7 @@ merging change requests:
 
 | Extension | Description | Default |
 | --- | --- | --- |
-| [`claude-code`](../extensions/claude-code/README.md) | Copies Claude Code setup/login into devcontainers, VMs and remote machines and installs the CLI | On |
+| [`claude-code`](../extensions/claude-code/README.md) | Installs the Claude Code CLI in devcontainers, VMs and remote machines, and copies your setup into devcontainers and VMs on this machine | On |
 | [`dotfiles`](../extensions/dotfiles/README.md) | Copies selected dotfiles into devcontainers, VMs and remote machines on start | On |
 | [`knowledge`](../extensions/knowledge/README.md) | Exposes Markdown document collections as MCP/control tools for coding agents | On |
 | [`kubernetes`](../extensions/kubernetes/README.md) | Opens projects in Kubernetes pods with `k8s://pod/path` via `kubectl exec` | Off |

@@ -1,5 +1,5 @@
 title = "Claude Code"
-description = "Sets up Claude Code in devcontainers, VMs, and remote machines by copying settings and login credentials and installing the CLI."
+description = "Installs the Claude Code CLI in devcontainers, VMs and remote machines, and copies your settings into devcontainers and VMs on this machine. Remote machines use their own."
 permissions = ["env", "filesystem", "copy", "run"]
 
 [[settings]]
@@ -12,14 +12,14 @@ default = ["devcontainer", "vm", "remote"]
 [[settings]]
 key = "copy"
 title = "Files in ~/.claude to copy"
-description = "Missing files are skipped."
+description = "Copied into devcontainers and VMs on this machine, never to remote machines or SSH hosts. Missing files are skipped."
 type = "list"
 default = ["settings.json", "CLAUDE.md", "agents", "commands", "skills", "hooks", "output-styles", "plugins"]
 
 [[settings]]
 key = "credentials"
 title = "Copy login credentials"
-description = "Copies ~/.claude/.credentials.json, granting the environment access to your Claude account."
+description = "Copies ~/.claude/.credentials.json into devcontainers and VMs on this machine, granting them access to your Claude account."
 type = "bool"
 default = false
 

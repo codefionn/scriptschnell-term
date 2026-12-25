@@ -50,6 +50,22 @@ pub const END_PROGRAM: &str = "cmdterm-remote:end-session";
 /// key as one JSON array ([`SessionInfo`]) instead of running anything.
 pub const LIST_PROGRAM: &str = "cmdterm-remote:sessions";
 
+/// The exit code of an `exec` whose session is gone: the server that ran it
+/// stopped, or it ended before this `exec` attached. The app starts such a
+/// terminal again. A program may exit with it too, so callers must not start
+/// one that ends at once over and over.
+pub const GONE_EXIT: i32 = 213;
+
+/// Tells `exec --session NAME` to only attach, like its `--attach`: when no
+/// such session runs it exits with [`GONE_EXIT`] and starts nothing.
+pub const ATTACH_VAR: &str = "CMDTERM_REMOTE_ATTACH";
+
+/// The answer to an open that resumes a session the server does not have.
+/// Clients compare it, so its words are part of the protocol.
+pub fn gone(name: &str) -> String {
+    format!("session {name} no longer runs")
+}
+
 /// One session, as [`LIST_PROGRAM`] lists it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionInfo {
@@ -192,7 +208,7 @@ impl Sessions {
                             let _ = out.send(exit.with_channel(id));
                             Ok(Box::new(Ended))
                         }
-                        None => Err(format!("session {} no longer runs", spec.session)),
+                        None => Err(gone(&spec.session)),
                     };
                 }
                 if spec.exit_if_ended
@@ -389,7 +405,8 @@ impl Sessions {
         }
     }
 
-    /// Ends every session. Call before the process exits.
+    /// Ends every session. Call before the process exits. Clients still
+    /// connected get the exit, so a server drops their connections first.
     pub fn stop_all(&self) {
         let sessions: Vec<_> = self.map.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in sessions {

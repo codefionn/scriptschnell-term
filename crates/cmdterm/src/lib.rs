@@ -663,6 +663,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     // SCHNELLUI_HEADLESS_WINDOWED=1 runs this same loop offscreen (see AGENTS.md).
     let result = app.run_windowed_with_viewport_updates("scriptschnell-term", updates);
+    if result.is_ok() {
+        serving.release_layouts(None);
+    }
     serving.stop_serving();
     serving.stop_sidecars(true);
     crate::devtools::hub().shutdown();

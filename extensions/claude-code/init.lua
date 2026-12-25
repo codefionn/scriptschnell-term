@@ -1,9 +1,14 @@
 -- Claude Code in devcontainers, VMs and remote machines.
 --
--- When a worktree's environment comes up, this copies your Claude Code
--- setup into it (settings, CLAUDE.md, agents, commands, skills, hooks,
--- plugins) and installs Claude Code there if it is missing. The palette
--- command "Claude Code: set up this environment" does the same on demand.
+-- When a devcontainer on this machine or a local VM comes up, this copies
+-- your Claude Code setup into it (settings, CLAUDE.md, agents, commands,
+-- skills, hooks, plugins) and installs Claude Code there if it is missing.
+-- The palette command "Claude Code: set up this environment" does the same
+-- on demand.
+--
+-- Remote machines and SSH hosts use their own ~/.claude. Nothing is copied
+-- to them, nor into devcontainers on them; only a missing Claude Code is
+-- installed. README.md says how to bring files over when you want to.
 --
 -- scriptschnell-term installs this extension and keeps it current. Grant its
 -- permissions on the Extensions page of the settings (Ctrl+,).
@@ -39,12 +44,10 @@ local function exists(path)
   return false
 end
 
--- `tell` says what it copies: the command does, the automatic copy on
--- environment_ready stays quiet unless it fails.
-local function set_up(worktree, tell)
+local function copy_setup(worktree)
   if not exists(source) then
     term.notify("claude-code: no ~/.claude to copy", "warning")
-    return
+    return 0
   end
   local copied = 0
   for _, name in ipairs(config.copy) do
@@ -57,6 +60,10 @@ local function set_up(worktree, tell)
   if config.credentials and exists(source .. "/.credentials.json") then
     term.copy{ from = source .. "/.credentials.json", to = "~/.claude", worktree = worktree }
   end
+  return copied
+end
+
+local function install(worktree)
   if config.install then
     term.run{
       cmd = {
@@ -67,15 +74,17 @@ local function set_up(worktree, tell)
       worktree = worktree,
     }
   end
-  if tell then
-    term.notify("claude-code: copying " .. copied .. " entries of ~/.claude")
-  end
 end
 
 term.on("environment_ready", function(e)
-  if config.kinds[e.kind] then
-    set_up(e.worktree, false)
+  if not config.kinds[e.kind] then
+    return
   end
+  -- Only what runs on this machine gets this machine's files.
+  if e.kind == "vm" or (e.kind == "devcontainer" and e.host == "local") then
+    copy_setup(e.worktree)
+  end
+  install(e.worktree)
 end)
 
 term.command{
@@ -87,13 +96,25 @@ term.command{
       term.notify("claude-code: no worktree selected", "error")
       return
     end
+    local container = ctx.runtime == "devcontainer"
+    if ctx.kind == "local" and not container then
+      term.notify("claude-code: terminals here already use your ~/.claude", "info")
+      return
+    end
     if ctx.runtime == "sandbox" then
       term.notify(
-        "claude-code: a sandbox already uses your ~/.claude and ~/.claude.json",
+        "claude-code: a sandbox uses the ~/.claude and ~/.claude.json of its machine",
         "info"
       )
       return
     end
-    set_up(ctx.worktree, true)
+    if (container and ctx.kind == "local") or (not container and ctx.kind == "vm") then
+      local copied = copy_setup(ctx.worktree)
+      install(ctx.worktree)
+      term.notify("claude-code: copying " .. copied .. " entries of ~/.claude")
+      return
+    end
+    install(ctx.worktree)
+    term.notify("claude-code: " .. ctx.env .. " uses its own ~/.claude, nothing is copied", "info")
   end,
 }

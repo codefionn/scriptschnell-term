@@ -36,6 +36,104 @@ pub struct SharedProject {
     /// a server that does not keep them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ProjectConfig>,
+    /// The settings of the desktop that shares the project which apply to
+    /// it on every device. `None` from a server without an app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineSettings>,
+}
+
+/// The settings of a desktop that apply to the projects it shares, in place
+/// of those of the device that shows them. Named as in `settings.json`.
+///
+/// As with [`ProjectConfig`], what a device allows agents to do without
+/// asking (its guards) is not among them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineSettings {
+    /// `host`, `devcontainer` or `sandbox`, for worktrees of projects
+    /// without a runtime of their own.
+    pub default_runtime: String,
+    pub jj: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_engine: Option<String>,
+    pub sandbox: MachineSandbox,
+}
+
+/// The sandbox settings of a [`MachineSettings`]. Paths are on that machine:
+/// absolute, or starting with `~/` in its home directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineSandbox {
+    pub network: bool,
+    pub restrict_network: bool,
+    pub allowed_hosts: Vec<String>,
+    pub writable: Vec<String>,
+    pub hidden: Vec<String>,
+    pub pass_env: Vec<String>,
+    pub memory_percent: u8,
+}
+
+impl Default for MachineSettings {
+    fn default() -> Self {
+        Self {
+            default_runtime: "sandbox".into(),
+            jj: false,
+            container_engine: None,
+            sandbox: MachineSandbox::default(),
+        }
+    }
+}
+
+impl Default for MachineSandbox {
+    fn default() -> Self {
+        Self {
+            network: true,
+            restrict_network: true,
+            allowed_hosts: Vec::new(),
+            writable: Vec::new(),
+            hidden: Vec::new(),
+            pass_env: Vec::new(),
+            memory_percent: cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT,
+        }
+    }
+}
+
+impl MachineSettings {
+    /// Checks the settings another machine sent.
+    pub fn check(&self) -> Result<(), String> {
+        let sandbox = &self.sandbox;
+        if !known_runtime(&self.default_runtime) {
+            return Err("unknown runtime".into());
+        }
+        if !(self.container_engine.as_deref()).is_none_or(|e| line(e) && !e.starts_with('-')) {
+            return Err("the container engine is not valid".into());
+        }
+        for list in [
+            &sandbox.allowed_hosts,
+            &sandbox.writable,
+            &sandbox.hidden,
+            &sandbox.pass_env,
+        ] {
+            if list.len() > MAX_ENTRIES || !list.iter().all(|entry| line(entry)) {
+                return Err("a list of the sandbox is not valid".into());
+            }
+        }
+        if !(10..=100).contains(&sandbox.memory_percent) {
+            return Err("the memory of the sandbox is not valid".into());
+        }
+        Ok(())
+    }
+}
+
+/// Most entries a list of a [`MachineSandbox`] may have.
+const MAX_ENTRIES: usize = 4096;
+
+fn line(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
+}
+
+fn known_runtime(name: &str) -> bool {
+    matches!(name, "host" | "devcontainer" | "sandbox")
 }
 
 /// The settings of a project that belong to the machine it is on, so every
@@ -73,12 +171,7 @@ impl ProjectConfig {
     /// Checks a configuration from another machine. The base ends up among
     /// the arguments of git, so it must not look like an option.
     pub fn check(&self) -> Result<(), String> {
-        let line = |text: &str| {
-            !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
-        };
-        if let Some(runtime) = &self.runtime
-            && !matches!(runtime.as_str(), "host" | "devcontainer" | "sandbox")
-        {
+        if (self.runtime.as_deref()).is_some_and(|runtime| !known_runtime(runtime)) {
             return Err("unknown runtime".into());
         }
         if (self.base.as_deref()).is_some_and(|base| !line(base) || base.starts_with('-')) {
@@ -141,6 +234,7 @@ pub fn list(state: &Path) -> Vec<SharedProject> {
                 // Global sessions have no repository.
                 vcs: project.get("vcs")?.as_str()?.to_owned(),
                 config: Some(ProjectConfig::of_state(project)),
+                machine: None,
             })
         })
         .collect()
@@ -274,6 +368,7 @@ pub fn check(name: &str, root: &str, vcs: &str) -> Result<SharedProject, String>
         root,
         vcs: vcs.to_owned(),
         config: Some(ProjectConfig::default()),
+        machine: None,
     })
 }
 

@@ -517,6 +517,66 @@ fn sessions_survive_lost_connections_and_clients() {
     assert_eq!(again.status.code(), Some(1));
 }
 
+/// A server that stops does not look like a program that exited: the client
+/// waits for it, and exits with a code of its own once the server is back
+/// without the session. `--attach` never starts a program either.
+#[test]
+fn a_session_its_server_no_longer_has_is_told_from_one_that_ended() {
+    use cmdterm_remote::session::GONE_EXIT;
+    use std::process::Stdio;
+    let mut s = setup(ServerConfig::default(), "");
+    let session = |name: &str, extra: &[&str]| {
+        let mut command = Command::new(BIN);
+        command
+            .arg("--config-dir")
+            .arg(&s.client.config_dir)
+            .args(["exec", "--direct", "--target", &s.address])
+            .args(["--pty", "--session", name])
+            .args(extra);
+        command
+    };
+    let ran = s.root.join("ran");
+    let touch = format!("touch '{}'", ran.display());
+    let none = session("none", &["--attach", "--", "sh", "-c", &touch])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(none.status.code(), Some(GONE_EXIT));
+    assert!(text(&none.stderr).contains("no longer runs"));
+    assert!(!ran.exists());
+
+    let first = Reaped(
+        session("kept", &["--", "sh", "-c", "echo up; sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = first;
+    Collected::new(first.0.stdout.take().unwrap()).wait_for("up");
+    drop(first);
+    let mut second = Reaped(
+        session("kept", &["--attach", "--", "sh", "-c", &touch])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    Collected::new(second.0.stdout.take().unwrap()).wait_for("up");
+    let err = Collected::new(second.0.stderr.take().unwrap());
+
+    s.server.stop();
+    err.wait_for("reconnecting");
+    assert!(second.0.try_wait().unwrap().is_none());
+    let next = Server::new(Paths::new(Some(s.root.join("server")))).unwrap();
+    next.spawn(&s.address).unwrap();
+    s.server = next;
+    assert_eq!(second.0.wait().unwrap().code(), Some(GONE_EXIT));
+    assert!(!ran.exists());
+}
+
 /// A session's forwarded socket stays the same file across a lost
 /// connection, since a sandbox has that one bound, and reaches the client's
 /// socket again. A server that takes over for a changed `server.json` goes

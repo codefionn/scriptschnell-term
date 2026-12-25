@@ -1828,6 +1828,39 @@ fn a_server_that_was_offline_is_asked_for_its_sandbox_again() {
     }
 }
 
+/// A server that lost its sessions restarted, so the proxies it ran are
+/// gone too: its projects ask for new ones, and other servers' do not.
+#[test]
+fn a_server_that_restarted_is_asked_for_new_sandboxes() {
+    use crate::remote_sandbox::RemotePhase;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    let env =
+        |address: &str| cmdterm_env::Environment::Remote(cmdterm_env::RemoteTarget::new(address));
+    let mut ids = Vec::new();
+    for (address, root) in [("a:1", "/srv/p"), ("a:1", "/srv/q"), ("b:1", "/srv/p")] {
+        let mut inner = ws.borrow_mut();
+        let (root, git) = (root.into(), crate::vcs::VcsKind::Git);
+        let id = (inner.state).add_project("p".into(), env(address), root, git, None);
+        let grant = serde_json::from_value(serde_json::json!({
+            "proxy": { "socket": "/run/p.sock", "port": 1 },
+            "bridge": [], "vars": [], "scope": "",
+        }));
+        let phase = RemotePhase::Ready {
+            grant: Box::new(grant.unwrap()),
+            request: 1,
+        };
+        inner.runtimes.remote.insert(id, phase);
+        ids.push(id);
+    }
+    ws.borrow_mut().forget_grants(&env("a:1"));
+    let inner = ws.borrow();
+    let kept: Vec<bool> = (ids.iter())
+        .map(|id| inner.runtimes.remote.contains_key(id))
+        .collect();
+    assert_eq!(kept, [false, false, true]);
+}
+
 /// The program a shell runs is found by its process group, also in a
 /// sandbox, where the shell has a group of its own.
 #[cfg(target_os = "linux")]
@@ -4999,6 +5032,185 @@ fn new_sessions_forget_the_saved_control() {
     assert_eq!(panels(&ws), [terminal(Some("0123456789abcdef"))]);
     ws.restart_terminals(id, &other, true);
     assert_eq!(panels(&ws), [terminal(None)]);
+}
+
+/// When the desktop session ends, a terminal can get its signal before the
+/// app does. The saved layout keeps such a terminal for a while, so the
+/// next start brings it back; an app that goes on forgets it.
+#[cfg(unix)]
+#[test]
+fn a_terminal_a_signal_ended_stays_in_the_saved_layout_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    ws.borrow_mut().settings.default_runtime = crate::state::Runtime::Host;
+    add_project_and_wait(&ws, &repo);
+    ws.open_terminal(Some(vec!["sleep".into(), "600".into()]), None);
+    ws.save();
+    let saved = || {
+        let state = StateStore::new(dir.path().join("cfg/state.json"))
+            .load()
+            .unwrap();
+        state.projects[0].worktree(&repo).unwrap().panels.len()
+    };
+    let before = saved();
+    let terminal = ws.active_terminal().unwrap();
+    terminal.session.kill();
+    wait_until(|| {
+        ws.poll();
+        panel_ids(&ws).len() == before - 1
+    });
+    ws.save();
+    assert_eq!(saved(), before);
+    ws.release_layouts(Some(std::time::Instant::now()));
+    assert_eq!(saved(), before, "released too early");
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(11);
+    ws.release_layouts(Some(later));
+    assert_eq!(saved(), before - 1);
+}
+
+/// A terminal on a remote machine whose server restarts starts again in its
+/// pane, on its agent's session, and still reaches the control socket. So
+/// does one whose machine restarted while the app was closed. Needs
+/// `cargo build -p cmdterm-remote`; run with `--ignored`.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn terminals_of_a_remote_machine_come_back_after_it_restarts() {
+    use cmdterm_remote::{Paths, keys, server::Server};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let remote = (std::env::current_exe().unwrap().ancestors().nth(2).unwrap())
+        .join("scriptschnell-term-remote");
+    assert!(remote.is_file(), "build scriptschnell-term-remote first");
+    cmdterm_env::set_proxy_bridge("/usr/bin/true".into());
+    let client = dir.path().join("client");
+    cmdterm_env::set_remote_client(cmdterm_env::RemoteClient {
+        program: remote,
+        config_dir: Some(client.clone()),
+    });
+    let there = Paths::new(Some(dir.path().join("server")));
+    let client = Paths::new(Some(client));
+    let me = keys::Identity::load_or_generate(&client.identity()).unwrap();
+    keys::authorize(&there.authorized_keys(), &me.public().to_line("test")).unwrap();
+    let server = Server::new(there.clone()).unwrap();
+    let address = server.spawn("127.0.0.1:0").unwrap().to_string();
+    keys::trust_host(&client.known_hosts(), &address, server.public_key()).unwrap();
+
+    // Notes how it was started and what the control socket answers it.
+    let runs = dir.path().join("runs");
+    let agent = repo.join("bin/cmdterm-test-agent");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n\
+             printf '\\033]1337;SetUserVar=cmdterm_session=%s\\007' \"$(printf test-agent:3f2a-11 | base64)\"\n\
+             printf '\\033]1337;SetUserVar=cmdterm_agent=%s\\007' \"$(printf done | base64)\"\n\
+             code=$(curl -s -o /dev/null -w '%{{http_code}}' --unix-socket \"$SCRIPTSCHNELL_TERM_SOCKET\" \\\n\
+               -H \"Authorization: Bearer $SCRIPTSCHNELL_TERM_TOKEN\" http://app/v1/info)\n\
+             echo \"$*:$code\" >> '{}'\n\
+             while read line; do :; done\n",
+            runs.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&agent).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&agent, permissions).unwrap();
+    let lines = || -> Vec<String> {
+        (std::fs::read_to_string(&runs).unwrap_or_default().lines())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let ws = workspace(dir.path());
+    ws.pick_agent_control(crate::state::AgentControl::On);
+    ws.borrow_mut().settings.default_runtime = crate::state::Runtime::Host;
+    ws.save_settings();
+    let env = cmdterm_env::Environment::Remote(cmdterm_env::RemoteTarget::new(&address));
+    let id = ws.borrow_mut().state.add_project(
+        "app".into(),
+        env,
+        repo.clone(),
+        crate::vcs::VcsKind::Git,
+        None,
+    );
+    ws.activate_worktree(id, &repo);
+    let shells = panel_ids(&ws);
+    ws.open_terminal(Some(vec![agent.to_str().unwrap().into()]), None);
+    wait_until(|| {
+        ws.poll();
+        lines() == [":200"]
+            && ws
+                .active_terminal()
+                .unwrap()
+                .agent_session
+                .borrow()
+                .is_some()
+    });
+    let before = panel_ids(&ws);
+    assert_eq!(before.len(), shells.len() + 1);
+
+    // The server restarts while the app runs.
+    server.stop();
+    let server = Server::new(there.clone()).unwrap();
+    server.spawn(&address).unwrap();
+    wait_until(|| {
+        ws.poll();
+        lines().len() == 2 && panel_ids(&ws).iter().all(|id| !before.contains(id))
+    });
+    assert_eq!(lines()[1], "--resume 3f2a-11:200");
+    assert_eq!(panel_ids(&ws).len(), before.len());
+    let gone = (crate::i18n::EN.sessions_gone)(&address);
+    let notices = || {
+        let inner = ws.borrow();
+        inner.notices.iter().filter(|n| n.text == gone).count()
+    };
+    assert_eq!(notices(), 1);
+    wait_until(|| {
+        ws.poll();
+        ws.active_terminal()
+            .unwrap()
+            .agent_session
+            .borrow()
+            .is_some()
+    });
+
+    // The client of the terminal here is killed: its session runs on. Not
+    // right after the start, when another start would not help.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let client = ws.active_terminal().unwrap();
+    client.session.kill();
+    wait_until(|| {
+        ws.poll();
+        !std::rc::Rc::ptr_eq(&client, &ws.active_terminal().unwrap())
+    });
+    drop(client);
+    assert_eq!(panel_ids(&ws).len(), before.len());
+    for _ in 0..50 {
+        ws.poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(lines().len(), 2, "the agent started again");
+    ws.release_layouts(None);
+    ws.save();
+    drop(ws);
+
+    // The machine restarts while the app is closed.
+    server.stop();
+    let server = Server::new(there).unwrap();
+    server.spawn(&address).unwrap();
+    let ws = workspace(dir.path());
+    ws.activate_worktree(id, &repo);
+    wait_until(|| {
+        ws.poll();
+        lines().len() == 3
+    });
+    assert_eq!(lines()[2], "--resume 3f2a-11:200");
+    assert_eq!(panel_ids(&ws).len(), before.len());
+    drop(ws);
+    server.stop();
 }
 
 /// A terminal gets a token for the control socket and the variables that
@@ -8514,5 +8726,11 @@ fn a_paired_computer_adds_and_configures_projects_of_the_serving_desktop() {
         listed[0].config,
         Some(ws.borrow().state.projects[0].config())
     );
+    // The desktop's own settings go along, as they are now.
+    ws.borrow_mut().settings.sandbox.allowed_hosts = vec!["there.example".into()];
+    ws.save_settings();
+    let listed: Vec<projects::SharedProject> = serde_json::from_slice(&ask(&[])).unwrap();
+    let machine = listed[0].machine.as_ref().unwrap();
+    assert_eq!(machine.sandbox.allowed_hosts, ["there.example"]);
     ws.stop_serving();
 }

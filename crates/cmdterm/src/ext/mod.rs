@@ -163,6 +163,9 @@ pub struct Context {
     pub worktree: Option<PathBuf>,
     pub branch: Option<String>,
     pub env: String,
+    /// What the project's environment is: `local`, `ssh`, `remote`, `vm`
+    /// or `custom`.
+    pub kind: String,
     /// Where the worktree's terminals run: `host`, `devcontainer` or
     /// `sandbox`.
     pub runtime: String,

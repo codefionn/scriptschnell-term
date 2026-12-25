@@ -840,6 +840,7 @@ pub(crate) fn install(
         set_opt_path(runtime, table, "worktree", context.worktree.as_deref())?;
         set_opt_str(runtime, table, "branch", context.branch.as_deref())?;
         set_opt_str(runtime, table, "env", Some(&context.env))?;
+        set_opt_str(runtime, table, "kind", Some(&context.kind))?;
         set_opt_str(runtime, table, "runtime", Some(&context.runtime))?;
         Ok(vec![Value::Table(table)])
     })?;

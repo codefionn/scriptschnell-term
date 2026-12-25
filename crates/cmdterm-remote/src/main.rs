@@ -180,6 +180,10 @@ enum Command {
         /// Needs --pty. On a lost connection the client reconnects.
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
+        /// Only attach to the session named by --session. When it does not
+        /// run, start nothing and exit with 213.
+        #[arg(long, requires = "session", conflicts_with = "end")]
+        attach: bool,
         /// End the session named by --session instead of running anything.
         #[arg(long, requires = "session")]
         end: bool,
@@ -566,6 +570,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
             forwards,
             direct,
             session,
+            attach,
             end,
             cpu,
             command,
@@ -635,6 +640,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
                     run: None,
                 }
             };
+            let attach = attach || std::env::var_os(cmdterm_remote::session::ATTACH_VAR).is_some();
             let direct = direct || std::env::var_os("CMDTERM_REMOTE_DIRECT").is_some();
             let code = client::exec(
                 paths,
@@ -643,6 +649,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
                     spec,
                     forwards,
                     direct,
+                    attach,
                 },
             );
             Ok(exit_status(code))

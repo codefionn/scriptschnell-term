@@ -6,6 +6,7 @@
 //! VCS worker) only bump revisions and call the redraw signal; the next
 //! [`Workspace::poll`] picks up what they produced.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -152,8 +153,34 @@ impl LivePanel {
     }
 }
 
-/// A terminal whose agent crashed, see [`TerminalPanel::crashed_agent`],
-/// or was stopped to start again, which [`Inner::restart_crashed`] starts again.
+/// Why [`Inner::restart_crashed`] starts a terminal again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restart {
+    /// Its agent crashed, see [`TerminalPanel::crashed_agent`].
+    Crashed,
+    /// The app stopped the agent itself, see [`TerminalPanel::relaunch`].
+    Relaunch,
+    /// Its machine no longer has the session it ran in, as after a restart
+    /// there.
+    Gone,
+    /// A signal ended the client here. The session runs on, so the new
+    /// terminal attaches to it.
+    Reattach,
+}
+
+/// How long a worktree's saved layout stays as it was after a signal ended
+/// one of its terminals or the agent in it. When the desktop session ends,
+/// the terminals may get their signal before the app does, and the next
+/// start is to bring them back.
+const LAYOUT_HOLD: Duration = Duration::from_secs(10);
+
+/// Whether exit `code` says that a signal ended the program from outside:
+/// SIGHUP, SIGKILL or SIGTERM. `None` is any signal.
+fn ended_by_signal(code: Option<i32>) -> bool {
+    matches!(code, None | Some(129 | 137 | 143))
+}
+
+/// A terminal that starts again in its pane.
 struct Crashed {
     project: u64,
     path: PathBuf,
@@ -162,8 +189,7 @@ struct Crashed {
     spec: PanelSpec,
     /// The remote session the terminal ran in, and where.
     remote: Option<(Environment, String)>,
-    /// The app stopped the agent itself, see [`TerminalPanel::relaunch`].
-    relaunch: bool,
+    why: Restart,
 }
 
 /// Panel id no panel has. The only pane of a worktree without panels shows it.
@@ -901,7 +927,7 @@ pub struct Inner {
     /// Measures terminal fonts and lists installed families. Cold use only.
     pub shaper: TextShaper,
     pub settings: Settings,
-    settings_store: SettingsStore,
+    pub(crate) settings_store: SettingsStore,
     /// The color scheme every view draws with, resolved from the settings.
     pub scheme: &'static Scheme,
     /// The strings every view shows, in the language the settings pick.
@@ -976,6 +1002,9 @@ pub struct Inner {
     control: Option<Option<crate::control::Server>>,
     /// The control socket's revision the approval overlay last showed.
     control_seen: u64,
+    /// Worktrees whose saved layout does not change until then, see
+    /// [`LAYOUT_HOLD`].
+    held_layouts: Vec<(u64, PathBuf, Instant)>,
     /// The close that waits for an answer because programs still run.
     pub(crate) closing: Option<crate::closing::Closing>,
     /// Allowed launches waiting for their new worktree, by project.
@@ -1220,6 +1249,7 @@ impl Workspace {
             control: None,
             control_seen: 0,
             pending_login: None,
+            held_layouts: Vec::new(),
             closing: None,
             launches: Vec::new(),
             unloaded_launches: Vec::new(),
@@ -1738,10 +1768,10 @@ impl Workspace {
             let project_id = project_storage_id(&name, &env, &project.root);
             let fresh = project.worktree(path).is_none();
             let chosen = project.runtime;
+            let default = project.default_runtime(inner.settings.default_runtime);
             let config = project.worktree_mut(path);
             if fresh {
-                config.runtime =
-                    new_worktree_runtime(chosen, inner.settings.default_runtime, &env, path);
+                config.runtime = new_worktree_runtime(chosen, default, &env, path);
             }
             let config = config.clone();
             inner.state.active_project = Some(id);
@@ -1761,6 +1791,7 @@ impl Workspace {
                 worktree: Some(path.to_path_buf()),
                 branch: branch.clone(),
                 env: env.label().to_owned(),
+                kind: crate::runtime::env_kind(&env).to_owned(),
                 runtime: crate::runtime::runtime_name(config.runtime).to_owned(),
             });
             Event::WorktreeActivated {
@@ -3396,6 +3427,7 @@ impl Workspace {
             self.apply_reply(reply);
         }
         self.poll_exits();
+        self.release_layouts(Some(Instant::now()));
         self.poll_attention();
         self.poll_frozen_agents();
         self.poll_tasks_panel();
@@ -4144,18 +4176,25 @@ impl Workspace {
     /// keeps every session with an id and its title in its worktree, so the
     /// Agents tab lists it after it ended.
     fn record_agent_sessions(&self) {
-        let (mut changed, found) = {
+        let (mut changed, found, ended) = {
             let inner = self.0.borrow();
             let mut changed = false;
             let mut found = Vec::new();
+            let mut ended = Vec::new();
             for (project, worktrees) in &inner.live {
                 for (path, live) in worktrees {
                     for (_, panel) in &live.panels {
                         let LivePanel::Terminal(terminal) = panel else {
                             continue;
                         };
+                        let had = terminal.agent_session.borrow().is_some();
                         changed |= terminal.take_agent_session();
                         let agent = terminal.agent_session.borrow();
+                        // An agent that gets SIGTERM says goodbye as on a
+                        // regular exit.
+                        if had && agent.is_none() {
+                            ended.push((*project, path.clone()));
+                        }
                         let Some(agent) = agent.as_ref().filter(|a| a.session.is_some()) else {
                             continue;
                         };
@@ -4167,8 +4206,11 @@ impl Workspace {
                     }
                 }
             }
-            (changed, found)
+            (changed, found, ended)
         };
+        for (project, path) in ended {
+            self.0.borrow_mut().hold_layout(project, &path);
+        }
         if !found.is_empty() {
             let now = crate::tasks::unix_now();
             let mut inner = self.0.borrow_mut();
@@ -4560,7 +4602,7 @@ impl Workspace {
             if project.uses_jj(default) == on {
                 return;
             }
-            project.jj = (on != default).then_some(on);
+            project.jj = (on != project.default_jj(default)).then_some(on);
             inner.dirty.palette_list = true;
         }
         self.save();
@@ -4878,6 +4920,7 @@ impl Workspace {
         let mut exited = Vec::new();
         let mut failed = Vec::new();
         let mut crashed = Vec::new();
+        let mut held = Vec::new();
         {
             let mut inner = self.0.borrow_mut();
             let titles_changed = inner.active_live().is_some_and(|live| {
@@ -4952,21 +4995,40 @@ impl Workspace {
                             continue;
                         };
                         exited.push((*id, code));
-                        let relaunch = terminal.relaunching.get();
-                        if !relaunch && code != Some(0) && terminal.started.elapsed() < FAILED_START
+                        let remote =
+                            (terminal.remote_env.clone()).zip(terminal.remote_session.clone());
+                        // One the app started again that ends at once has a
+                        // problem another start does not solve.
+                        let again = remote.is_some()
+                            && !(terminal.restarted.get()
+                                && terminal.started.elapsed() < FAILED_START);
+                        let why = if terminal.relaunching.get() {
+                            Some(Restart::Relaunch)
+                        } else if again && terminal.session_gone(code) {
+                            Some(Restart::Gone)
+                        } else if again && code.is_none() {
+                            Some(Restart::Reattach)
+                        } else {
+                            None
+                        };
+                        if why != Some(Restart::Gone) && ended_by_signal(code) {
+                            held.push((*project, path.clone()));
+                        }
+                        if why.is_none()
+                            && code != Some(0)
+                            && terminal.started.elapsed() < FAILED_START
                         {
                             let output = terminal.last_line().unwrap_or_default();
                             failed.push((inner.tr.terminal_failed_start)(code, &output));
-                        } else if relaunch || terminal.crashed_agent(code) {
+                        } else if why.is_some() || terminal.crashed_agent(code) {
                             crashed.push(Crashed {
                                 project: *project,
                                 path: path.clone(),
                                 id: *id,
                                 code,
                                 spec: panel.spec(),
-                                remote: (terminal.remote_env.clone())
-                                    .zip(terminal.remote_session.clone()),
-                                relaunch,
+                                remote,
+                                why: why.unwrap_or(Restart::Crashed),
                             });
                         }
                     }
@@ -4981,6 +5043,9 @@ impl Workspace {
         // agent that crashed starts again in its pane instead.
         {
             let mut inner = self.0.borrow_mut();
+            for (project, path) in held {
+                inner.hold_layout(project, &path);
+            }
             let active = inner.active_key();
             let mut shown = false;
             for (project, worktrees) in &mut inner.live {
@@ -5287,6 +5352,8 @@ impl Workspace {
 
     /// Writes the panel layout of every running worktree into the state and
     /// saves it. Called after structural changes, never per frame.
+    ///
+    /// Leaves out the layouts [`LAYOUT_HOLD`] keeps.
     pub fn save(&self) {
         self.push_project_configs();
         let mut inner = self.0.borrow_mut();
@@ -5297,6 +5364,9 @@ impl Workspace {
             };
             for (path, live) in worktrees {
                 let config = project.worktree_mut(path);
+                if (inner.held_layouts.iter()).any(|(p, w, _)| p == id && w == path) {
+                    continue;
+                }
                 config.panels = live.panels.iter().map(|(_, panel)| panel.spec()).collect();
                 let tabs = live
                     .tabs
@@ -5315,6 +5385,17 @@ impl Workspace {
             let text = (inner.tr.state_not_saved)(&error.to_string());
             inner.push_error("state", text);
         }
+    }
+
+    /// Saves the layouts held until `now`, or all of them without one: the
+    /// app outlived what ended their terminals, or quits on its own.
+    pub(crate) fn release_layouts(&self, now: Option<Instant>) {
+        let keep = |until: &Instant| now.is_some_and(|now| now < *until);
+        if (self.0.borrow().held_layouts.iter()).all(|(_, _, until)| keep(until)) {
+            return;
+        }
+        (self.0.borrow_mut().held_layouts).retain(|(_, _, until)| keep(until));
+        self.save();
     }
 }
 
@@ -5496,6 +5577,7 @@ impl Inner {
             worktree: Some(path.to_path_buf()),
             branch,
             env: project.env.label().to_owned(),
+            kind: crate::runtime::env_kind(&project.env).to_owned(),
             runtime: crate::runtime::runtime_name(runtime).to_owned(),
         }
     }
@@ -5777,8 +5859,29 @@ impl Inner {
         let Some(control) = self.running_control() else {
             return;
         };
+        let settings = serde_json::to_value(&self.settings).unwrap_or_default();
+        let environment = self.sandbox_report(None);
+        control.publish_settings(settings, environment, self.runtimes.refusals());
+        // Terminals of a project another desktop shares run under that
+        // desktop's settings.
+        control.publish_shared(
+            (self.state.projects.iter())
+                .filter(|project| project.machine.is_some())
+                .map(|project| (project.id, self.sandbox_report(Some(project))))
+                .collect(),
+        );
+        control.publish_ports(Some(self.runtimes.ports.clone()));
+        self.publish_compute();
+    }
+
+    /// What sandboxes may reach, as `GET /v1/sandbox` reports it: those of
+    /// `project`, or with this machine's settings.
+    fn sandbox_report(&self, project: Option<&crate::state::Project>) -> serde_json::Value {
         let rules = self.ext.sandbox_rules();
-        let sandbox = &self.settings.sandbox;
+        let own = &self.settings.sandbox;
+        let sandbox = &*project.map_or(Cow::Borrowed(own), |p| p.sandbox_settings(own));
+        let runtime = self.settings.default_runtime;
+        let engine = self.settings.container_engine.as_deref();
         let guards: Vec<serde_json::Value> = crate::runtime::all_guards(rules)
             .iter()
             .map(|guard| {
@@ -5791,11 +5894,12 @@ impl Inner {
                 })
             })
             .collect();
-        let environment = serde_json::json!({
+        serde_json::json!({
             "settings": {
                 "sandbox": sandbox,
-                "default_runtime": self.settings.default_runtime,
-                "container_engine": self.settings.container_engine,
+                "default_runtime": project.map_or(runtime, |p| p.default_runtime(runtime)),
+                "container_engine": project
+                    .map_or(engine.map(str::to_owned), |p| p.container_engine(engine)),
                 "agent_control": self.settings.agent_control,
             },
             "network": if !sandbox.network {
@@ -5823,11 +5927,7 @@ impl Inner {
             },
             "guards": guards,
             "docs": self.dirs.data.join("CONFIGURATION.md"),
-        });
-        let settings = serde_json::to_value(&self.settings).unwrap_or_default();
-        control.publish_settings(settings, environment, self.runtimes.refusals());
-        control.publish_ports(Some(self.runtimes.ports.clone()));
-        self.publish_compute();
+        })
     }
 
     /// Gives the control socket the compute environments of the settings
@@ -6078,10 +6178,25 @@ impl Inner {
         crate::project_env::merge_env_vars(project_vars, worktree_vars)
     }
 
+    /// Keeps the saved layout of worktree `path` for [`LAYOUT_HOLD`].
+    fn hold_layout(&mut self, project: u64, path: &Path) {
+        let until = Instant::now() + LAYOUT_HOLD;
+        match (self.held_layouts.iter_mut()).find(|(p, w, _)| *p == project && w == path) {
+            Some(held) => held.2 = until,
+            None => (self.held_layouts).push((project, path.to_path_buf(), until)),
+        }
+        arm_expiry(self.wake.clone(), LAYOUT_HOLD);
+    }
+
+    /// Lets [`Workspace::save`] write the layout of worktree `path` again.
+    pub(crate) fn release_layout(&mut self, project: u64, path: &Path) {
+        (self.held_layouts).retain(|(p, w, _)| *p != project || w != path);
+    }
+
     /// Starts the terminal of an agent that crashed again in its pane, on
     /// the agent's session; [`Self::open_panel`] tells the agent to go on
     /// when it was in the middle of a turn. A terminal that fails to start
-    /// closes. An agent the app stopped to relaunch starts again the same way.
+    /// closes. The other reasons in [`Restart`] start it the same way.
     fn restart_crashed(&mut self, crashed: Crashed) {
         let Crashed {
             project,
@@ -6090,16 +6205,21 @@ impl Inner {
             code,
             mut spec,
             remote,
-            relaunch,
+            why,
         } = crashed;
+        let machine = (remote.as_ref()).map(|(env, _)| env.base().label().to_owned());
         // The remote session ended with the agent, or only its client did:
         // end it, so the agent never runs twice, and start a new one.
-        if let Some((env, name)) = remote {
-            let _ = std::thread::Builder::new()
-                .name("end-session".into())
-                .spawn(move || {
-                    let _ = env.end_session(&name);
-                });
+        if let Some((env, name)) = remote.filter(|_| why != Restart::Reattach) {
+            if why == Restart::Gone {
+                self.forget_grants(&env);
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("end-session".into())
+                    .spawn(move || {
+                        let _ = env.end_session(&name);
+                    });
+            }
             if let PanelSpec::Terminal {
                 session, control, ..
             } = &mut spec
@@ -6128,11 +6248,15 @@ impl Inner {
             terminal.restarted.set(true);
         }
         live.replace_panel(id, new, panel);
-        if relaunch {
-            return;
+        let text = match why {
+            Restart::Relaunch | Restart::Reattach => return,
+            Restart::Gone => (self.tr.sessions_gone)(&machine.unwrap_or_default()),
+            Restart::Crashed => (self.tr.agent_restarted)(&agent, code),
+        };
+        // Said once for all the terminals of a machine.
+        if why != Restart::Gone || self.notices.iter().all(|notice| notice.text != text) {
+            self.push_warning("terminal", text);
         }
-        let text = (self.tr.agent_restarted)(&agent, code);
-        self.push_warning("terminal", text);
     }
 
     /// Starts the saved panels of `path` of project `id` from `config`,
@@ -6267,7 +6391,14 @@ impl Inner {
                         // A sandbox's terminal holds the share of the memory
                         // the sandbox settings give it.
                         let memory = match env {
-                            Environment::Sandbox(_) => self.settings.sandbox.memory_percent,
+                            Environment::Sandbox(_) => {
+                                let own = &self.settings.sandbox;
+                                (self.find_worktree(worktree))
+                                    .and_then(|project| self.state.project(project))
+                                    .map_or(own.memory_percent, |project| {
+                                        project.sandbox_settings(own).memory_percent
+                                    })
+                            }
                             _ => cmdterm_env::cpu::DEFAULT_MEMORY_PERCENT,
                         };
                         crate::cpu::CpuControl::start(
@@ -6372,6 +6503,11 @@ impl Inner {
                 };
                 for name in crate::term::identity::FOREIGN_VARS {
                     builder.env_remove(name);
+                }
+                // A saved session that is gone is no plain new shell: the
+                // terminal starts again and resumes its agent.
+                if attached {
+                    builder.env(cmdterm_remote::session::ATTACH_VAR, "1");
                 }
                 let wake = self.wake.clone();
                 let wake: crate::term::Wake = Arc::new(move || {
