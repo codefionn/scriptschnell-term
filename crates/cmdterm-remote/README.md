@@ -395,6 +395,9 @@ proxy it runs: no driver commands, no zero-copy receive (see
 
 ### The server's proxy
 
+This is the sandbox of servers without the app. A desktop that serves from the app runs the
+projects it shares in its own sandboxes, see Shared projects.
+
 A client asks for its sandbox on the channel `cmdterm-remote:sandbox` before it
 starts the first terminal of a project. It sends the project's root, the allowed and
 blocked hosts, guards and blocklists, the login rules of its agents and of the
@@ -561,9 +564,21 @@ A desktop's app also sends `machine` with each project: those of its own setting
 how projects run there (`default_runtime`, `jj`, `container_engine`, and the sandbox's
 `network`, `restrict_network`, `allowed_hosts`, `writable`, `hidden`, `pass_env` and
 `memory_percent`). Clients use them for the project in place of their own and cannot
-change them. Paths in the desktop's home start with `~/`. What agents may do without asking, compute
-environments and variables stay on the device, because a server must not decide those
-for the people who connect to it.
+change them. Paths in the desktop's home start with `~/`. Compute environments and variables
+stay on the device, because a server must not decide those for the people who connect to
+it.
+
+With `own_sandboxes` in `machine`, the desktop's app starts the project's sandboxes itself.
+A client then opens `cmdterm-remote:sandbox-run` with a JSON argument, the command and its
+arguments: `{"project": ROOT, "worktree": PATH, "sockets": [PATH]}`, where `sockets` are
+forwarded sockets the command may reach. The server asks the app for the sandbox a
+terminal of its own would get in that worktree (`ProjectHost::sandbox`) and starts the
+command in it, in a session when the client names one. The real credential files, the
+extensions, the guards and the keys are those of the desktop, and the vault has no part in
+it. The app's questions about the project also go out on
+`cmdterm-remote:sandbox-events`, and the first answer counts; `"done": true` in an answer
+says the client already opened the link in question. A server without the app refuses the
+program, and an older one does not find it, so nothing runs outside a sandbox.
 
 Keys without an account see what they saw before accounts:
 

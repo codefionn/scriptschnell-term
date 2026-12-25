@@ -49,6 +49,117 @@ pub trait Channel: Send {
     fn batch(&mut self, _on: bool) {}
 }
 
+/// What a program needs as long as it runs, dropped once it ended.
+pub type Keep = Option<Box<dyn std::any::Any + Send>>;
+
+/// A channel whose program starts on a thread of its own, since what starts
+/// it may take a while. Input until then waits for it.
+struct Deferred(Arc<Mutex<Starting>>);
+
+enum Starting {
+    Waiting { early: Vec<Early>, held: usize },
+    Running(Box<dyn Channel>),
+    Ended,
+}
+
+enum Early {
+    Input(Vec<u8>),
+    CloseInput,
+    Resize(u16, u16),
+}
+
+/// Runs `start` on a thread and answers its channel's calls once it is
+/// there. An error goes to `out` as what the program of channel `id`
+/// printed, on its terminal with `pty`.
+pub(crate) fn defer(
+    id: u32,
+    pty: bool,
+    out: Outbox,
+    start: impl FnOnce(Outbox) -> Result<Box<dyn Channel>, String> + Send + 'static,
+) -> Box<dyn Channel> {
+    let state = Arc::new(Mutex::new(Starting::Waiting {
+        early: Vec::new(),
+        held: 0,
+    }));
+    let shared = Arc::clone(&state);
+    thread::spawn(move || {
+        let started = start(out.clone());
+        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut channel = match started {
+            Ok(channel) => channel,
+            Err(error) => {
+                *state = Starting::Ended;
+                drop(state);
+                let text = format!("scriptschnell-term-remote: {error}\r\n").into_bytes();
+                let _ = out.send(if pty {
+                    Msg::Data(id, text)
+                } else {
+                    Msg::Stderr(id, text)
+                });
+                let _ = out.send(Msg::Exit(id, 255));
+                return;
+            }
+        };
+        match std::mem::replace(&mut *state, Starting::Ended) {
+            Starting::Waiting { early, .. } => {
+                for event in early {
+                    match event {
+                        Early::Input(data) => channel.input(data),
+                        Early::CloseInput => channel.close_input(),
+                        Early::Resize(cols, rows) => channel.resize(cols, rows),
+                    }
+                }
+                *state = Starting::Running(channel);
+            }
+            // Closed meanwhile.
+            _ => channel.kill(),
+        }
+    });
+    Box::new(Deferred(state))
+}
+
+impl Deferred {
+    fn event(&self, event: Early) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match (&mut *state, event) {
+            (Starting::Waiting { early, held }, event) => {
+                if let Early::Input(data) = &event {
+                    if *held + data.len() > INPUT_LIMIT {
+                        return;
+                    }
+                    *held += data.len();
+                }
+                early.push(event);
+            }
+            (Starting::Running(channel), Early::Input(data)) => channel.input(data),
+            (Starting::Running(channel), Early::CloseInput) => channel.close_input(),
+            (Starting::Running(channel), Early::Resize(cols, rows)) => channel.resize(cols, rows),
+            (Starting::Ended, _) => {}
+        }
+    }
+}
+
+impl Channel for Deferred {
+    fn input(&mut self, data: Vec<u8>) {
+        self.event(Early::Input(data));
+    }
+
+    fn close_input(&mut self) {
+        self.event(Early::CloseInput);
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.event(Early::Resize(cols, rows));
+    }
+
+    fn kill(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Starting::Running(mut channel) = std::mem::replace(&mut *state, Starting::Ended) {
+            channel.kill();
+        }
+    }
+}
+
 /// The channel of a [`cmdterm_env::cpu::REMOTE_PROGRAM`] open, which has
 /// already answered.
 struct Answered;
@@ -75,32 +186,56 @@ pub fn open_local(id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Chann
         let _ = out.send(Msg::Exit(id, code));
         return Ok(Box::new(Answered));
     }
+    open_in(id, spec, out, &Environment::Local, &[], None)
+}
+
+/// Starts `spec` in `env`, an environment of this machine such as one of
+/// its sandboxes, which lets it connect to `sockets`. `keep` is dropped
+/// once the program ended.
+pub(crate) fn open_in(
+    id: u32,
+    spec: &OpenSpec,
+    out: Outbox,
+    env: &Environment,
+    sockets: &[std::path::PathBuf],
+    keep: Keep,
+) -> Result<Box<dyn Channel>, String> {
+    let command = command(spec, env, sockets);
     if spec.pty.is_some() {
-        open_pty(id, spec, out)
+        open_pty(id, spec, out, command, keep)
     } else {
-        open_pipes(id, spec, out)
+        open_pipes(id, spec, out, command, keep)
     }
 }
 
-fn command(spec: &OpenSpec) -> cmdterm_env::EnvCommand {
+fn command(
+    spec: &OpenSpec,
+    env: &Environment,
+    sockets: &[std::path::PathBuf],
+) -> cmdterm_env::EnvCommand {
     let (program, args) = if spec.shell {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         (shell, vec!["-l".to_owned()])
     } else {
         (spec.program.clone(), spec.args.clone())
     };
-    let mut command = Environment::Local.command(program).args(args);
+    let mut command = env.command(program).args(args);
     if !spec.cwd.is_empty() {
         command = command.cwd(expand_home(&spec.cwd));
     }
     // A client's bubblewrap sandbox with the host's network runs this
     // machine's bridge from it, to scope itself away from the abstract
     // Unix sockets here.
-    if let Some(bridge) = cmdterm_env::scope_exe() {
+    if matches!(env, Environment::Local)
+        && let Some(bridge) = cmdterm_env::scope_exe()
+    {
         command = command.var(cmdterm_env::SCOPE_EXE_VAR, bridge);
     }
     for (key, value) in &spec.vars {
         command = command.var(key, value);
+    }
+    for socket in sockets {
+        command = command.forward_socket(socket, socket);
     }
     command
 }
@@ -159,8 +294,14 @@ struct PipeChannel {
     out: Outbox,
 }
 
-fn open_pipes(id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
-    let mut std = command(spec).to_std();
+fn open_pipes(
+    id: u32,
+    spec: &OpenSpec,
+    out: Outbox,
+    command: cmdterm_env::EnvCommand,
+    keep: Keep,
+) -> Result<Box<dyn Channel>, String> {
+    let mut std = command.to_std();
     std.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -195,6 +336,7 @@ fn open_pipes(id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>,
             *exited = true;
             child.wait().map(crate::sys::exit_code).unwrap_or(255)
         };
+        drop(keep);
         let _ = out.send(Msg::Exit(id, code));
     });
     Ok(Box::new(PipeChannel {
@@ -244,7 +386,13 @@ struct PtyChannel {
     killer: ChildKiller,
 }
 
-fn open_pty(id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
+fn open_pty(
+    id: u32,
+    spec: &OpenSpec,
+    out: Outbox,
+    command: cmdterm_env::EnvCommand,
+    keep: Keep,
+) -> Result<Box<dyn Channel>, String> {
     let (cols, rows) = spec.pty.unwrap_or((80, 24));
     let pty = Pty::open(pty_size(cols, rows))
         .map_err(|error| format!("could not open a PTY: {error}"))?;
@@ -260,7 +408,7 @@ fn open_pty(id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, S
         }
         builder
     } else {
-        command(spec).limit_cpu(cpu).to_pty()
+        command.limit_cpu(cpu).to_pty()
     };
     let mut child = pty
         .spawn(&builder)
@@ -291,6 +439,7 @@ fn open_pty(id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, S
             .wait()
             .map(|status| status.exit_code() as i32)
             .unwrap_or(255);
+        drop(keep);
         // Let the reader forward the last output, but do not wait for
         // background processes that keep the PTY open.
         let _ = done_rx.recv_timeout(Duration::from_millis(500));

@@ -17,15 +17,17 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use cmdterm_env::{Environment, RemoteTarget};
+use cmdterm_env::{Environment, HostedSandbox, RemoteTarget};
 use cmdterm_remote::book::{Book, Kind, Machine};
 use cmdterm_remote::enroll::Change;
-use cmdterm_remote::projects::{self, ProjectConfig, ProjectHost, SharedProject};
+use cmdterm_remote::projects::{self, HostedRun, ProjectConfig, ProjectHost, SharedProject};
 use schnellui::RedrawSignal;
 
+use crate::runtime::TermEnv;
 use crate::state::SettingsStore;
 use crate::vcs::VcsKind;
 use crate::workspace::Workspace;
@@ -37,11 +39,27 @@ static SYNCED: AtomicBool = AtomicBool::new(false);
 /// How long adding a project on another machine may take.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the UI thread may take to look at a [`SandboxAsk`].
+const TAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the sandbox of a [`SandboxAsk`] may take to be there: its
+/// engine sidecar may pull an image first.
+const SANDBOX_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// A change a device asked the server for, for the UI thread.
 enum Request {
     Add(Box<SharedProject>),
     Remove(PathBuf),
     Configure(PathBuf, ProjectConfig),
+    Sandbox(Box<SandboxAsk>),
+}
+
+/// A command another device starts in one of this app's sandboxes.
+struct SandboxAsk {
+    ask: HostedSandbox,
+    reply: Sender<Result<HostedRun, String>>,
+    /// Set once the UI thread took it.
+    taken: Arc<AtomicBool>,
 }
 
 /// What the server's threads tell the UI thread. Polled per frame with
@@ -49,6 +67,8 @@ enum Request {
 #[derive(Default)]
 pub struct ServedProjects {
     requests: Mutex<Vec<Request>>,
+    /// Asks whose sandbox waits for its engine sidecar.
+    held: Mutex<Vec<SandboxAsk>>,
     pending: AtomicBool,
     joined: AtomicBool,
     state: PathBuf,
@@ -110,7 +130,9 @@ impl ProjectHost for AppProjects {
             .map(PathBuf::from);
         match SettingsStore::new(&self.0.settings).load() {
             Ok(settings) => {
-                let machine = settings.shared(home.as_deref());
+                let mut machine = settings.shared(home.as_deref());
+                // Other systems reach a Windows sandbox's shell differently.
+                machine.own_sandboxes = cfg!(not(windows));
                 for project in &mut list {
                     project.machine = Some(machine.clone());
                 }
@@ -142,6 +164,23 @@ impl ProjectHost for AppProjects {
             self.0.push(Request::Configure(root.to_path_buf(), config));
         }
         Ok(listed)
+    }
+
+    fn sandbox(&self, ask: &HostedSandbox) -> Result<HostedRun, String> {
+        let (reply, answer) = mpsc::channel();
+        let taken = Arc::new(AtomicBool::new(false));
+        self.0.push(Request::Sandbox(Box::new(SandboxAsk {
+            ask: ask.clone(),
+            reply,
+            taken: Arc::clone(&taken),
+        })));
+        match answer.recv_timeout(TAKE_TIMEOUT) {
+            Err(RecvTimeoutError::Timeout) if taken.load(Ordering::SeqCst) => {
+                answer.recv_timeout(SANDBOX_TIMEOUT)
+            }
+            answer => answer,
+        }
+        .unwrap_or_else(|_| Err("the app on this machine did not start the sandbox".into()))
     }
 }
 
@@ -265,6 +304,7 @@ impl Workspace {
                         changed = true;
                     }
                 }
+                Request::Sandbox(ask) => self.start_hosted(&served, *ask),
             }
         }
         if changed {
@@ -272,6 +312,71 @@ impl Workspace {
             self.borrow_mut().dirty.sidebar = true;
             self.save();
         }
+    }
+
+    /// Answers `ask` with the sandbox a terminal opened here would get, or
+    /// keeps it until the sandbox's engine sidecar runs.
+    fn start_hosted(&self, served: &ServedProjects, ask: SandboxAsk) {
+        ask.taken.store(true, Ordering::SeqCst);
+        let (root, worktree) = (&ask.ask.project, &ask.ask.worktree);
+        let id = self.shared_project(root);
+        let run = match id {
+            None => Err(format!("{} is not shared here", root.display())),
+            Some(_) if !worktree.is_dir() => {
+                Err(format!("there is no worktree at {}", worktree.display()))
+            }
+            Some(id) => {
+                let mut inner = self.borrow_mut();
+                match inner.hosted_env(id, worktree) {
+                    Some(TermEnv::Ready(mut env)) => {
+                        // As every terminal here, see `AgentSync::own_copies`.
+                        let copies = match &mut env {
+                            Environment::Sandbox(target) => {
+                                (inner.runtimes.agent_sync).own_copies(&mut target.policy.synced)
+                            }
+                            _ => None,
+                        };
+                        let approvals = Arc::clone(&inner.runtimes.approvals);
+                        Ok(HostedRun {
+                            env,
+                            keep: copies.map(|copies| Box::new(copies) as _),
+                            questions: Some((approvals, id.to_string())),
+                        })
+                    }
+                    Some(TermEnv::Waiting(_)) => {
+                        served.held.lock().unwrap().push(ask);
+                        return;
+                    }
+                    None => Err(format!("{} is not on this machine", root.display())),
+                }
+            }
+        };
+        // Whoever asked may have given up.
+        let _ = ask.reply.send(run);
+    }
+
+    /// Looks again at the commands that wait for the engine sidecar of
+    /// project `id`, which runs now or failed with `error`.
+    pub(crate) fn retry_hosted(&self, id: u64, error: Option<String>) {
+        let Some(served) = self.borrow().serving.as_ref().map(|s| s.projects.clone()) else {
+            return;
+        };
+        let held = std::mem::take(&mut *served.held.lock().unwrap());
+        for ask in held {
+            match &error {
+                Some(error) if self.shared_project(&ask.ask.project) == Some(id) => {
+                    let _ = ask.reply.send(Err(error.clone()));
+                }
+                _ => self.start_hosted(&served, ask),
+            }
+        }
+    }
+
+    /// The local project at `root`.
+    fn shared_project(&self, root: &std::path::Path) -> Option<u64> {
+        (self.borrow().state.projects.iter())
+            .find(|p| !p.is_global() && p.env == Environment::Local && p.root == root)
+            .map(|p| p.id)
     }
 
     /// Shows the projects of every machine in the book that the user wants

@@ -304,9 +304,13 @@ impl TerminalPanel {
     /// that changed: a hidden terminal's output then comes in larger,
     /// rarer messages, which spares a laptop's battery and mobile data.
     /// Allocation-free; a client that cannot be told yet is told on a
-    /// later call.
+    /// later call. A terminal that waits for its environment has a session
+    /// but no client yet, and the signal would end what it shows meanwhile.
     pub fn set_shown(&self, shown: bool) {
-        if self.remote_session.is_none() || self.told_hidden.get() == !shown {
+        if self.remote_env.is_none()
+            || self.remote_session.is_none()
+            || self.told_hidden.get() == !shown
+        {
             return;
         }
         if self.session.tell_shown(shown) {

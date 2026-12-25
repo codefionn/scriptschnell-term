@@ -918,6 +918,102 @@ fn servers_share_the_projects_of_their_state() {
     assert!(out.stdout.is_empty());
 }
 
+/// The app of the tests: its one sandbox is this machine without one.
+struct OwnSandbox {
+    /// Drops with what the command needed.
+    ended: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl cmdterm_remote::projects::ProjectHost for OwnSandbox {
+    fn list(&self) -> Vec<cmdterm_remote::projects::SharedProject> {
+        Vec::new()
+    }
+    fn add(&self, _: cmdterm_remote::projects::SharedProject) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove(&self, _: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn configure(
+        &self,
+        _: &Path,
+        _: cmdterm_remote::projects::ProjectConfig,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn sandbox(
+        &self,
+        ask: &cmdterm_env::HostedSandbox,
+    ) -> Result<cmdterm_remote::projects::HostedRun, String> {
+        // Input that arrives meanwhile waits.
+        std::thread::sleep(Duration::from_millis(200));
+        if !ask.worktree.is_dir() {
+            return Err("there is no worktree".into());
+        }
+        Ok(cmdterm_remote::projects::HostedRun {
+            env: cmdterm_env::Environment::Local,
+            keep: (self.ended.lock().unwrap().take()).map(|ended| Box::new(ended) as _),
+            questions: None,
+        })
+    }
+}
+
+/// The app that serves says which sandbox a command of another device runs
+/// in; a server without an app refuses instead of running it outside one.
+#[test]
+fn commands_run_in_the_sandbox_the_serving_app_names() {
+    let s = setup(ServerConfig::default(), "");
+    let sandbox = |worktree: &Path| {
+        serde_json::to_string(&cmdterm_env::HostedSandbox {
+            project: s.root.clone(),
+            worktree: worktree.into(),
+            sockets: Vec::new(),
+        })
+        .unwrap()
+    };
+    let program = cmdterm_env::HOSTED_SANDBOX_PROGRAM;
+    let script = "read line; echo \"$line $WHO in $PWD\"; exit 7";
+    let run = |worktree: &Path| {
+        use std::io::Write;
+        let mut child = Command::new(BIN)
+            .arg("--config-dir")
+            .arg(&s.client.config_dir)
+            .args(["exec", "--target", &s.address, "--direct"])
+            .args(["--env", "WHO=me", "--", program, &sandbox(worktree)])
+            .args(["sh", "-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        (child.stdin.take().unwrap()).write_all(b"hello\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let refused = run(&s.root);
+    assert_eq!(refused.status.code(), Some(255));
+    assert_eq!(text(&refused.stdout), "");
+
+    let (ended, dropped) = std::sync::mpsc::channel();
+    s.server.set_project_host(std::sync::Arc::new(OwnSandbox {
+        ended: std::sync::Mutex::new(Some(ended)),
+    }));
+    let root = cmdterm_env::canonicalize(&s.root).unwrap();
+    let out = run(&root);
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("hello me in {}\n", root.display())
+    );
+    assert_eq!(
+        dropped.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+
+    let missing = run(&s.root.join("missing"));
+    assert_eq!(missing.status.code(), Some(255));
+    assert!(text(&missing.stderr).contains("there is no worktree"));
+}
+
 /// A key's own options in `authorized_keys` beat `server.json`: `host`
 /// reaches a server that offers only VMs, `no-projects` hides the projects
 /// of one that shares them.

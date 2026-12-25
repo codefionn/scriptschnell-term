@@ -2744,7 +2744,7 @@ impl Workspace {
     /// is a scriptschnell-term server that keeps secrets.
     fn remote_project(&self, id: u64) -> Option<(cmdterm_env::Environment, String)> {
         let inner = self.borrow();
-        let project = inner.state.project(id)?;
+        let project = (inner.state.project(id)).filter(|p| !p.owner_sandboxes())?;
         crate::remote_sandbox::server_of(&project.env)?;
         Some((
             project.env.clone(),

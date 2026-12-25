@@ -3325,26 +3325,31 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         Some((id, typed)) if *id == project.id => typed.clone(),
         _ => project.base.clone().unwrap_or_default(),
     };
-    let remote = crate::remote_sandbox::server_of(&project.env).map(|address| {
-        let form = &inner.settings_ui.machines.form;
-        let enabled = crate::remote_sandbox::enabled(&inner.settings, address);
-        RemotePage {
-            address: address.to_owned(),
-            secrets: inner.settings_ui.machines.secrets.get(),
-            name: form.secret_name.clone(),
-            value: form.secret_value.clone(),
-            var: form.secret_var.clone(),
-            hosts: form.secret_hosts.clone(),
-            error: form.secret_error.clone(),
-            extensions: (inner.ext.extensions())
-                .filter(|ext| ext.server)
-                .map(|ext| {
-                    let on = enabled.contains(&ext.name);
-                    (ext.name.clone(), ext.display_name().to_owned(), on)
-                })
-                .collect(),
-        }
-    });
+    // Where the desktop's app starts the sandboxes, its own extensions and
+    // secrets apply, not the ones of its server's proxy.
+    let server = crate::remote_sandbox::server_of(&project.env);
+    let remote = server
+        .filter(|_| !project.owner_sandboxes())
+        .map(|address| {
+            let form = &inner.settings_ui.machines.form;
+            let enabled = crate::remote_sandbox::enabled(&inner.settings, address);
+            RemotePage {
+                address: address.to_owned(),
+                secrets: inner.settings_ui.machines.secrets.get(),
+                name: form.secret_name.clone(),
+                value: form.secret_value.clone(),
+                var: form.secret_var.clone(),
+                hosts: form.secret_hosts.clone(),
+                error: form.secret_error.clone(),
+                extensions: (inner.ext.extensions())
+                    .filter(|ext| ext.server)
+                    .map(|ext| {
+                        let on = enabled.contains(&ext.name);
+                        (ext.name.clone(), ext.display_name().to_owned(), on)
+                    })
+                    .collect(),
+            }
+        });
     drop(inner);
 
     let place = format!("{}  {}", project.env.label(), project.root.display());
@@ -3354,6 +3359,9 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         .child(label(scheme, place));
     if project.machine.is_some() {
         column = column.child(note(scheme, (tr.project_machine_note)(project.env.label())));
+    }
+    if project.owner_sandboxes() {
+        column = column.child(note(scheme, tr.project_owner_sandbox_note));
     }
     column = column
         // Room between where the project lives and its first setting.

@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cmdterm_env::Environment;
+use cmdterm_env::{Environment, HostedSandbox};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::{Channel, Outbox};
@@ -57,6 +57,9 @@ pub struct MachineSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_engine: Option<String>,
     pub sandbox: MachineSandbox,
+    /// The desktop's app runs commands of other devices in the sandboxes it
+    /// gives its own terminals ([`ProjectHost::sandbox`]).
+    pub own_sandboxes: bool,
 }
 
 /// The sandbox settings of a [`MachineSettings`]. Paths are on that machine:
@@ -80,6 +83,7 @@ impl Default for MachineSettings {
             jj: false,
             container_engine: None,
             sandbox: MachineSandbox::default(),
+            own_sandboxes: false,
         }
     }
 }
@@ -252,6 +256,23 @@ pub trait ProjectHost: Send + Sync {
     /// Gives the project at `root` the settings `config`, checked by
     /// [`ProjectConfig::check`]. Returns whether there is one.
     fn configure(&self, root: &Path, config: ProjectConfig) -> Result<bool, String>;
+    /// The sandbox the app gives a terminal of its own in the worktree
+    /// `ask` names. May take a while; called on a thread of its own.
+    fn sandbox(&self, ask: &HostedSandbox) -> Result<HostedRun, String> {
+        let _ = ask;
+        Err("this server starts no sandboxes of its own".into())
+    }
+}
+
+/// A sandbox of the serving app for one command, see
+/// [`ProjectHost::sandbox`].
+pub struct HostedRun {
+    pub env: Environment,
+    /// What the command needs as long as it runs, such as copies of agents'
+    /// settings. Dropped once it ended.
+    pub keep: crate::exec::Keep,
+    /// The app's questions, and the scope of the project's among them.
+    pub questions: Option<(std::sync::Arc<cmdterm_env::Approvals>, String)>,
 }
 
 /// The projects clients added on a server, per account:

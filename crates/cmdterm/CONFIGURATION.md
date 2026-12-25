@@ -497,7 +497,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   Sandboxes on a scriptschnell-term remote machine (not a VM) with a restricted network
   get a proxy that the server runs, with the allowed hosts, guards, blocklists, logins
   and secrets of this machine's settings and of the extensions turned on for that
-  machine (`remote.sandbox_extensions`). The server keeps real tokens and secrets in its
+  machine (`remote.sandbox_extensions`). Projects a desktop's app shares use that desktop's
+  own sandboxes instead (see Projects of other machines). The server keeps real tokens and secrets in its
   vault and gives the sandbox fakes; `crates/cmdterm-remote/README.md` covers it. When
   the server has no such proxy, as older servers, the app shows a notice once and the
   sandbox keeps that machine's network. Sandboxes on a VM, and those with a full network
@@ -816,12 +817,23 @@ Projects that a desktop shares from its app run with that desktop's settings, no
 those of this machine: `default_runtime`, `jj`, `container_engine`, and of `sandbox`
 the keys `network`, `restrict_network`, `allowed_hosts`, `writable`, `hidden`,
 `pass_env` and `memory_percent`. Change them on that desktop; a change arrives with the
-next answer, within five minutes. The Project page names the desktop. What agents may do
-without asking (`sandbox.guards`, `sandbox.change_requests`) stays this machine's choice,
-since the questions show here. A server without the app, or with one from before, sends no
-settings, and this machine's apply. `state.json` keeps the last ones as `machine`.
+next answer, within five minutes. The Project page names the desktop. A server without the
+app, or with one from before, sends no settings, and this machine's apply. `state.json`
+keeps the last ones as `machine`.
+
+Sandboxed terminals of such a project run in the sandbox the desktop's app gives its own
+terminals. Agents there use the desktop's login, settings and credential files, and its
+extensions, guards (`sandbox.guards`, `sandbox.change_requests`), remembered answers and
+signing keys apply, whatever this machine's say. The questions of these sandboxes show on
+both machines, and the first answer counts. A link opens in the browser of the machine
+where you allow it. When the desktop allows links without asking, they open there. The
+desktop's app has to run, and both machines need a version that knows this. Older desktops
+and desktops on Windows leave the sandbox to the server, as described below.
 
 ### Sandboxes on other machines
+
+This is about servers without the app, and about desktops that do not start the sandboxes
+of their shared projects themselves (see above).
 
 A remote machine's server runs the proxy of sandboxes there (see Sandboxes above), so
 extensions' rules only reach it when the extension is made for servers (`server = true`

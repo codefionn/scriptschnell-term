@@ -98,8 +98,8 @@ pub use proxy::{
     RemoteSigner, SignJob, SignOutput, login_fake, login_fake_name, remember_named_fake, sign_here,
 };
 pub use sandbox::{
-    SandboxKind, SandboxLaunch, SandboxPolicy, SandboxTarget, set_sandbox_launcher, state_entries,
-    system_ca_bundles,
+    HOSTED_SANDBOX_PROGRAM, HostedSandbox, SandboxKind, SandboxLaunch, SandboxPolicy,
+    SandboxTarget, set_sandbox_launcher, state_entries, system_ca_bundles,
 };
 pub use seatbelt::{
     SandboxWarning, sandbox_warnings_pending, take_sandbox_warnings, warm_seatbelt_probe,

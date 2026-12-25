@@ -27,8 +27,12 @@ All notable changes to scriptschnell-term are in this file. The format is
   over with `control compute push`.
 - Projects that a desktop shares run with that desktop's default runtime, Jujutsu,
   container engine and sandbox settings, such as the allowed hosts, instead of those of the
-  machine that connects to it. Both machines need this version. What agents may do without
-  asking stays a setting of the machine you sit at.
+  machine that connects to it. Both machines need this version.
+- Sandboxed terminals of a project that a desktop shares run in the same sandbox as that
+  desktop's own terminals. Agents there use its login instead of asking for a separate one,
+  and its extensions, guards and signing keys apply. Questions show on both machines, and
+  the first answer counts. Both machines need this version, and the desktop must run Linux
+  or macOS.
 - `control sandbox` reports the sharing desktop's settings in terminals of its projects,
   and an agent there that suggests a change to one of them is told where to change it.
 
@@ -38,6 +42,9 @@ All notable changes to scriptschnell-term are in this file. The format is
   They wait for it, then start again in their panes, and coding agents resume their
   session. Terminals of a machine that restarted while the app was closed come back with
   their agent too, where Claude Code was missing before. Both machines need this version.
+- Terminals in hidden tabs no longer close with "terminal exited immediately (signal)" while
+  the app still asks a remote machine for its sandbox. Their saved session, such as Claude
+  Code's, was lost with them.
 - Terminals and agents that a logout or shutdown ends shortly before the app stay in the
   saved layout, so the next start opens them again.
 - A terminal on a remote machine whose client process is killed attaches to its session

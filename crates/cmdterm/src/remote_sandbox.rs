@@ -11,6 +11,11 @@
 //! secrets once, as it would hand them to its own proxy, and never reads
 //! the server's back.
 //!
+//! None of this applies to projects a desktop's app shares when it starts
+//! their sandboxes itself (`Project::owner_sandboxes`): commands there run
+//! in the sandbox that app gives its own terminals, with its settings,
+//! logins and extensions, and only its questions come here.
+//!
 //! A server without the service, or one that fails, gets the sandbox
 //! remote projects had before: the server's whole network and no proxy.
 //!
@@ -41,7 +46,8 @@ use cmdterm_env::{
 };
 use cmdterm_remote::sandboxes::{
     AgentAnswer, Answer, BlocklistSpec, Capabilities, CredentialFile, EVENTS, Event, Forwards,
-    Hello, LoginVar, RuleSecret, SandboxGrant, SandboxRequest, Signed, WireAgent, WireSign,
+    Hello, LoginVar, RuleSecret, SandboxGrant, SandboxRequest, Signed, WireAgent, WireApproval,
+    WireSign,
 };
 
 use crate::agents::Agent;
@@ -374,6 +380,26 @@ impl Relays {
     }
 }
 
+/// What a server's question is about, as [`Approvals`] shows it here.
+#[derive(PartialEq, Eq)]
+struct Asked {
+    scope: String,
+    guard: String,
+    host: String,
+    method: String,
+    target: String,
+}
+
+impl Asked {
+    fn is(&self, question: &cmdterm_env::Approval) -> bool {
+        question.scope.as_deref() == Some(&self.scope)
+            && question.guard == self.guard
+            && question.host == self.host
+            && question.method == self.method
+            && question.target == self.target
+    }
+}
+
 /// One server's relay.
 struct Relay {
     address: String,
@@ -459,7 +485,8 @@ impl Relay {
                 },
             },
         );
-        let mut asked = HashSet::new();
+        // What each question asked here is about, by its id there.
+        let mut asked: HashMap<u64, Asked> = HashMap::new();
         let mut heard = false;
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else {
@@ -471,8 +498,25 @@ impl Relay {
             };
             match event {
                 Event::Pending { approvals: pending } => {
+                    // One answered on another device, such as the desktop
+                    // whose project it is about, needs no answer here.
+                    asked.retain(|id, about| {
+                        if pending.iter().any(|question| question.id == *id) {
+                            return true;
+                        }
+                        if !pending
+                            .iter()
+                            .any(|question| self.about(question) == *about)
+                        {
+                            self.approvals.withdraw(|question| about.is(question));
+                        }
+                        false
+                    });
                     for question in pending {
-                        if asked.insert(question.id) {
+                        if let std::collections::hash_map::Entry::Vacant(new) =
+                            asked.entry(question.id)
+                        {
+                            new.insert(self.about(&question));
                             self.ask(question, &stdin);
                         }
                     }
@@ -505,12 +549,19 @@ impl Relay {
         format!("remote:{}:{}", self.address, project.unwrap_or_default())
     }
 
-    fn ask(
-        &self,
-        question: cmdterm_remote::sandboxes::WireApproval,
-        stdin: &Arc<Mutex<ChildStdin>>,
-    ) {
+    fn about(&self, question: &WireApproval) -> Asked {
+        Asked {
+            scope: self.scope(question.project.as_deref()),
+            guard: question.guard.clone(),
+            host: question.host.clone(),
+            method: question.method.clone(),
+            target: question.target.clone(),
+        }
+    }
+
+    fn ask(&self, question: WireApproval, stdin: &Arc<Mutex<ChildStdin>>) {
         let (approvals, stdin) = (Arc::clone(&self.approvals), Arc::clone(stdin));
+        let links = Arc::clone(&self.links);
         let scope = self.scope(question.project.as_deref());
         std::thread::spawn(move || {
             let guard = GuardRule {
@@ -530,10 +581,15 @@ impl Relay {
                 question.detail.clone(),
                 None,
             );
+            // A link opens in the browser of whoever allowed it.
+            let done = allow
+                && question.guard == cmdterm_env::OPEN_URL_GUARD
+                && links.open_allowed(&question.target).is_ok();
             let answer = Answer {
                 id: question.id,
                 allow,
                 session: false,
+                done,
             };
             send_line(&stdin, &answer);
         });

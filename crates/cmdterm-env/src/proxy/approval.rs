@@ -124,7 +124,13 @@ struct State {
     blocked: HashMap<String, Vec<(String, String)>>,
     /// `(scope, guard, host)` allowed until the app quits.
     session: Vec<(Option<String>, String, String)>,
+    /// Questions allowed on another device that also did what they asked
+    /// for, see [`Approvals::allow_done`].
+    done: Vec<(Option<String>, String, String)>,
 }
+
+/// Told whenever the questions change, until it returns false.
+type Watcher = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// The questions of one proxy.
 pub struct Approvals {
@@ -132,6 +138,7 @@ pub struct Approvals {
     answered: Condvar,
     revision: AtomicU64,
     notify: Box<dyn Fn() + Send + Sync>,
+    watchers: Mutex<Vec<Watcher>>,
 }
 
 impl Approvals {
@@ -142,7 +149,14 @@ impl Approvals {
             answered: Condvar::new(),
             revision: AtomicU64::new(0),
             notify: Box::new(notify),
+            watchers: Mutex::default(),
         }
+    }
+
+    /// Runs `watcher` as well whenever [`Self::pending`] changes, on the
+    /// thread that changed it, until it returns false.
+    pub fn watch(&self, watcher: impl Fn() -> bool + Send + Sync + 'static) {
+        (self.watchers.lock().unwrap_or_else(|e| e.into_inner())).push(Box::new(watcher));
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -154,6 +168,7 @@ impl Approvals {
     fn changed(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
         (self.notify)();
+        (self.watchers.lock().unwrap_or_else(|e| e.into_inner())).retain(|watcher| watcher());
     }
 
     /// Asks whether `method target` to `host` may pass `guard`, for a
@@ -320,6 +335,51 @@ impl Approvals {
 
     /// Answers question `id`. Unknown ids are ignored.
     pub fn answer(&self, id: u64, allow: bool) {
+        self.settle(id, allow, true);
+    }
+
+    /// Takes back the waiting questions `gone` picks, such as another
+    /// machine's that were answered there. They count as refused, but the
+    /// next such question is asked again.
+    pub fn withdraw(&self, gone: impl Fn(&Approval) -> bool) {
+        let ids: Vec<u64> = (self.lock().pending.iter())
+            .filter(|question| gone(question))
+            .map(|question| question.id)
+            .collect();
+        for id in ids {
+            self.settle(id, false, false);
+        }
+    }
+
+    /// Allows question `id`, which was answered on another device that also
+    /// did what it asked for, such as opening a link in the browser there.
+    /// [`Self::take_done`] tells whoever asked.
+    pub fn allow_done(&self, id: u64) {
+        {
+            let mut state = self.lock();
+            let Some(question) = state.pending.iter().find(|p| p.id == id) else {
+                return;
+            };
+            let done = (
+                question.scope.clone(),
+                question.guard.clone(),
+                question.target.clone(),
+            );
+            state.done.push(done);
+        }
+        // Not reused: the next one has to be done as well.
+        self.settle(id, true, false);
+    }
+
+    /// Whether a question just allowed was one of [`Self::allow_done`].
+    pub fn take_done(&self, guard: &str, scope: Option<&str>, target: &str) -> bool {
+        let mut state = self.lock();
+        let at = (state.done.iter())
+            .position(|(s, g, t)| s.as_deref() == scope && g == guard && t == target);
+        at.map(|at| state.done.swap_remove(at)).is_some()
+    }
+
+    fn settle(&self, id: u64, allow: bool, reuse: bool) {
         let mut state = self.lock();
         let Some(index) = state.pending.iter().position(|p| p.id == id) else {
             return;
@@ -333,7 +393,7 @@ impl Approvals {
             host: pending.host,
             allow,
             at: Instant::now(),
-            reuse: true,
+            reuse,
         });
         drop(state);
         self.answered.notify_all();
@@ -441,6 +501,24 @@ mod tests {
             requests: vec!["POST */git-receive-pack".into()],
             mode: GuardMode::Ask,
             kind: None,
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_question_is_refused_but_asked_again() {
+        let approvals = Arc::new(Approvals::new(|| {}));
+        for _ in 0..2 {
+            let asked = {
+                let approvals = Arc::clone(&approvals);
+                thread::spawn(move || approvals.ask(&guard(), Some("s"), "h", "GET", "/"))
+            };
+            while approvals.pending().is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            approvals.withdraw(|question| question.target == "/other");
+            assert_eq!(approvals.pending().len(), 1);
+            approvals.withdraw(|question| question.target == "/");
+            assert!(!asked.join().unwrap());
         }
     }
 

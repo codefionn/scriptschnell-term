@@ -299,6 +299,31 @@ pub struct SandboxPolicy {
     /// machine's own (see `proxy.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<Vec<String>>,
+    /// The sandbox is the one the app on [`SandboxTarget::host`] gives its
+    /// own terminals. That app builds it when a command starts, so nothing
+    /// else in this policy applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<HostedSandbox>,
+}
+
+/// The program a scriptschnell-term server answers itself: it runs a command
+/// in the sandbox its app gives a worktree. The arguments are a
+/// [`HostedSandbox`] as JSON, the command and its arguments. A server that
+/// does not know it finds no such program, so the command never runs
+/// outside a sandbox.
+pub const HOSTED_SANDBOX_PROGRAM: &str = "cmdterm-remote:sandbox-run";
+
+/// Which of its own sandboxes the app on another machine runs a command in,
+/// see [`SandboxPolicy::hosted`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostedSandbox {
+    /// The project's root on that machine.
+    pub project: PathBuf,
+    pub worktree: PathBuf,
+    /// Unix sockets there that the command may connect to, such as the
+    /// client's control socket. Filled in when a command starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sockets: Vec<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -513,6 +538,7 @@ impl SandboxPolicy {
             gui: false,
             devices: Vec::new(),
             userns: true,
+            hosted: None,
         };
         for path in hidden {
             // bwrap cannot mount over a symlink, so the mount goes on its
@@ -529,6 +555,15 @@ impl SandboxPolicy {
                 list.push(path);
             }
         }
+        policy
+    }
+
+    /// The policy of the sandbox another machine's app builds itself.
+    pub fn hosted(sandbox: HostedSandbox) -> Self {
+        let mut policy = Self::local(vec![sandbox.worktree.clone()], &[], true);
+        // Seatbelt and the Windows launcher run on this machine only.
+        policy.kind = SandboxKind::Bwrap;
+        policy.hosted = Some(sandbox);
         policy
     }
 
@@ -1417,11 +1452,32 @@ impl SandboxTarget {
 
     /// `command` as a call of the sandbox program on the host.
     pub(crate) fn lower(&self, command: &EnvCommand, pty: bool) -> EnvCommand {
+        if let Some(hosted) = &self.policy.hosted {
+            return self.lower_hosted(hosted, command);
+        }
         match self.policy.kind {
             SandboxKind::Bwrap => self.lower_bwrap(command, pty),
             SandboxKind::Seatbelt => self.lower_seatbelt(command),
             SandboxKind::Windows => self.lower_windows(command),
         }
+    }
+
+    /// `command` as a call of [`HOSTED_SANDBOX_PROGRAM`] on the host.
+    fn lower_hosted(&self, hosted: &HostedSandbox, command: &EnvCommand) -> EnvCommand {
+        let mut hosted = hosted.clone();
+        hosted.sockets = (command.sockets.iter())
+            .map(|(_, inside)| inside.clone())
+            .collect();
+        // Paths and names of two strings and a list always serialize, but
+        // for a path that is not UTF-8, which the server then refuses.
+        let sandbox = serde_json::to_string(&hosted).unwrap_or_default();
+        let mut lowered = (self.host.command(HOSTED_SANDBOX_PROGRAM))
+            .arg(sandbox)
+            .arg(command.program.clone())
+            .args(command.args.iter().cloned());
+        lowered.cwd.clone_from(&command.cwd);
+        lowered.vars.clone_from(&command.vars);
+        forward_sockets(lowered, command)
     }
 
     fn lower_bwrap(&self, command: &EnvCommand, pty: bool) -> EnvCommand {
@@ -2118,6 +2174,7 @@ mod tests {
             gui: false,
             devices: Vec::new(),
             userns: true,
+            hosted: None,
         };
         let target = SandboxTarget::new(Environment::Local, policy);
         let lowered = target.lower(&Environment::Local.command("ls").arg("-a").cwd("/w"), true);
@@ -2197,6 +2254,7 @@ mod tests {
             gui: false,
             devices: Vec::new(),
             userns: true,
+            hosted: None,
         };
         let target = SandboxTarget::new(Environment::Local, policy);
         let command = Environment::Local
@@ -2983,6 +3041,34 @@ mod tests {
             script.contains("--bind-try /tmp/s1.sock /tmp/s1.sock"),
             "{script}"
         );
+    }
+
+    #[test]
+    fn a_hosted_sandbox_is_left_to_the_app_on_its_machine() {
+        let env = Environment::Sandbox(Box::new(SandboxTarget::new(
+            Environment::ssh("box"),
+            SandboxPolicy::hosted(HostedSandbox {
+                project: "/srv/p".into(),
+                worktree: "/srv/p-fix".into(),
+                sockets: Vec::new(),
+            }),
+        )));
+        let Environment::Sandbox(target) = &env else {
+            unreachable!()
+        };
+        let command = (env.command("claude").arg("--resume").cwd("/srv/p-fix"))
+            .var("KEY", "value")
+            .forward_socket("/run/app.sock", "/tmp/s1.sock");
+        let lowered = target.lower(&command, true);
+        assert_eq!(lowered.program, HOSTED_SANDBOX_PROGRAM);
+        let args = strings(&lowered.args);
+        assert_eq!(args[1..], ["claude", "--resume"]);
+        let asked: HostedSandbox = serde_json::from_str(&args[0]).unwrap();
+        assert_eq!(asked.worktree, Path::new("/srv/p-fix"));
+        assert_eq!(asked.sockets, [PathBuf::from("/tmp/s1.sock")]);
+        assert_eq!(lowered.cwd.as_deref(), Some(Path::new("/srv/p-fix")));
+        assert_eq!(lowered.vars, command.vars);
+        assert_eq!(lowered.sockets, command.sockets);
     }
 
     #[cfg(target_os = "linux")]

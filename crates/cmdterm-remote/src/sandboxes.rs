@@ -357,12 +357,42 @@ pub struct Answer {
     /// Allow it and its kind for as long as the server runs.
     #[serde(default)]
     pub session: bool,
+    /// The client did what the question was about, such as opening the link
+    /// in its own browser.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+}
+
+/// Set in the ids of the serving app's own questions ([`AppQuestions`]),
+/// which count apart from those of the server's proxies.
+const APP_QUESTION: u64 = 1 << 63;
+
+/// The questions of one project of the serving app whose sandboxes run
+/// commands for a key. They show in the app and on the key's clients, and
+/// the first answer counts.
+struct AppQuestions {
+    approvals: Arc<Approvals>,
+    scope: String,
+    /// The project's root.
+    project: String,
+}
+
+impl AppQuestions {
+    fn pending(&self) -> impl Iterator<Item = cmdterm_env::Approval> + use<> {
+        let scope = self.scope.clone();
+        (self.approvals.pending().into_iter())
+            .filter(move |question| question.scope.as_deref() == Some(&scope))
+    }
 }
 
 /// The questions, links and signatures of one key's sandboxes, and who
 /// hears them.
 struct Hub {
     approvals: Arc<Approvals>,
+    app: Mutex<Vec<AppQuestions>>,
+    /// Held while the questions are listed and sent, so no listener gets an
+    /// older list after a newer one.
+    order: Mutex<()>,
     listeners: Mutex<Vec<(u64, SyncSender<String>)>>,
     next: AtomicU64,
     /// Project roots by scope, for the questions.
@@ -392,6 +422,8 @@ impl Hub {
                         hub.send_pending();
                     }
                 })),
+                app: Mutex::default(),
+                order: Mutex::default(),
                 listeners: Mutex::default(),
                 next: AtomicU64::new(1),
                 projects: Mutex::default(),
@@ -410,25 +442,55 @@ impl Hub {
     }
 
     fn pending_line(&self) -> String {
-        let approvals = self
-            .approvals
-            .pending()
-            .into_iter()
-            .map(|a| WireApproval {
-                id: a.id,
-                guard: a.guard,
-                title: a.title,
-                project: self.project(a.scope.as_deref()),
-                host: a.host,
-                method: a.method,
-                target: a.target,
-                detail: a.detail,
+        let wire = |a: cmdterm_env::Approval, project| WireApproval {
+            id: a.id,
+            guard: a.guard,
+            title: a.title,
+            project,
+            host: a.host,
+            method: a.method,
+            target: a.target,
+            detail: a.detail,
+        };
+        let mut approvals: Vec<WireApproval> = (self.approvals.pending().into_iter())
+            .map(|a| {
+                let project = self.project(a.scope.as_deref());
+                wire(a, project)
             })
             .collect();
+        for app in self.app.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            approvals.extend(app.pending().map(|a| WireApproval {
+                id: a.id | APP_QUESTION,
+                ..wire(a, Some(app.project.clone()))
+            }));
+        }
         line(&Event::Pending { approvals })
     }
 
+    /// Takes a client's answer to a question.
+    fn answer(&self, answer: &Answer) {
+        let (approvals, id) = if answer.id & APP_QUESTION == 0 {
+            (Arc::clone(&self.approvals), answer.id)
+        } else {
+            let id = answer.id & !APP_QUESTION;
+            let app = self.app.lock().unwrap_or_else(|e| e.into_inner());
+            // Only the questions this key was asked.
+            let Some(asked) = (app.iter()).find(|app| app.pending().any(|a| a.id == id)) else {
+                return;
+            };
+            (Arc::clone(&asked.approvals), id)
+        };
+        if answer.allow && answer.done {
+            approvals.allow_done(id);
+        } else if answer.allow && answer.session {
+            approvals.allow_for_session(id);
+        } else {
+            approvals.answer(id, answer.allow);
+        }
+    }
+
     fn send_pending(&self) {
+        let _order = self.order.lock().unwrap_or_else(|e| e.into_inner());
         let line = self.pending_line();
         self.send(&line);
     }
@@ -758,14 +820,54 @@ impl Sandboxes {
         })
     }
 
+    /// Also asks `owner`'s clients the questions `approvals` of the serving
+    /// app has in `scope`, about `project`, from now on.
+    pub(crate) fn share_questions(
+        &self,
+        owner: &str,
+        approvals: &Arc<Approvals>,
+        scope: String,
+        project: String,
+    ) {
+        let hub = self.hub(owner);
+        let watch = {
+            let mut app = hub.app.lock().unwrap_or_else(|e| e.into_inner());
+            let same = |known: &AppQuestions| Arc::ptr_eq(&known.approvals, approvals);
+            if app.iter().any(|known| same(known) && known.scope == scope) {
+                return;
+            }
+            let watch = !app.iter().any(same);
+            app.push(AppQuestions {
+                approvals: Arc::clone(approvals),
+                scope,
+                project,
+            });
+            watch
+        };
+        if watch {
+            let hub = Arc::downgrade(&hub);
+            approvals.watch(move || match hub.upgrade() {
+                Some(hub) => {
+                    hub.send_pending();
+                    true
+                }
+                None => false,
+            });
+        }
+        hub.send_pending();
+    }
+
     /// Answers an [`EVENTS`] open for `owner`.
     pub fn events(&self, id: u32, owner: &str, out: Outbox) -> Box<dyn Channel> {
         let hub = self.hub(owner);
         let (tx, rx) = mpsc::sync_channel::<String>(64);
         let key = hub.next.fetch_add(1, Ordering::Relaxed);
-        let _ = tx.try_send(hub.pending_line());
-        if let Ok(mut listeners) = hub.listeners.lock() {
-            listeners.push((key, tx));
+        {
+            let _order = hub.order.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tx.try_send(hub.pending_line());
+            if let Ok(mut listeners) = hub.listeners.lock() {
+                listeners.push((key, tx));
+            }
         }
         std::thread::spawn(move || {
             for line in rx {
@@ -1517,11 +1619,7 @@ impl Channel for EventsChannel {
             let Ok(answer) = serde_json::from_slice::<Answer>(&line) else {
                 continue;
             };
-            if answer.allow && answer.session {
-                self.hub.approvals.allow_for_session(answer.id);
-            } else {
-                self.hub.approvals.answer(answer.id, answer.allow);
-            }
+            self.hub.answer(&answer);
         }
         if self.input.len() > MAX_CLIENT_LINE {
             self.input.clear();
@@ -1920,6 +2018,78 @@ mod tests {
         );
         sandboxes.stop();
         assert!(!dir.path().join("run").exists());
+    }
+
+    /// Questions of the serving app's own sandboxes show in the app and on
+    /// the devices that use them, and either may answer.
+    #[test]
+    fn the_apps_questions_reach_the_devices_in_its_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes = sandboxes(dir.path());
+        let app = Arc::new(Approvals::new(|| {}));
+        for _ in 0..2 {
+            sandboxes.share_questions("o", &app, "3".into(), "/srv/p".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut channel = sandboxes.events(7, "o", tx);
+        let next = || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Msg::Data(7, line) => match serde_json::from_slice(&line).unwrap() {
+                Event::Pending { approvals } => approvals,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert!(next().is_empty());
+        let guard = cmdterm_env::builtin_guards().remove(0);
+        let ask = |scope: &'static str, target: &'static str| {
+            let (app, guard) = (Arc::clone(&app), guard.clone());
+            std::thread::spawn(move || app.ask(&guard, Some(scope), "h", "OPEN", target))
+        };
+        let answer = |id: u64, done: bool| {
+            let answer = Answer {
+                id,
+                allow: true,
+                session: false,
+                done,
+            };
+            format!("{}\n", serde_json::to_string(&answer).unwrap()).into_bytes()
+        };
+
+        // Another project's stays in the app.
+        let other = ask("4", "/other");
+        assert!(next().is_empty());
+        let asked = ask("3", "/a");
+        let shown = next();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].project.as_deref(), Some("/srv/p"));
+        assert_eq!(shown[0].target, "/a");
+        channel.input(answer(shown[0].id, false));
+        assert!(asked.join().unwrap());
+        assert!(next().is_empty());
+        assert!(!app.take_done(&guard.id, Some("3"), "/a"));
+
+        // Not even its id opens the other project's question.
+        let hidden = app.pending()[0].id;
+        channel.input(answer(hidden | APP_QUESTION, false));
+        assert_eq!(app.pending().len(), 1);
+        app.answer(hidden, false);
+        assert!(!other.join().unwrap());
+        assert!(next().is_empty());
+
+        // The device did it, such as opening a link, so the app does not.
+        let asked = ask("3", "/b");
+        channel.input(answer(next()[0].id, true));
+        assert!(asked.join().unwrap());
+        assert!(app.take_done(&guard.id, Some("3"), "/b"));
+        assert!(!app.take_done(&guard.id, Some("3"), "/b"));
+
+        // Answered in the app, it leaves the device's list.
+        assert!(next().is_empty());
+        let asked = ask("3", "/c");
+        assert_eq!(next().len(), 1);
+        app.answer(app.pending()[0].id, false);
+        assert!(!asked.join().unwrap());
+        assert!(next().is_empty());
     }
 
     #[test]

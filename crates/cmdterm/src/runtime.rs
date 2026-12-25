@@ -728,6 +728,17 @@ pub fn agent_tmp_dir(app: &cmdterm_env::AppDirs, project: &Project) -> Option<Pa
     cmdterm_env::canonicalize(&dir).ok()
 }
 
+/// The sandbox the app on the machine of `project` gives its own terminals
+/// in worktree `path`, see [`Project::owner_sandboxes`].
+fn owner_sandbox(project: &Project, path: &Path) -> Environment {
+    let policy = SandboxPolicy::hosted(cmdterm_env::HostedSandbox {
+        project: project.root.clone(),
+        worktree: path.to_path_buf(),
+        sockets: Vec::new(),
+    });
+    Environment::Sandbox(Box::new(SandboxTarget::new(project.env.clone(), policy)))
+}
+
 /// Puts `own` in place of the state directory `state` and shows the
 /// host's entries of `state` through it read-only, as
 /// [`cmdterm_env::state_entries`] picks them.
@@ -1290,6 +1301,7 @@ pub fn sandbox_env(
             gui: false,
             devices: Vec::new(),
             userns: project.sandbox.nested,
+            hosted: None,
         };
         if project.sandbox.nested {
             cmdterm_env::pass_vm_devices(&mut policy);
@@ -1769,31 +1781,11 @@ impl Inner {
         };
         match self.runtime_of(id, path) {
             Runtime::Host => TermEnv::Ready(project.env.clone()),
-            Runtime::Sandbox if self.wants_sidecar(project) => {
-                if let Some(SidecarPhase::Ready { sidecar, shares }) =
-                    self.runtimes.sidecars.get(&id)
-                    && has_path(shares, path)
-                {
-                    return TermEnv::Ready(self.sandbox(project, path, Some(sidecar)));
-                }
-                let shares = match self.runtimes.sidecars.get_mut(&id) {
-                    Some(SidecarPhase::Starting { log, waiting, .. }) => {
-                        if !has_path(waiting, path) {
-                            waiting.push(path.to_path_buf());
-                        }
-                        return TermEnv::Waiting(log.clone());
-                    }
-                    // A worktree added after it started: start it again
-                    // with that worktree.
-                    Some(SidecarPhase::Ready { shares, .. }) => std::mem::take(shares),
-                    Some(SidecarPhase::Failed { .. }) | None => self.worktree_paths(id),
-                };
-                let mut shares = shares;
-                if !has_path(&shares, path) {
-                    shares.push(path.to_path_buf());
-                }
-                TermEnv::Waiting(self.start_sidecar(id, shares, vec![path.to_path_buf()]))
+            Runtime::Sandbox if project.owner_sandboxes() => {
+                self.runtimes.ensure_relay(&project.env);
+                TermEnv::Ready(owner_sandbox(project, path))
             }
+            Runtime::Sandbox if self.wants_sidecar(project) => self.sidecar_env(id, path, true),
             Runtime::Sandbox => match self.remote_sandbox(id, path, true) {
                 Some(env) => env,
                 None => {
@@ -1814,12 +1806,53 @@ impl Inner {
         }
     }
 
+    /// The sandbox of worktree `path` of project `id`, which has an engine
+    /// sidecar, once that runs; starts it otherwise. With `restart` the
+    /// worktree's terminals start again when it is ready.
+    fn sidecar_env(&mut self, id: u64, path: &Path, restart: bool) -> TermEnv {
+        if let Some(SidecarPhase::Ready { sidecar, shares }) = self.runtimes.sidecars.get(&id)
+            && has_path(shares, path)
+            && let Some(project) = self.state.project(id)
+        {
+            return TermEnv::Ready(self.sandbox(project, path, Some(sidecar)));
+        }
+        let mut shares = match self.runtimes.sidecars.get_mut(&id) {
+            Some(SidecarPhase::Starting { log, waiting, .. }) => {
+                if restart && !has_path(waiting, path) {
+                    waiting.push(path.to_path_buf());
+                }
+                return TermEnv::Waiting(log.clone());
+            }
+            // A worktree added after it started: start it again with that
+            // worktree.
+            Some(SidecarPhase::Ready { shares, .. }) => std::mem::take(shares),
+            Some(SidecarPhase::Failed { .. }) | None => self.worktree_paths(id),
+        };
+        if !has_path(&shares, path) {
+            shares.push(path.to_path_buf());
+        }
+        let waiting = restart.then(|| path.to_path_buf()).into_iter().collect();
+        TermEnv::Waiting(self.start_sidecar(id, shares, waiting))
+    }
+
+    /// The sandbox this app gives terminals in worktree `path` of its
+    /// local project `id`, for a command another device of the owner starts
+    /// there, whatever runtime the worktree has here.
+    pub(crate) fn hosted_env(&mut self, id: u64, path: &Path) -> Option<TermEnv> {
+        let project = self.state.project(id).filter(|p| p.env.is_local())?;
+        if self.wants_sidecar(project) {
+            return Some(self.sidecar_env(id, path, false));
+        }
+        Some(TermEnv::Ready(self.sandbox(project, path, None)))
+    }
+
     /// The terminal environment of a worktree if it is ready, without
     /// starting anything.
     fn ready_env(&self, id: u64, path: &Path) -> Option<Environment> {
         let project = self.state.project(id)?;
         match self.runtime_of(id, path) {
             Runtime::Host => Some(project.env.clone()),
+            Runtime::Sandbox if project.owner_sandboxes() => Some(owner_sandbox(project, path)),
             Runtime::Sandbox if self.wants_sidecar(project) => {
                 match self.runtimes.sidecars.get(&id)? {
                     SidecarPhase::Ready { sidecar, shares } if has_path(shares, path) => {
@@ -2394,7 +2427,11 @@ impl Workspace {
                     worktree,
                     result,
                 } => self.devcontainer_done(project, &worktree, result),
-                Done::Sidecar { project, result } => self.sidecar_done(project, result),
+                Done::Sidecar { project, result } => {
+                    let error = result.as_ref().err().cloned();
+                    self.sidecar_done(project, result);
+                    self.retry_hosted(project, error);
+                }
                 Done::Remote {
                     project,
                     request,

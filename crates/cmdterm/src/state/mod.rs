@@ -207,6 +207,13 @@ impl Project {
         })
     }
 
+    /// Whether the app of the desktop that shares this project starts its
+    /// sandboxes itself, the same ones its own terminals get.
+    pub fn owner_sandboxes(&self) -> bool {
+        (self.machine.as_ref()).is_some_and(|machine| machine.own_sandboxes)
+            && crate::remote_sandbox::server_of(&self.env).is_some()
+    }
+
     /// Where this project's worktrees run without a choice of its own, with
     /// `own` from this machine's [`Settings::default_runtime`].
     pub fn default_runtime(&self, own: Runtime) -> Runtime {
@@ -2202,6 +2209,7 @@ impl Settings {
                 pass_env: sandbox.pass_env.clone(),
                 memory_percent: sandbox.memory_percent,
             },
+            own_sandboxes: false,
         }
     }
 }

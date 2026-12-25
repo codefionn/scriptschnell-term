@@ -270,6 +270,9 @@ impl LinkOpener {
                 if !allowed {
                     return Err(format!("the user did not allow opening {link}"));
                 }
+                if self.approvals.take_done(OPEN_URL_GUARD, scope, link) {
+                    return Ok("opened in the browser of the device that allowed it".into());
+                }
             }
             GuardMode::Allow => {}
         }
@@ -283,6 +286,13 @@ impl LinkOpener {
         (self.launch)(link)?;
         notes.insert(0, "opened in the browser outside the sandbox".to_owned());
         Ok(notes.join("; "))
+    }
+
+    /// Opens `link` here after the user allowed it for a sandbox on another
+    /// machine.
+    pub fn open_allowed(&self, link: &str) -> Result<(), String> {
+        Link::parse(link)?;
+        (self.launch)(link)
     }
 
     /// Forwards `port` of the sandbox of `project` that listens on it from

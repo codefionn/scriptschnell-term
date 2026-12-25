@@ -4988,6 +4988,123 @@ fn a_terminal_waiting_for_its_runtime_keeps_its_session_control() {
     assert_eq!(panel.spec(), spec);
 }
 
+/// What a terminal shows while its environment gets ready is no client of
+/// its session, which a hidden tab would signal: the signal ended it, and
+/// the pane and its saved session went with it.
+#[cfg(unix)]
+#[test]
+fn a_hidden_terminal_waiting_for_its_runtime_goes_on() {
+    use crate::state::PanelSpec;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    let log = dir.path().join("runtime.log");
+    std::fs::write(&log, "asking for a sandbox\n").unwrap();
+    let spec = PanelSpec::Terminal {
+        title: None,
+        command: None,
+        cwd: None,
+        session: Some("0123456789abcdef".into()),
+        control: None,
+        agent: None,
+        once: Vec::new(),
+    };
+    let waiting = crate::runtime::TermEnv::Waiting(log);
+    let (_, panel) = (ws.borrow_mut())
+        .open_panel(&waiting, &repo, &spec, &[])
+        .unwrap();
+    let crate::workspace::LivePanel::Terminal(terminal) = &panel else {
+        panic!("no terminal");
+    };
+    // Long enough for the output that a client is told after.
+    for _ in 0..50 {
+        terminal.set_shown(false);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(terminal.session.exit_code().is_none());
+}
+
+/// A project of a desktop whose app starts its sandboxes itself: commands
+/// go to that app, and nothing is asked of the server's proxy first.
+#[test]
+fn a_shared_projects_sandbox_is_the_desktops_own() {
+    use crate::runtime::TermEnv;
+    use cmdterm_env::Environment;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    let env = Environment::Remote(cmdterm_env::RemoteTarget::new("127.0.0.1:1"));
+    let (root, git) = ("/srv/p".into(), crate::vcs::VcsKind::Git);
+    let mut inner = ws.borrow_mut();
+    let id = (inner.state).add_project("p".into(), env.clone(), root, git, None);
+    let project = inner.state.project_mut(id).unwrap();
+    project.machine = Some(cmdterm_remote::projects::MachineSettings {
+        own_sandboxes: true,
+        ..Default::default()
+    });
+    let path = Path::new("/srv/p");
+    project.worktree_mut(path).runtime = crate::state::Runtime::Sandbox;
+    let TermEnv::Ready(Environment::Sandbox(target)) = inner.terminal_env(id, path) else {
+        panic!("not the desktop's sandbox");
+    };
+    assert_eq!(*target.host, env);
+    let hosted = target.policy.hosted.as_ref().unwrap();
+    assert_eq!((&*hosted.project, &*hosted.worktree), (path, path));
+    assert!(target.policy.proxy.is_none());
+    assert!(!inner.runtimes.remote.contains_key(&id));
+}
+
+/// A device's command in a project this app shares gets the sandbox a
+/// terminal opened here would get, whatever runtime the worktree has here.
+#[test]
+fn devices_get_the_sandbox_of_this_apps_own_terminals() {
+    use cmdterm_env::{Environment, HostedSandbox};
+    use cmdterm_remote::projects::ProjectHost;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    ws.serve("127.0.0.1:0").unwrap();
+    let id = ws.borrow().state.projects[0].id;
+    let root = ws.borrow().state.projects[0].root.clone();
+    let served = ws.borrow().serving.as_ref().unwrap().projects.clone();
+    let ask = |project: &Path, worktree: &Path| {
+        let ask = HostedSandbox {
+            project: project.into(),
+            worktree: worktree.into(),
+            sockets: Vec::new(),
+        };
+        let host = crate::served::AppProjects(served.clone());
+        let asked = std::thread::spawn(move || host.sandbox(&ask));
+        while !asked.is_finished() {
+            ws.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        asked.join().unwrap()
+    };
+    let run = ask(&root, &root).unwrap_or_else(|error| panic!("{error}"));
+    let (_, scope) = run.questions.unwrap();
+    assert_eq!(scope, id.to_string());
+    let Some(crate::runtime::TermEnv::Ready(own)) = ws.borrow_mut().hosted_env(id, &root) else {
+        panic!("no sandbox");
+    };
+    // Agents' files with process ids are copied for each terminal.
+    let without_copies = |env: Environment| match env {
+        Environment::Sandbox(mut target) => {
+            target.policy.synced.clear();
+            target
+        }
+        other => panic!("{other:?}"),
+    };
+    let (theirs, own) = (without_copies(run.env), without_copies(own));
+    assert!(own.policy.hosted.is_none());
+    assert_eq!(theirs, own);
+
+    let error = |project: &Path, worktree: &Path| ask(project, worktree).err().unwrap();
+    assert!(error(Path::new("/nowhere"), &root).contains("not shared"));
+    assert!(error(&root, &root.join("missing")).contains("no worktree"));
+    ws.stop_serving();
+}
+
 /// Restarting a worktree's terminals with new sessions forgets the saved
 /// sockets and tokens with the session names, so new sessions get their
 /// own instead of the paths the old relays are removing.
@@ -5067,6 +5184,81 @@ fn a_terminal_a_signal_ended_stays_in_the_saved_layout_for_a_while() {
     let later = std::time::Instant::now() + std::time::Duration::from_secs(11);
     ws.release_layouts(Some(later));
     assert_eq!(saved(), before - 1);
+}
+
+/// A sandboxed terminal of a project another desktop shares runs in the
+/// sandbox that desktop's app starts, and reaches this app's control
+/// socket. Needs bwrap and `cargo build -p cmdterm-env -p cmdterm-remote`;
+/// run with `--ignored`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn a_shared_projects_terminal_runs_in_the_desktops_sandbox() {
+    use cmdterm_remote::{Paths, keys};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let exe = std::env::current_exe().unwrap();
+    let built = |name: &str| {
+        let path = exe.ancestors().nth(2).unwrap().join(name);
+        assert!(path.is_file(), "build {name} first");
+        path
+    };
+    let remote = built("scriptschnell-term-remote");
+    cmdterm_env::set_proxy_bridge(built("scriptschnell-term-proxy-bridge"));
+    let client = dir.path().join("client");
+    cmdterm_env::set_remote_client(cmdterm_env::RemoteClient {
+        program: remote,
+        config_dir: Some(client.clone()),
+    });
+    let client = Paths::new(Some(client));
+    let me = keys::Identity::load_or_generate(&client.identity()).unwrap();
+
+    let desk = workspace(&dir.path().join("desk"));
+    add_project_and_wait(&desk, &repo);
+    desk.save();
+    let there = desk.remote_paths();
+    keys::authorize(&there.authorized_keys(), &me.public().to_line("test")).unwrap();
+    let (address, _) = desk.serve("127.0.0.1:0").unwrap();
+    let address = address.to_string();
+    let key = keys::Identity::load_or_generate(&there.identity()).unwrap();
+    keys::trust_host(&client.known_hosts(), &address, key.public()).unwrap();
+
+    let env = cmdterm_env::Environment::Remote(cmdterm_env::RemoteTarget::new(&address));
+    let shared = cmdterm_remote::projects::fetch(&env, Duration::from_secs(20)).unwrap();
+    let machine = shared[0].machine.clone();
+    assert!(machine.as_ref().unwrap().own_sandboxes);
+
+    let ws = workspace(&dir.path().join("here"));
+    ws.pick_agent_control(crate::state::AgentControl::On);
+    ws.save_settings();
+    let id = ws.borrow_mut().state.add_project(
+        "app".into(),
+        env,
+        shared[0].root.clone(),
+        crate::vcs::VcsKind::Git,
+        None,
+    );
+    {
+        let mut inner = ws.borrow_mut();
+        let project = inner.state.project_mut(id).unwrap();
+        project.machine = machine;
+        project.worktree_mut(&shared[0].root).runtime = crate::state::Runtime::Sandbox;
+    }
+    ws.activate_worktree(id, &shared[0].root);
+    let script = "code=$(curl -s -o /dev/null -w '%{http_code}' \
+         --unix-socket \"$SCRIPTSCHNELL_TERM_SOCKET\" \
+         -H \"Authorization: Bearer $SCRIPTSCHNELL_TERM_TOKEN\" http://app/v1/info)
+         echo \"$code $PWD\" > ran; sleep 60";
+    let command = ["sh", "-c", script].map(str::to_owned).to_vec();
+    ws.open_terminal(Some(command), None);
+    let ran = shared[0].root.join("ran");
+    let expected = format!("200 {}\n", shared[0].root.display());
+    wait_until(|| {
+        desk.poll();
+        ws.poll();
+        std::fs::read_to_string(&ran).is_ok_and(|text| text == expected)
+    });
+    desk.stop_serving();
 }
 
 /// A terminal on a remote machine whose server restarts starts again in its

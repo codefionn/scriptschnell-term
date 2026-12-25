@@ -804,7 +804,13 @@ impl Control {
             Err(message) => return Response::error(400, &message),
         };
         let shared = (terminal.project_id).is_some_and(|id| self.lock().shared.contains_key(&id));
-        if shared && let Some(key) = ops.iter().map(SettingOp::path).find(|key| of_machine(key)) {
+        // All of the sandbox is the desktop's where its app starts it.
+        let hosted = (terminal.project_id).is_some_and(|id| {
+            (self.lock().shared.get(&id))
+                .is_some_and(|report| report["own_sandboxes"] == json!(true))
+        });
+        let theirs = |key: &&str| of_machine(key) || (hosted && key.starts_with("sandbox."));
+        if shared && let Some(key) = ops.iter().map(SettingOp::path).find(theirs) {
             return Response::error(
                 409,
                 &format!(
@@ -3473,6 +3479,13 @@ mod tests {
         assert_eq!(status, 409, "{answer}");
         assert!(answer.contains("shared by desk"), "{answer}");
         assert!(control.pending_suggestion().is_none());
+
+        // The desktop's app starts the sandbox: its guards count too.
+        control.publish_shared(HashMap::from([(7, json!({ "own_sandboxes": true }))]));
+        let body =
+            br#"{"reason": "push", "set": {"sandbox.guards": {"cmdterm.git-push": "allow"}}}"#;
+        let (status, answer) = call(&socket, "POST", "/v1/settings", &shared, body);
+        assert_eq!(status, 409, "{answer}");
     }
 
     /// The terminal that attaches to a session again takes its token over

@@ -1582,6 +1582,7 @@ pub struct Strings {
     pub project_jj_note: &'static str,
     /// Under the name of a project that this machine shares.
     pub project_machine_note: fn(&str) -> String,
+    pub project_owner_sandbox_note: &'static str,
     pub project_launches: &'static str,
     pub section_project_allowed: &'static str,
     pub section_project_blocked: &'static str,
@@ -3463,6 +3464,7 @@ pub static EN: Strings = Strings {
             "Shared by {machine}. Its defaults for runtime, Jujutsu, container engine and sandbox apply here, not those of this machine."
         )
     },
+    project_owner_sandbox_note: "Sandboxes are the ones that machine gives its own terminals, with its logins, extensions and guards. Their questions show here and there.",
     project_launches: "Allow agents to open worktrees without asking",
     section_project_allowed: "Allowed",
     section_project_blocked: "Blocked",
@@ -5177,6 +5179,7 @@ pub static DE: Strings = Strings {
             "Von {machine} geteilt. Hier gelten dessen Vorgaben für Laufzeitumgebung, Jujutsu, Container-Engine und Sandbox, nicht die dieses Rechners."
         )
     },
+    project_owner_sandbox_note: "Sandboxen sind dieselben wie für die Terminals jenes Rechners, mit dessen Anmeldungen, Erweiterungen und Guards. Ihre Fragen erscheinen hier und dort.",
     project_launches: "Agenten dürfen Worktrees ohne Nachfrage öffnen",
     section_project_allowed: "Erlaubt",
     section_project_blocked: "Blockiert",

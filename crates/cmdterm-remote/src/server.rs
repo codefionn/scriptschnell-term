@@ -980,9 +980,49 @@ impl ConnectionBackend<'_> {
         Ok(())
     }
 
+    /// Runs the command of a [`cmdterm_env::HOSTED_SANDBOX_PROGRAM`] open
+    /// in the sandbox the serving app gives its own terminals.
+    fn start_hosted(
+        &self,
+        id: u32,
+        spec: &OpenSpec,
+        out: Outbox,
+    ) -> Result<Box<dyn Channel>, String> {
+        let host = (self.server.project_host.lock().unwrap().clone())
+            .filter(|_| self.enroll.personal || self.account.is_none())
+            .ok_or("this server starts no sandboxes of its own")?;
+        let [ask, program, args @ ..] = spec.args.as_slice() else {
+            return Err("usage: SANDBOX COMMAND [ARG]...".into());
+        };
+        let ask: cmdterm_env::HostedSandbox =
+            serde_json::from_str(ask).map_err(|e| format!("no sandbox: {e}"))?;
+        let mut spec = OpenSpec {
+            program: program.clone(),
+            args: args.to_vec(),
+            ..spec.clone()
+        };
+        let sandboxes = Arc::clone(&self.server.sandboxes);
+        let owner = self.owner();
+        Ok(exec::defer(id, spec.pty.is_some(), out, move |out| {
+            let run = host.sandbox(&ask)?;
+            if let Some((questions, scope)) = run.questions {
+                let project = ask.project.to_string_lossy().into_owned();
+                sandboxes.share_questions(&owner, &questions, scope, project);
+            }
+            if spec.cwd.is_empty() {
+                spec.cwd = ask.worktree.to_string_lossy().into_owned();
+            }
+            exec::open_in(id, &spec, out, &run.env, &ask.sockets, run.keep)
+        }))
+    }
+
     /// Starts `spec` on the host or in its VM.
     fn start(&self, id: u32, spec: &OpenSpec, out: Outbox) -> Result<Box<dyn Channel>, String> {
         self.may_run(&spec.vm)?;
+        if spec.vm.is_empty() && !spec.shell && spec.program == cmdterm_env::HOSTED_SANDBOX_PROGRAM
+        {
+            return self.start_hosted(id, spec, out);
+        }
         match &self.server.vms {
             Some(vms) if !spec.vm.is_empty() => {
                 let owner = self.owner();

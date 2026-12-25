@@ -5894,7 +5894,7 @@ impl Inner {
                 })
             })
             .collect();
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "settings": {
                 "sandbox": sandbox,
                 "default_runtime": project.map_or(runtime, |p| p.default_runtime(runtime)),
@@ -5927,7 +5927,22 @@ impl Inner {
             },
             "guards": guards,
             "docs": self.dirs.data.join("CONFIGURATION.md"),
-        })
+        });
+        if project.is_some_and(crate::state::Project::owner_sandboxes)
+            && let Some(report) = report.as_object_mut()
+        {
+            // This machine does not know that app's extensions and guards.
+            report.remove("from_extensions");
+            report.remove("guards");
+            report.insert("own_sandboxes".into(), true.into());
+            report.insert(
+                "note".into(),
+                "the app on this project's machine starts the sandbox, the same as for its own \
+                 terminals: its guards, extensions and logins apply and are not listed here"
+                    .into(),
+            );
+        }
+        report
     }
 
     /// Gives the control socket the compute environments of the settings
