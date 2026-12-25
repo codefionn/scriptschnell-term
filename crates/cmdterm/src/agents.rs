@@ -1081,7 +1081,7 @@ case $command in
     [ -n "$procs" ] || if [ -n "$mutex" ]; then procs=1; else procs=0; fi
     dir=$(mktemp -d) || exit 2
     trap 'rm -rf "$dir"' EXIT
-    granted= heard=
+    granted= refused=
     if mkfifo "$dir/lock"; then
       printf '{"max_processes": %s, "ram": %s, "total_ram": %s, "keep_free": %s, "cpus": %s, "shell": %s, "estimate_ram": %s, "estimate_cpus": %s, "nested": %s, "command": "%s"}' \
         "$procs" "${reserve:-0}" "$(total_ram)" "$keep_free" "$(cpu_count)" "$$" "${est_ram:-null}" "${est_cpus:-null}" "$nested" "$(json "$*")" > "$dir/body"
@@ -1100,7 +1100,6 @@ case $command in
       # After the grant nobody reads the server's empty lines: they fill the
       # pipe's buffer while this shell lives, and end curl once it is gone.
       while IFS= read -r line <&3; do
-        heard=1
         case $line in
           granted) granted=1; break ;;
           'waiting 0') echo "control: waiting for $what" >&2 ;;
@@ -1111,12 +1110,13 @@ case $command in
             echo "control: that command started in this terminal; if it is no longer needed, stop it, and if it is gone, free the lock with: control unlock $name" >&2 ;;
           'held by '*) echo "control: $held$line" >&2 ;;
           '') ;;
-          *) printf '%s\n' "$line" >&2 ;;
+          *) refused=1; printf '%s\n' "$line" >&2 ;;
         esac
       done
       if [ -z "$granted" ]; then
-        # An app that does not answer holds up no run without a mutex.
-        [ -z "$heard$mutex$reserve" ] || exit 1
+        # An app that does not answer, or whose machine went away while
+        # this waited, holds up no run without a mutex.
+        [ -z "$refused$mutex$reserve" ] || exit 1
         echo "control: the app did not answer; running without waiting" >&2
       fi
     elif [ -n "$mutex$reserve" ]; then
@@ -4843,6 +4843,41 @@ mod tests {
             command = command.var(key, value);
         }
         command.output().unwrap()
+    }
+
+    /// A run that waits when the app goes away starts, unless it needs a
+    /// lock or the app ended its wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_run_starts_when_the_app_goes_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, home) = home();
+        install_helpers(&home);
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let path = format!("{}:{path}", bin.display());
+        let run = |said: &str, args: &[&str]| {
+            let curl = bin.join("curl");
+            std::fs::write(&curl, format!("#!/bin/sh\nprintf '{said}'\nexit 18\n")).unwrap();
+            std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = run_helper(
+                dir.path(),
+                CONTROL_PATH,
+                args,
+                &[
+                    ("PATH", &path),
+                    ("SCRIPTSCHNELL_TERM_SOCKET", "/gone"),
+                    ("SCRIPTSCHNELL_TERM_TOKEN", "t"),
+                ],
+            );
+            (out.status.code(), !out.stdout.is_empty())
+        };
+        let plain = ["run", "--", "echo", "ran"];
+        assert_eq!(run("waiting 1\\n", &plain), (Some(0), true));
+        assert_eq!(run("waiting 1\\nreleased\\n", &plain), (Some(1), false));
+        let locked = ["run", "--mutex", "m", "--", "echo", "ran"];
+        assert_eq!(run("waiting 1\\n", &locked), (Some(1), false));
     }
 
     #[test]

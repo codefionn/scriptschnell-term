@@ -62,7 +62,12 @@ pub(crate) enum RemotePhase {
     },
     /// The server has no sandbox service, or it failed: sandboxes there
     /// run as before, without a proxy.
-    Fallback { request: u64 },
+    Fallback {
+        request: u64,
+        /// The server could not be reached, so it is asked again once it
+        /// can be.
+        offline: bool,
+    },
 }
 
 /// The address of the scriptschnell-term server that runs `env` on its own
@@ -233,6 +238,10 @@ pub(crate) fn apply(policy: &mut SandboxPolicy, grant: &SandboxGrant, rules: &Sa
     (policy.files)
         .extend((grant.read_only_files.iter()).map(|(host, inside)| (path(host), path(inside))));
     (policy.synced).extend((grant.files.iter()).map(|(host, inside)| (path(host), path(inside))));
+    if policy.kind.redirects() {
+        (policy.redirects)
+            .extend((grant.redirects.iter()).map(|(host, inside)| (path(host), path(inside))));
+    }
 }
 
 /// Asks the server of `env` for a sandbox. `Ok(None)` when it has no
@@ -778,6 +787,7 @@ mod tests {
             project_folders: true,
             hidden_dirs: vec!["/home/u/.config/scriptschnell-term/remote".into()],
             hidden_files: vec!["/home/u/.netrc".into()],
+            redirects: vec![("/data/state".into(), "/home/u/.local/state".into())],
             scope: "k:1".into(),
         };
         let mut policy = SandboxPolicy::local(Vec::new(), &[], true);
@@ -797,6 +807,13 @@ mod tests {
         );
         assert!(policy.vars.contains(&("API_KEY".into(), "fake".into())));
         assert_eq!(policy.synced.len(), 1);
+        let state = ("/data/state".into(), "/home/u/.local/state".into());
+        let expected = if policy.kind.redirects() {
+            vec![state]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(policy.redirects, expected);
         assert_eq!(policy.hidden_dirs.len(), 1);
         assert_eq!(policy.hidden_files, [PathBuf::from("/home/u/.netrc")]);
         let known_hosts = PathBuf::from("/home/u/.ssh/known_hosts");

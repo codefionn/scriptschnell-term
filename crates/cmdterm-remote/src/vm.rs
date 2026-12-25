@@ -33,7 +33,7 @@ use crate::sys::UnixStream;
 use crate::transport::{FrameRead, FrameWrite, Plain};
 
 /// The `firecracker` section of `server.json`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirecrackerConfig {
     /// The firecracker executable.
@@ -110,7 +110,7 @@ fi
 exec "$@""#;
 
 /// One tap device a VM can use.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSlot {
     pub tap: String,

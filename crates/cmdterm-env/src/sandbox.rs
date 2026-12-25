@@ -66,6 +66,25 @@ use crate::seatbelt::Rules;
 const INNER_BUS: &str = "/tmp/.cmdterm-bus";
 use crate::{EnvCommand, Environment};
 
+/// Entries of the state directory that a sandbox does not show from the
+/// host, because their program must write them: ble.sh refuses to load when
+/// `blesh` is read-only.
+const OWN_STATE: [&str; 1] = ["blesh"];
+
+/// The entries of the state directory `state` that a sandbox with a state
+/// directory of its own there shows from the host, read-only: all but those
+/// that start empty and those that are, hold or lie in one of `mounted`,
+/// the paths the sandbox mounts, writes or hides.
+pub fn state_entries(state: &Path, mounted: &[PathBuf]) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(state).into_iter().flatten().flatten();
+    (entries.map(|entry| entry.path()))
+        .filter(|path| {
+            !(path.file_name()).is_some_and(|name| OWN_STATE.iter().any(|own| name == *own))
+                && !(mounted.iter()).any(|p| p.starts_with(path) || path.starts_with(p))
+        })
+        .collect()
+}
+
 /// How a sandbox is built on its host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

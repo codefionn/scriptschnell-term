@@ -841,8 +841,11 @@ fn start_forwards(paths: &Paths, options: &ExecOptions) {
             continue;
         };
         let (ready, listening) = mpsc::sync_channel(1);
-        let (vm, inside, local) = (options.spec.vm.clone(), inside.clone(), local.clone());
-        thread::spawn(move || crate::relay::forward(reader, writer, vm, inside, local, ready));
+        let (vm, session) = (options.spec.vm.clone(), options.spec.session.clone());
+        let (inside, local) = (inside.clone(), local.clone());
+        thread::spawn(move || {
+            crate::relay::forward(reader, writer, vm, session, inside, local, ready);
+        });
         waiting.push(listening);
     }
     let deadline = Instant::now() + crate::relay::READY_TIMEOUT;
@@ -1174,9 +1177,9 @@ fn session_connection(
             return Step::Fatal(error);
         }
     };
-    if heard && !attached {
+    if heard && !attached && received.is_none() {
         // A server from before sessions ran a plain channel, which ended
-        // with the connection.
+        // with the connection. One that attached before has sessions.
         return Step::Fatal(io::Error::new(io::ErrorKind::ConnectionAborted, problem));
     }
     Step::Lost(problem)

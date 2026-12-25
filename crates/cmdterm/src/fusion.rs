@@ -34,7 +34,7 @@ use schnellui::RedrawSignal;
 
 use crate::ext::Event;
 use crate::machines::Shared;
-use crate::state::FusedMachine;
+use crate::state::{FusedMachine, PanelSpec, Project};
 use crate::vcs::VcsKind;
 use crate::workspace::{Workspace, project_storage_id};
 
@@ -392,7 +392,9 @@ impl Workspace {
 
     /// Brings the sidebar in line with what the fused machines answered.
     /// A machine that did not answer keeps its projects. The shown project
-    /// stays until the user leaves it.
+    /// stays until the user leaves it, and one with terminals until they are
+    /// closed: their programs run on that machine, and forgetting the
+    /// project would end them.
     pub(crate) fn apply_fusion(&self) {
         let listings = self.borrow().fusion.found.get();
         self.apply_configs(&listings);
@@ -462,7 +464,7 @@ impl Workspace {
                         .projects
                         .iter()
                         .filter(|p| p.fused && p.env == env && Some(p.id) != active)
-                        .filter(|p| !wanted(&p.root))
+                        .filter(|p| !wanted(&p.root) && !has_sessions(p))
                         .map(|p| p.id),
                 );
             }
@@ -640,6 +642,23 @@ fn send_config(
     );
 }
 
+/// Whether terminals of `project` run in sessions on its machine.
+fn has_sessions(project: &Project) -> bool {
+    (project
+        .worktrees
+        .iter()
+        .flat_map(|worktree| &worktree.panels))
+    .any(|panel| {
+        matches!(
+            panel,
+            PanelSpec::Terminal {
+                session: Some(_),
+                ..
+            }
+        )
+    })
+}
+
 /// The VCS of a shared project, as `state.json` names it.
 fn vcs_kind(name: &str) -> Option<VcsKind> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
@@ -738,8 +757,25 @@ mod tests {
             .unwrap();
         assert_eq!(settings.remote.fused[0].hidden, [Path::new("/srv/lib")]);
 
-        // One the machine stopped listing goes, unless it is shown.
-        ws.borrow_mut().state.active_project = None;
+        // One the machine stopped listing goes, unless it is shown or has
+        // terminals there.
+        let run = |session: Option<String>| {
+            let mut inner = ws.borrow_mut();
+            inner.state.active_project = None;
+            let mut worktree = crate::state::WorktreeConfig::new("/srv/app".into());
+            if let PanelSpec::Terminal { session: name, .. } = &mut worktree.panels[0] {
+                *name = session;
+            }
+            inner.state.projects[0].worktrees = vec![worktree];
+        };
+        run(Some("5e55".into()));
+        answer(&ws, vec![shared("new", "/srv/new")]);
+        assert_eq!(
+            fused_roots(&ws),
+            [Path::new("/srv/app"), Path::new("/srv/new")]
+        );
+        run(None);
+        ws.fake_fusion(Vec::new());
         answer(&ws, vec![shared("new", "/srv/new")]);
         assert_eq!(fused_roots(&ws), [Path::new("/srv/new")]);
 

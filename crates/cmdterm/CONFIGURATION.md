@@ -255,7 +255,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   directory is replaced by one per project. So is the state directory itself
   (`$XDG_STATE_HOME`, `~/.local/state`), which programs such as ble.sh must be able to
   write; the host's entries in it show through read-only, except ble.sh's `blesh`,
-  which each project keeps its own of.
+  which each project keeps its own of. Sandboxes on a scriptschnell-term server get one
+  there too.
 - The repository's metadata stays writable, so git and hg work in a sandbox, but not
   the parts that make git and hg run commands or lead them to other metadata, since the
   app runs them on this machine for the sidebar and the explore panel: `.git/config`, `.git/config.worktree`,
@@ -856,7 +857,8 @@ below.
 
 A machine shares the repositories in its own `state.json`, the ones its scriptschnell-term
 sidebar lists, and only those on the machine itself. A project the machine stops
-listing leaves the sidebar, except the one shown right now. While the machine does not
+listing leaves the sidebar, except the one shown right now and those with open
+terminals, which leave once these are closed. While the machine does not
 answer, its projects stay. Turning the switch off takes them out of the sidebar and
 ends their terminals there.
 
@@ -1611,7 +1613,9 @@ connection, whether the host's `sshd` allows it (`AllowStreamLocalForwarding`). 
 that refuse get no forward, so ssh prints no warning and keeps sharing its connection. A
 terminal that opens while the check still runs (it waits up to two seconds) goes without
 the socket. A remote machine whose `scriptschnell-term-remote` is older than the relay runs the
-terminal without it.
+terminal without it. While this machine is not connected to a remote machine, the socket
+there refuses every request at once; it works again when the connection is back, also in
+sandboxes.
 
 The integrations on the Agents settings page install a client at
 `~/.local/share/cmdterm/control` (it needs `curl`). `control help` lists its commands;
@@ -1798,7 +1802,7 @@ room. When the command ends, the client reports its exit status and CPU time, th
 adds the wall time and, for terminals on this machine, the peak memory of the command's
 processes, which it reads every second from `/proc`, and records the run. A command
 that runs inside another `control run` waits for nothing but its mutex. When the app
-does not answer, a run without a mutex starts anyway. `--estimate-ram SIZE` and
+does not answer, or goes away while the run waits, a run without a mutex starts anyway. `--estimate-ram SIZE` and
 `--estimate-cpus N` give the estimate instead of the app; they limit nothing.
 
 `control run --mutex NAME -- COMMAND` also waits until lock `NAME` is free on that

@@ -16,6 +16,24 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Agents in sandboxes on a remote machine reach the app again after the connection
+  dropped and came back. Their status, messages, `control` commands and browser tools
+  stayed dead until the terminal was restarted. Both machines need this version.
+- Programs on a remote machine that print a lot no longer stop for up to half a minute
+  when the connection dies.
+- Terminals whose connection drops while they attach to a remote machine try again
+  instead of closing.
+- Changing the settings of a machine that serves from the app no longer ends what its
+  clients run there, unless the new settings forbid it.
+- Shared projects that their machine stops listing stay in the sidebar while they have
+  open terminals, instead of ending what runs in them.
+- Remote projects get the server's sandbox proxy for new terminals once the server can
+  be reached, also when the app started while it could not.
+- `control run` without a mutex starts its command when the app goes away while it waits,
+  instead of failing.
+- ble.sh and other programs that write to `$XDG_RUNTIME_DIR` or the state directory work
+  in sandboxes on a remote machine, which get their own of both as local ones do. The
+  server needs this version.
 - The Nix flake builds again. It failed in `aws-lc-sys`, which looked for a system
   AWS-LC that the package did not list as a dependency.
 - Sandboxed terminals of projects on a remote machine start again when the two machines
@@ -23,6 +41,11 @@ All notable changes to scriptschnell-term are in this file. The format is
   on another distribution. They exited at once with "bwrap: Can't mkdir parents for
   /nix/store/...", because the app mounted the proxy's certificates over its own
   machine's paths instead of the server's.
+
+### Security
+
+- Sandboxes on a remote machine no longer reach the sockets in the server's
+  `$XDG_RUNTIME_DIR`, such as its session bus and SSH and GPG agents.
 
 ## [0.1.7] - 2026-12-23
 

@@ -23,6 +23,9 @@
 //! `Content-Length`, can. The limit is far above what the control socket
 //! answers, so only a reader that stopped reading reaches it.
 //!
+//! A relay that names a session stays with it while no client is connected
+//! ([`kept`]).
+//!
 //! A side that receives something that is not relay frames ends the
 //! channel: the server with [`Msg::Exit`], the client with [`Msg::Close`].
 //!
@@ -42,6 +45,8 @@ use crate::exec::{Channel, Outbox};
 use crate::proto::{Msg, OpenSpec};
 use crate::sys::{UnixListener, UnixStream};
 use crate::transport::{FrameRead, FrameWrite};
+
+pub(crate) mod kept;
 
 /// The program name `exec` opens a relay channel with.
 pub const PROGRAM: &str = "cmdterm-remote:relay";
@@ -307,11 +312,12 @@ impl Channel for RelayChannel {
 /// The client end: carries connections to `inside` on the remote machine
 /// to the Unix socket `local` here. Sends `Open` on `writer`, reports on
 /// `ready` once the server listens or failed, then relays until the
-/// connection ends.
+/// connection ends. The relay stays with `session`, unless that is empty.
 pub fn forward(
     mut reader: impl FrameRead + 'static,
     writer: impl FrameWrite + 'static,
     vm: String,
+    session: String,
     inside: String,
     local: PathBuf,
     ready: SyncSender<bool>,
@@ -327,6 +333,7 @@ pub fn forward(
     };
     let spec = OpenSpec {
         vm,
+        session,
         program: PROGRAM.into(),
         args: vec![inside],
         ..OpenSpec::default()

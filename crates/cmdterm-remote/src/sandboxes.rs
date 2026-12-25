@@ -232,6 +232,12 @@ pub struct SandboxGrant {
     /// Files the sandbox must not see, from the request's hidden paths.
     #[serde(default)]
     pub hidden_files: Vec<String>,
+    /// Directories of the project's own on this server that the sandbox
+    /// sees, and may write, in place of the server's, as (directory here,
+    /// path in the sandbox), for [`cmdterm_env::SandboxPolicy::redirects`]:
+    /// the state directory.
+    #[serde(default)]
+    pub redirects: Vec<(String, String)>,
     /// The scope of the proxy's questions.
     pub scope: String,
 }
@@ -663,6 +669,10 @@ pub struct Sandboxes {
     hidden: Vec<PathBuf>,
     /// This server's home directory, where agents keep their files.
     home: Option<PathBuf>,
+    /// This server's `XDG_RUNTIME_DIR`, with the sockets of its session.
+    runtime: Option<PathBuf>,
+    /// This server's `XDG_STATE_HOME` or its default.
+    state: Option<PathBuf>,
     /// The bridge's command line, when not this process's own.
     bridge: Option<Vec<String>>,
     projects: Arc<Mutex<HashMap<String, Arc<ProjectProxy>>>>,
@@ -689,13 +699,21 @@ impl Sandboxes {
             Ok(vault) => (Some(Arc::new(vault)), None),
             Err(error) => (None, Some(error)),
         };
+        let absolute = |name: &str| {
+            (std::env::var_os(name).map(PathBuf::from)).filter(|path| path.is_absolute())
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let state = absolute("XDG_STATE_HOME")
+            .or_else(|| home.as_ref().map(|home| home.join(".local/state")));
         Arc::new(Self {
             vault,
             vault_error,
             dir,
             data,
             hidden,
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home,
+            runtime: absolute("XDG_RUNTIME_DIR"),
+            state,
             bridge: None,
             projects: Arc::default(),
             hubs: Mutex::default(),
@@ -921,7 +939,11 @@ impl Sandboxes {
             .filter(|dir| dir.exists())
             .cloned()
             .collect();
-        let hidden = in_home(&request.home_hidden);
+        let mut hidden = in_home(&request.home_hidden);
+        // The sockets of the server's session, such as its keyring's and
+        // agents'. The sandbox gets an empty directory it may write, as
+        // sandboxes on the app's machine do.
+        hidden.extend(self.runtime.clone().filter(|dir| dir.is_dir()));
         // A writable path never uncovers a hidden one or this server's own
         // directories, which hold its keys and the vault.
         let covered = |path: &Path| {
@@ -940,6 +962,18 @@ impl Sandboxes {
         let mut read_only = in_home(&request.home_read_only);
         read_only.extend(project_readable.iter().cloned());
         let read_only_files = self.stand_ins(owner, &hash, &request.files, &hidden);
+        let mounted: Vec<PathBuf> = (writable.iter().chain(&own).chain(&hidden))
+            .cloned()
+            .collect();
+        let mut readable = project_readable;
+        let mut redirects = Vec::new();
+        if let Some((state_dir, state)) = self.own_state(owner, &hash, &mounted) {
+            readable.extend(cmdterm_env::state_entries(&state, &mounted));
+            redirects.push((
+                state_dir.to_string_lossy().into_owned(),
+                state.to_string_lossy().into_owned(),
+            ));
+        }
         let (hidden_dirs, hidden_files): (Vec<PathBuf>, Vec<PathBuf>) =
             (own.into_iter().chain(hidden)).partition(|path| path.is_dir());
         Ok(SandboxGrant {
@@ -950,12 +984,36 @@ impl Sandboxes {
             read_only_files,
             writable: strings(writable),
             read_only: strings(read_only),
-            readable: strings(project_readable),
+            readable: strings(readable),
             project_folders: true,
             hidden_dirs: strings(hidden_dirs),
             hidden_files: strings(hidden_files),
+            redirects,
             scope,
         })
+    }
+
+    /// The state directory the project's sandboxes write in place of this
+    /// server's, and the server's. Some programs do not start without one
+    /// they can write, such as ble.sh. `None` where the sandbox may write
+    /// the server's, does not see it, or cannot get another: `mounted` are
+    /// the paths it writes or that are hidden from it.
+    fn own_state(
+        &self,
+        owner: &str,
+        hash: &str,
+        mounted: &[PathBuf],
+    ) -> Option<(PathBuf, PathBuf)> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let state = std::fs::canonicalize(self.state.as_ref()?).ok()?;
+        if !state.is_dir() || mounted.iter().any(|path| state.starts_with(path)) {
+            return None;
+        }
+        let own = self.data.join(owner).join(hash).join("state");
+        crate::create_private_dir(&own).ok()?;
+        Some((own, state))
     }
 
     /// The project folders of `list` that apply here, by their real paths:
@@ -1528,6 +1586,8 @@ mod tests {
             data: dir.join("data"),
             hidden: vec![dir.join("keys")],
             home: Some(dir.join("home")),
+            runtime: Some(dir.join("runtime")),
+            state: Some(dir.join("home/.local/state")),
             bridge: Some(vec!["/bin/true".into()]),
             projects: Arc::default(),
             hubs: Mutex::default(),
@@ -1582,6 +1642,50 @@ mod tests {
         let readable = [real("home/.ssh/known_hosts"), real("home/src")];
         assert_eq!(grant.readable, readable);
         assert_eq!(grant.read_only, readable);
+    }
+
+    /// As on the app's own machine, programs in a sandbox get an empty
+    /// runtime directory and a state directory they can write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxes_get_a_runtime_and_a_state_directory_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes = sandboxes(dir.path());
+        for made in [
+            "runtime",
+            "home/.local/state/mise",
+            "home/.local/state/blesh",
+        ] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        let request = SandboxRequest {
+            project: "/srv/p".into(),
+            ..SandboxRequest::default()
+        };
+        let grant = sandboxes.prepare("o", &request).unwrap();
+        let absolute = |p: &str| dir.path().join(p).to_string_lossy().into_owned();
+        assert!(grant.hidden_dirs.contains(&absolute("runtime")));
+        let state = std::fs::canonicalize(dir.path().join("home/.local/state")).unwrap();
+        let mise = state.join("mise").to_string_lossy().into_owned();
+        assert_eq!(grant.readable, [mise]);
+        let [(own, inside)] = grant.redirects.as_slice() else {
+            panic!("{:?}", grant.redirects);
+        };
+        assert_eq!(Path::new(inside), state);
+        assert!(own.starts_with(&absolute("data/o")) && Path::new(own).is_dir());
+
+        // One the sandbox may write stays the server's.
+        let request = SandboxRequest {
+            home_writable: vec![".local/state".into()],
+            ..request
+        };
+        assert!(
+            sandboxes
+                .prepare("o", &request)
+                .unwrap()
+                .redirects
+                .is_empty()
+        );
     }
 
     fn claude() -> LoginRule {

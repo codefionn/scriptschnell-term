@@ -931,8 +931,16 @@ impl Workspace {
     /// Returns the bound address and the host key fingerprint.
     pub fn serve(&self, address: &str) -> std::io::Result<(SocketAddr, String)> {
         self.stop_serving();
+        let server = Server::new(self.remote_paths())?;
+        self.start_server(server, address)
+    }
+
+    fn start_server(
+        &self,
+        server: Arc<Server>,
+        address: &str,
+    ) -> std::io::Result<(SocketAddr, String)> {
         let paths = self.remote_paths();
-        let server = Server::new(paths.clone())?;
         // The app serves a desktop: one person, whose paired devices see
         // and add its projects.
         server.set_personal(true);
@@ -1005,12 +1013,21 @@ impl Workspace {
         self.refresh_machines();
     }
 
-    /// Serves again with a changed `server.json`, if serving.
+    /// Serves again with a changed `server.json`, if serving. What clients
+    /// run here goes on, and they connect again by themselves.
     fn reload_server(&self) {
-        let address = self.borrow().serving.as_ref().map(|s| s.address.clone());
-        if let Some(address) = address
-            && let Err(error) = self.serve(&address)
-        {
+        let Some((old, address)) = (self.borrow().serving.as_ref())
+            .map(|serving| (serving.server.clone(), serving.address.clone()))
+        else {
+            return;
+        };
+        let served = Server::succeeding(&old).and_then(|next| {
+            old.hand_over(&next);
+            self.borrow_mut().serving = None;
+            self.start_server(next.clone(), &address)
+                .inspect_err(|_| next.stop())
+        });
+        if let Err(error) = served {
             self.toast_failed((self.tr().serve_failed)(&error.to_string()));
         }
     }

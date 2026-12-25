@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use crate::exec::{Channel, OUTBOX_DEPTH, Outbox};
 use crate::proto::{Msg, OpenSpec};
+use crate::relay::kept::Relays;
 
 /// The program of a channel that ends the session it names instead of
 /// running anything. It exits with 0 when the session ran, else 1.
@@ -64,6 +65,9 @@ const BUFFER: usize = 1 << 20;
 /// Output an attached client may lag behind before the program waits for
 /// it, so a slow connection still pushes back on the program.
 const HIGH_WATER: u64 = 256 * 1024;
+/// How long the program waits for such a client while it takes nothing.
+/// Then the program goes on, and the client misses what the buffer drops.
+const STALLED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// Largest data message sent to a client.
 const CHUNK: usize = 32 * 1024;
 /// How long output waits for a client that does not show the terminal.
@@ -94,7 +98,9 @@ pub struct Sessions {
     /// channel 0, with the run id of the open that started them.
     ended: Mutex<VecDeque<(Key, Msg, Option<u64>)>>,
     /// Detached sessions end after this long. `None` keeps them.
-    detached_limit: Option<Duration>,
+    detached_limit: Mutex<Option<Duration>>,
+    /// The sessions' forwarded sockets, which wait for a client with them.
+    relays: Relays,
 }
 
 impl Sessions {
@@ -106,21 +112,50 @@ impl Sessions {
             starting: Mutex::default(),
             started: Condvar::new(),
             ended: Mutex::default(),
-            detached_limit,
+            detached_limit: Mutex::new(detached_limit),
+            relays: Relays::default(),
         });
-        if detached_limit.is_some() {
-            let weak = Arc::downgrade(&sessions);
-            thread::spawn(move || {
-                loop {
-                    thread::sleep(REAP_EVERY);
-                    let Some(sessions) = weak.upgrade() else {
-                        return;
-                    };
-                    sessions.reap();
-                }
-            });
-        }
+        let weak = Arc::downgrade(&sessions);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(REAP_EVERY);
+                let Some(sessions) = weak.upgrade() else {
+                    return;
+                };
+                sessions.reap();
+            }
+        });
         sessions
+    }
+
+    /// Changes how long detached sessions live, see [`Self::new`].
+    pub fn set_detached_limit(&self, limit: Option<Duration>) {
+        *self.detached_limit.lock().unwrap() = limit;
+    }
+
+    pub(crate) fn relays(&self) -> &Relays {
+        &self.relays
+    }
+
+    /// Opens relay channel `id` of `owner` for `spec`, which names the
+    /// session it stays with ([`crate::relay::kept`]). `start` is as in
+    /// [`Self::open`], and the caller checks the same.
+    pub(crate) fn open_relay(
+        self: &Arc<Self>,
+        owner: &str,
+        id: u32,
+        spec: &OpenSpec,
+        out: Outbox,
+        start: impl FnOnce(&OpenSpec, Outbox) -> Result<Box<dyn Channel>, String>,
+    ) -> Result<Box<dyn Channel>, String> {
+        crate::relay::kept::open(self, owner, id, spec, out, start)
+    }
+
+    /// Whether the program of `owner`'s session `name` runs.
+    pub(crate) fn runs(&self, owner: &str, name: &str) -> bool {
+        let key = (owner.to_owned(), name.to_owned());
+        let session = self.map.lock().unwrap().get(&key).cloned();
+        session.is_some_and(|session| session.state().exit.is_none())
     }
 
     /// Opens channel `id` of `owner` for `spec`, which names a session.
@@ -301,6 +336,7 @@ impl Sessions {
         match session {
             Some(session) => {
                 session.stop();
+                self.relays.end(&key.0, &key.1);
                 self.remember_exit(&session);
                 true
             }
@@ -333,7 +369,7 @@ impl Sessions {
 
     /// Ends sessions detached for longer than the limit.
     fn reap(&self) {
-        let Some(limit) = self.detached_limit else {
+        let Some(limit) = *self.detached_limit.lock().unwrap() else {
             return;
         };
         let expired: Vec<Key> = {
@@ -358,6 +394,19 @@ impl Sessions {
         let sessions: Vec<_> = self.map.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in sessions {
             session.stop();
+        }
+        self.relays.end_all();
+    }
+
+    /// Ends the sessions `ends` picks by owner and VM, which is empty for
+    /// those on the host.
+    pub(crate) fn end_where(&self, ends: impl Fn(&str, &str) -> bool) {
+        let keys: Vec<Key> = (self.map.lock().unwrap().iter())
+            .filter(|((owner, _), session)| ends(owner, &session.vm))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.end(&key);
         }
     }
 
@@ -425,6 +474,9 @@ struct Client {
     sent: u64,
     /// It does not show the output right now ([`Msg::Batch`]).
     batch: bool,
+    /// It took nothing for [`STALLED`], so the program does not wait for
+    /// it until it takes output again.
+    stalled: bool,
 }
 
 impl Session {
@@ -459,6 +511,7 @@ impl Session {
             out: out.clone(),
             sent: from,
             batch: false,
+            stalled: false,
         });
         state.detached_at = None;
         let resize = match spec.pty {
@@ -475,10 +528,7 @@ impl Session {
         // here, and must not hold up the session's program or the other
         // sessions. Only this attach's forwarder sends on the channel, and
         // it starts below.
-        if !prefix.is_empty() {
-            let _ = out.send(Msg::Data(id, prefix));
-        }
-        let _ = out.send(Msg::Attached(id, from, true));
+        announce(&out, id, from, prefix);
         if let Some(((cols, rows), same)) = resize {
             let mut channel = self.channel.lock().unwrap();
             // The same size again would not reach the program, so step
@@ -524,8 +574,23 @@ impl Session {
                     return;
                 };
                 // Output that wrapped out of the buffer while the client
-                // lagged without the program waiting is gone.
-                client.sent = client.sent.max(start);
+                // lagged without the program waiting is gone. The client
+                // starts over with what is left, as after a gap in
+                // [`Self::attach`].
+                if client.sent < start {
+                    client.sent = start;
+                    client.stalled = false;
+                    let (id, out) = (client.id, client.out.clone());
+                    let mut prefix = b"\x1bc".to_vec();
+                    state.modes.restore(&mut prefix);
+                    drop(state);
+                    if !announce(&out, id, start, prefix) {
+                        self.detach(generation);
+                        return;
+                    }
+                    state = self.state();
+                    continue;
+                }
                 let (id, sent, batch) = (client.id, client.sent, client.batch);
                 let held = (end - sent) as usize;
                 if held > 0 && batch && !exited && held < BATCH_BYTES {
@@ -546,6 +611,8 @@ impl Session {
                     let chunk = state.output.copy(sent, limit);
                     let client = state.client.as_mut().expect("checked above");
                     client.sent += chunk.len() as u64;
+                    // The last chunk went out, so it reads.
+                    client.stalled = false;
                     break (id, client.out.clone(), chunk);
                 }
                 let out = client.out.clone();
@@ -587,15 +654,33 @@ impl Session {
                 Msg::Data(_, data) | Msg::Stderr(_, data) => {
                     let mut state = self.state();
                     // An attached client that lags far behind makes the
-                    // program wait, as a plain channel would. A detached
-                    // session only keeps the newest output.
+                    // program wait, as a plain channel would, but not one
+                    // that takes nothing at all: its machine may be gone,
+                    // which the connection notices half a minute later. A
+                    // detached session only keeps the newest output.
+                    let mut seen = None;
                     while let Some(client) = &state.client
+                        && !client.stalled
                         && state.output.end() - client.sent > HIGH_WATER
                     {
+                        let at = (state.generation, client.sent);
+                        let since = match seen {
+                            Some((last, since)) if last == at => since,
+                            _ => Instant::now(),
+                        };
+                        seen = Some((at, since));
+                        let left = STALLED.saturating_sub(since.elapsed());
+                        if left.is_zero() {
+                            if let Some(client) = state.client.as_mut() {
+                                client.stalled = true;
+                            }
+                            break;
+                        }
                         state = self
                             .changed
-                            .wait(state)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            .wait_timeout(state, left)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0;
                     }
                     state.modes.scan(&data);
                     state.output.push(&data);
@@ -613,6 +698,13 @@ impl Session {
                 _ => {}
             }
         }
+        // The relays go before the exit shows: from then on a new session
+        // may have the name and relays of its own. [`Sessions::end`] ended
+        // those of a session it stopped.
+        let stopped = self.state().exit.is_some();
+        if !stopped && let Some(sessions) = self.sessions.upgrade() {
+            sessions.relays.end(&self.key.0, &self.key.1);
+        }
         self.state().exit.get_or_insert(exit);
         self.changed.notify_all();
     }
@@ -629,6 +721,25 @@ impl Session {
         self.changed.notify_all();
         self.channel.lock().unwrap().kill();
     }
+}
+
+/// Tells client `id` that output from offset `from` follows, after
+/// `prefix`, which is not part of it. False when the client is gone.
+fn announce(out: &Outbox, id: u32, from: u64, prefix: Vec<u8>) -> bool {
+    // The client counts the prefix, so the offset starts before it. Said
+    // after the prefix, a connection that drops in between would look like
+    // one to a server without sessions, and the client would give up.
+    let before = from.checked_sub(prefix.len() as u64);
+    let attached = Msg::Attached(id, before.unwrap_or(from), true);
+    if prefix.is_empty() {
+        return out.send(attached).is_ok();
+    }
+    let prefix = Msg::Data(id, prefix);
+    let (first, second) = match before {
+        Some(_) => (attached, prefix),
+        None => (prefix, attached),
+    };
+    out.send(first).is_ok() && out.send(second).is_ok()
 }
 
 /// A connection's view of a session. Closing it detaches.
@@ -1237,5 +1348,40 @@ mod tests {
         let mut prefix = Vec::new();
         modes.restore(&mut prefix);
         assert!(prefix.is_empty());
+    }
+
+    /// A client that takes nothing, as when its machine lost power, does
+    /// not hold up the program until the connection notices. When it reads
+    /// again it starts over with what is left.
+    #[test]
+    fn a_client_that_takes_nothing_does_not_stop_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let sessions = Sessions::new(None);
+        let script = format!(
+            "head -c 6000000 /dev/zero | tr '\\0' 'x' | fold -w 79; echo; touch '{}'; echo finished; read l",
+            done.display()
+        );
+        let (mut client, rx) = open(&sessions, 1, &shell_spec("s1", &script));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done.exists() {
+            assert!(Instant::now() < deadline, "the program waits");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (mut offsets, mut last) = (Vec::new(), Vec::new());
+        while !String::from_utf8_lossy(&last).contains("finished") {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Msg::Attached(_, from, _) => {
+                    offsets.push(from);
+                    last.clear();
+                }
+                Msg::Data(_, data) => last.extend(data),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(offsets.len(), 2, "{offsets:?}");
+        assert!(offsets[1] > offsets[0]);
+        assert!(last.starts_with(b"\x1bc"));
+        client.input(b"x\r".to_vec());
     }
 }

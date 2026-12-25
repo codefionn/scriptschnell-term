@@ -172,6 +172,11 @@ impl Backend for LocalBackend {
                 self.start(0, spec, out)
             });
         }
+        if !spec.shell && !spec.session.is_empty() && spec.program == crate::relay::PROGRAM {
+            return (self.sessions).open_relay(LOCAL_OWNER, id, spec, out, |spec, out| {
+                self.start(0, spec, out)
+            });
+        }
         self.start(id, spec, out)
     }
 }

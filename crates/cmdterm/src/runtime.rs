@@ -146,7 +146,7 @@ pub struct Runtimes {
     synced_blocklists: Cell<u64>,
     /// Sandboxes of remote projects whose server keeps their secrets, by
     /// project id, see `remote_sandbox.rs`.
-    remote: HashMap<u64, crate::remote_sandbox::RemotePhase>,
+    pub(crate) remote: HashMap<u64, crate::remote_sandbox::RemotePhase>,
     /// The relays of those servers' questions.
     relays: crate::remote_sandbox::Relays,
 }
@@ -728,15 +728,9 @@ pub fn agent_tmp_dir(app: &cmdterm_env::AppDirs, project: &Project) -> Option<Pa
     cmdterm_env::canonicalize(&dir).ok()
 }
 
-/// Entries of the state directory that a sandbox does not show from the
-/// host, because their program must write them: ble.sh refuses to load when
-/// `blesh` is read-only.
-const OWN_STATE: [&str; 1] = ["blesh"];
-
 /// Puts `own` in place of the state directory `state` and shows the
-/// host's entries of `state` through it read-only, except those in
-/// [`OWN_STATE`] and those the policy already mounts, writes or hides,
-/// or that hold such a path.
+/// host's entries of `state` through it read-only, as
+/// [`cmdterm_env::state_entries`] picks them.
 fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf, own: PathBuf) {
     if std::fs::create_dir_all(&own).is_err() {
         return;
@@ -746,15 +740,7 @@ fn own_state_dir(policy: &mut SandboxPolicy, hidden: &[PathBuf], state: PathBuf,
         .chain(policy.redirects.iter().map(|(_, inside)| inside))
         .cloned()
         .collect();
-    let entries = std::fs::read_dir(&state).into_iter().flatten().flatten();
-    for path in entries.map(|entry| entry.path()) {
-        let own_state =
-            (path.file_name()).is_some_and(|name| OWN_STATE.iter().any(|own| name == *own));
-        let covered = (mounted.iter()).any(|p| p.starts_with(&path) || path.starts_with(p));
-        if !own_state && !covered {
-            policy.readable.push(path);
-        }
-    }
+    (policy.readable).extend(cmdterm_env::state_entries(&state, &mounted));
     policy.redirects.push((own, state));
 }
 
@@ -1100,7 +1086,7 @@ pub fn sandbox_env(
         // `$XDG_STATE_HOME` itself before it makes `blesh` there. The
         // host's entries show through read-only, such as mise's list of
         // trusted configurations, except those the sandbox mounts or hides
-        // anyway and those in [`OWN_STATE`], which start empty.
+        // anyway and ble.sh's, which starts empty.
         if let Some(state) = xdg_home("XDG_STATE_HOME", ".local/state")
             .filter(|_| policy.kind.redirects())
             .and_then(|dir| cmdterm_env::canonicalize(dir).ok())
@@ -1947,7 +1933,7 @@ impl Inner {
                 let grant = grant.clone();
                 return Some(TermEnv::Ready(self.with_grant(&project, path, &grant)));
             }
-            Some(RemotePhase::Fallback { request }) if *request == fingerprint => return None,
+            Some(RemotePhase::Fallback { request, .. }) if *request == fingerprint => return None,
             Some(RemotePhase::Preparing {
                 log,
                 waiting,
@@ -1991,6 +1977,28 @@ impl Inner {
             wake_up(&wake);
         });
         Some(TermEnv::Waiting(log))
+    }
+
+    /// Asks the server of project `id` for its sandbox again when it could
+    /// not be reached before, as when the app started without a network.
+    /// Terminals that run keep what they have; later ones get the proxy,
+    /// and the server's questions and signatures come here.
+    fn ask_offline_server(&mut self, id: u64) {
+        use crate::remote_sandbox::RemotePhase;
+        if !matches!(
+            self.runtimes.remote.get(&id),
+            Some(RemotePhase::Fallback { offline: true, .. })
+        ) {
+            return;
+        }
+        let Some(root) = self.state.project(id).map(|project| project.root.clone()) else {
+            return;
+        };
+        self.runtimes.remote.remove(&id);
+        let _ = self.remote_sandbox(id, &root, true);
+        if let Some(RemotePhase::Preparing { waiting, .. }) = self.runtimes.remote.get_mut(&id) {
+            waiting.clear();
+        }
     }
 
     /// Gives this machine's proxy and the proxies of remote projects'
@@ -2489,6 +2497,7 @@ impl Workspace {
                 Ok(None) => (
                     RemotePhase::Fallback {
                         request: fingerprint,
+                        offline: false,
                     },
                     None,
                 ),
@@ -2505,6 +2514,7 @@ impl Workspace {
                     (
                         RemotePhase::Fallback {
                             request: fingerprint,
+                            offline,
                         },
                         (!offline).then(|| (tr.remote_sandbox_failed)(&server, &error)),
                     )
@@ -2532,6 +2542,7 @@ impl Workspace {
     pub(crate) fn announce_waiting(&self, id: u64) {
         let later = {
             let mut inner = self.borrow_mut();
+            inner.ask_offline_server(id);
             let preparing = matches!(
                 inner.runtimes.remote.get(&id),
                 Some(crate::remote_sandbox::RemotePhase::Preparing { .. })

@@ -517,6 +517,95 @@ fn sessions_survive_lost_connections_and_clients() {
     assert_eq!(again.status.code(), Some(1));
 }
 
+/// A session's forwarded socket stays the same file across a lost
+/// connection, since a sandbox has that one bound, and reaches the client's
+/// socket again. A server that takes over for a changed `server.json` goes
+/// on with both.
+#[test]
+fn a_sessions_forward_and_program_go_on_when_the_connection_or_server_changes() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::Stdio;
+    let mut s = setup(ServerConfig::default(), "");
+    let net = Cuttable::new(&s.address);
+    keys::trust_host(&s.client.known_hosts(), &net.address, s.server.public_key()).unwrap();
+    let (local, inside) = (s.root.join("local.sock"), s.root.join("inside.sock"));
+    let listener = UnixListener::bind(&local).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = stream.unwrap().write_all(b"hello");
+        }
+    });
+    let mut client = Reaped(
+        Command::new(BIN)
+            .arg("--config-dir")
+            .arg(&s.client.config_dir)
+            .args(["exec", "--direct", "--target", &net.address])
+            .args(["--pty", "--session", "fwd", "--forward"])
+            .arg(format!("{}={}", inside.display(), local.display()))
+            .args(["--", "sh", "-c"])
+            .arg("stty -echo; while read l; do echo got-$l; done")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = client.0.stdin.take().unwrap();
+    let out = Collected::new(client.0.stdout.take().unwrap());
+    let err = Collected::new(client.0.stderr.take().unwrap());
+    let answers = || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut reply = String::new();
+            let mut stream = UnixStream::connect(&inside).unwrap();
+            // Ends at once while no client is there.
+            let _ = stream.read_to_string(&mut reply);
+            if reply == "hello" {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the forward stayed dead");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    stdin.write_all(b"one\n").unwrap();
+    out.wait_for("got-one");
+    answers();
+    let inode = std::fs::metadata(&inside).unwrap().ino();
+
+    net.cut();
+    err.wait_for("reconnecting");
+    answers();
+    stdin.write_all(b"two\n").unwrap();
+    out.wait_for("got-two");
+
+    let paths = Paths::new(Some(s.root.join("server")));
+    ServerConfig::edit(&paths, |map| {
+        map.insert("share_projects".into(), false.into());
+    })
+    .unwrap();
+    let next = Server::succeeding(&s.server).unwrap();
+    s.server.hand_over(&next);
+    next.spawn(&s.address).unwrap();
+    s.server = next;
+    answers();
+    stdin.write_all(b"three\n").unwrap();
+    out.wait_for("got-three");
+    assert_eq!(out.text().matches("got-one").count(), 1, "{}", out.text());
+    assert_eq!(std::fs::metadata(&inside).unwrap().ino(), inode);
+
+    // One that no longer offers the host ends what runs there.
+    ServerConfig::edit(&paths, |map| {
+        map.insert("offer_host".into(), false.into());
+    })
+    .unwrap();
+    let next = Server::succeeding(&s.server).unwrap();
+    s.server.hand_over(&next);
+    s.server = next;
+    assert!(!inside.exists());
+}
+
 /// A key that may no longer use the host cannot attach to the host session
 /// it started before, but can still end it.
 #[test]

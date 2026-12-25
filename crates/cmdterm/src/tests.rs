@@ -1796,6 +1796,38 @@ fn closing_a_tab_with_a_running_program_asks_first() {
     assert!(panel_ids(&ws).is_empty());
 }
 
+/// An app that starts without a network has no sandbox grant from the
+/// server, so it asks again once a poll gets through. A server without the
+/// service is not asked again.
+#[test]
+fn a_server_that_was_offline_is_asked_for_its_sandbox_again() {
+    use crate::remote_sandbox::RemotePhase;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    let id = ws.borrow_mut().state.add_project(
+        "p".into(),
+        cmdterm_env::Environment::Remote(cmdterm_env::RemoteTarget::new("127.0.0.1:1")),
+        "/srv/p".into(),
+        crate::vcs::VcsKind::Git,
+        None,
+    );
+    for offline in [false, true] {
+        let phase = RemotePhase::Fallback {
+            request: 1,
+            offline,
+        };
+        ws.borrow_mut().runtimes.remote.insert(id, phase);
+        ws.announce_waiting(id);
+        let inner = ws.borrow();
+        let asked = match inner.runtimes.remote.get(&id) {
+            // No terminal starts again for it.
+            Some(RemotePhase::Preparing { waiting, .. }) => waiting.is_empty(),
+            _ => false,
+        };
+        assert_eq!(asked, offline);
+    }
+}
+
 /// The program a shell runs is found by its process group, also in a
 /// sandbox, where the shell has a group of its own.
 #[cfg(target_os = "linux")]

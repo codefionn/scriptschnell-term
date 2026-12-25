@@ -7,6 +7,7 @@
 //! takes effect without a restart. A server also dials the web servers in
 //! `links.json` ([`crate::link`]) and serves them over that connection.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -217,6 +218,10 @@ pub struct Server {
     stopping: AtomicBool,
     /// Set once the accept loop has closed its listener.
     closed: AtomicBool,
+    /// The sockets of the clients logged in now, by a number of their own.
+    /// `None` once another server took over ([`Server::hand_over`]), which
+    /// the clients then connect to.
+    clients: Mutex<Option<HashMap<usize, TcpStream>>>,
     /// The sockets of the links to web servers that are connected now, so
     /// [`Server::stop`] can end them.
     links: Mutex<Vec<TcpStream>>,
@@ -241,10 +246,68 @@ impl Server {
         Ok(Self::with_config(paths, identity, config))
     }
 
+    /// A server for the `server.json` there is now, which goes on with the
+    /// sessions, sandboxes and VMs of `old`. Call [`Self::hand_over`] on
+    /// `old` before this one serves.
+    pub fn succeeding(old: &Self) -> io::Result<Arc<Self>> {
+        let paths = old.paths.clone();
+        let identity = paths.load_identity()?;
+        let config = ServerConfig::load(&paths)?;
+        Ok(Self::build(paths, identity, config, Some(old)))
+    }
+
     pub fn with_config(paths: Paths, identity: Identity, config: ServerConfig) -> Arc<Self> {
-        let vms = config.firecracker.clone().map(VmManager::new);
-        let sessions = Sessions::new(config.detached_limit());
-        let vault = crate::vault::Vault::open(&paths, config.vault.remote.as_deref())
+        Self::build(paths, identity, config, None)
+    }
+
+    fn build(
+        paths: Paths,
+        identity: Identity,
+        config: ServerConfig,
+        old: Option<&Self>,
+    ) -> Arc<Self> {
+        // Another vault needs new proxies, which the sandboxes that run
+        // would not reach, so then everything starts over.
+        let old = old.filter(|old| old.config.vault == config.vault);
+        let vms = match old {
+            Some(old) if old.config.firecracker == config.firecracker => old.vms.clone(),
+            _ => config.firecracker.clone().map(VmManager::new),
+        };
+        let (sessions, sandboxes) = match old {
+            Some(old) => {
+                old.sessions.set_detached_limit(config.detached_limit());
+                (old.sessions.clone(), old.sandboxes.clone())
+            }
+            None => (
+                Sessions::new(config.detached_limit()),
+                Self::new_sandboxes(&paths, &config),
+            ),
+        };
+        sandboxes.set_sign_wait(config.sign_wait());
+        let mut enroll = crate::enroll::Context::new(paths.clone(), identity.public().clone());
+        enroll.login = config.login.clone();
+        Arc::new(Self {
+            identity,
+            paths,
+            config,
+            vms,
+            sessions,
+            connections: AtomicUsize::new(0),
+            bound: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            clients: Mutex::new(Some(HashMap::new())),
+            links: Mutex::default(),
+            linked: Mutex::default(),
+            attempts: crate::rate::Attempts::new(),
+            sandboxes,
+            enroll: Mutex::new(enroll),
+            project_host: Mutex::new(None),
+        })
+    }
+
+    fn new_sandboxes(paths: &Paths, config: &ServerConfig) -> Arc<crate::sandboxes::Sandboxes> {
+        let vault = crate::vault::Vault::open(paths, config.vault.remote.as_deref())
             .map_err(|error| error.to_string());
         if let Err(error) = &vault {
             eprintln!("the vault did not open, so sandboxes get no proxy here: {error}");
@@ -264,32 +327,7 @@ impl Server {
             paths.dir.clone(),
             paths.data.clone(),
         ];
-        let sandboxes = crate::sandboxes::Sandboxes::new(
-            vault,
-            sandbox_dir,
-            paths.data.join("sandboxes"),
-            hidden,
-        );
-        sandboxes.set_sign_wait(config.sign_wait());
-        let mut enroll = crate::enroll::Context::new(paths.clone(), identity.public().clone());
-        enroll.login = config.login.clone();
-        Arc::new(Self {
-            identity,
-            paths,
-            config,
-            vms,
-            sessions,
-            connections: AtomicUsize::new(0),
-            bound: Mutex::new(None),
-            stopping: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            links: Mutex::default(),
-            linked: Mutex::default(),
-            attempts: crate::rate::Attempts::new(),
-            sandboxes,
-            enroll: Mutex::new(enroll),
-            project_host: Mutex::new(None),
-        })
+        crate::sandboxes::Sandboxes::new(vault, sandbox_dir, paths.data.join("sandboxes"), hidden)
     }
 
     /// Marks this server as a desktop that serves from the app: it belongs
@@ -599,7 +637,19 @@ impl Server {
             account,
             enroll,
         };
-        mux::serve_closing(session.reader, session.writer, &backend, closer(&control)?)
+        static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+        let number = CLIENTS.fetch_add(1, Ordering::Relaxed);
+        match self.clients.lock().unwrap().as_mut() {
+            Some(clients) => clients.insert(number, control.try_clone()?),
+            None => return Err(io::Error::other("another server took over")),
+        };
+        let close = closer(&control);
+        let result =
+            close.and_then(|c| mux::serve_closing(session.reader, session.writer, &backend, c));
+        if let Some(clients) = self.clients.lock().unwrap().as_mut() {
+            clients.remove(&number);
+        }
+        result
     }
 
     /// Ends sessions and stops VMs. Call before the process exits.
@@ -615,6 +665,50 @@ impl Server {
     /// waits until the port is free, and stops VMs. Sessions already logged in run until their client
     /// leaves; their channels into VMs end with the VMs.
     pub fn stop(&self) {
+        self.stop_accepting();
+        self.shutdown();
+    }
+
+    /// Stops like [`Self::stop`], but leaves what `next`, made with
+    /// [`Self::succeeding`], goes on with. Clients lose their connection and
+    /// find `next` when they connect again. Sessions end where the new
+    /// configuration no longer allows them, and those in VMs when the VMs'
+    /// settings changed.
+    pub fn hand_over(&self, next: &Self) {
+        self.stop_accepting();
+        let clients = self.clients.lock().unwrap().take();
+        for client in clients.into_iter().flatten() {
+            let _ = client.1.shutdown(Shutdown::Both);
+        }
+        if !Arc::ptr_eq(&self.sessions, &next.sessions) {
+            self.shutdown();
+            return;
+        }
+        let no_host = self.config.offer_host && !next.config.offer_host;
+        let web: Vec<String> = if next.config.web_links_vm_only {
+            (link::load(&self.paths).unwrap_or_default().iter())
+                .filter_map(|link| Some(link.key().ok()?.short_id()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let same_vms = match (&self.vms, &next.vms) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (old, _) => old.is_none(),
+        };
+        (self.sessions).end_where(|owner, vm| {
+            if vm.is_empty() {
+                no_host || web.iter().any(|key| key == owner)
+            } else {
+                !same_vms
+            }
+        });
+        if let Some(vms) = self.vms.as_ref().filter(|_| !same_vms) {
+            vms.stop_all();
+        }
+    }
+
+    fn stop_accepting(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         for link in self.links.lock().unwrap().drain(..) {
             let _ = link.shutdown(Shutdown::Both);
@@ -636,7 +730,6 @@ impl Server {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        self.shutdown();
     }
 }
 
@@ -742,6 +835,12 @@ impl Backend for ConnectionBackend<'_> {
                 .open(&self.owner(), id, spec, out, |spec, out| {
                     self.start(0, spec, out)
                 });
+        }
+        if !spec.shell && !spec.session.is_empty() && spec.program == crate::relay::PROGRAM {
+            self.may_run(&spec.vm)?;
+            return (self.server.sessions).open_relay(&self.owner(), id, spec, out, |spec, out| {
+                self.start(0, spec, out)
+            });
         }
         self.start(id, spec, out)
     }

@@ -227,7 +227,8 @@ agents on a remote machine reach the app's control socket. `exec` opens a
 second channel whose program is `cmdterm-remote:relay`; the server, or the
 guest agent in a VM, runs no process for it but binds `INSIDE` with mode 0600
 and carries each connection as frames on that channel (`src/relay.rs`). The
-socket goes away with the channel. A server without relays fails that open,
+socket goes away with the channel, except when the command runs in a session
+(see [Sessions](#sessions)). A server without relays fails that open,
 and the command runs without the forward. Up to 64 MiB may wait for a
 connection that reads slowly. A connection that lets more wait is shut
 down, and its reader sees a plain end of the stream, as a Unix socket
@@ -281,6 +282,18 @@ after 15 seconds of silence, so a dead network ends the connection within
 about half a minute. A new attach takes the session from the old one, so a
 client that reconnects before the server noticed does not wait.
 
+The program does not wait for a client that is gone. One that shows output
+too slowly holds the program up, as a local terminal would, but after 5
+seconds in which it takes nothing the program goes on. A client that reads
+again after that starts over with a terminal reset and the output still kept.
+
+The sockets `--forward` made for a session stay with it too
+(`src/relay/kept.rs`), because a sandbox keeps the socket file it bound when
+it started and never sees a new one. While no client is connected, the
+server closes every connection to them at once, so programs fail quickly
+instead of waiting. The next client that opens the same session and path
+takes them over. They go when the session ends.
+
 The app tells `exec` when a session's terminal is hidden (`SIGUSR1`) and when
 it shows again (`SIGUSR2`): in another worktree, project or tab. `exec`
 passes that on as `Batch`. For a hidden terminal the server holds output back
@@ -322,7 +335,12 @@ A session ends when its program exits and the client saw the exit, on
 `--end`, or after `detached_secs` in `server.json` without a client: seven
 days by default, `0` for never. The local VM daemon keeps sessions the same
 way and runs while any does. A server started with `scriptschnell-term
---serve` keeps them only while the app runs. A server from before sessions
+--serve` keeps them only while the app runs. Changing its settings in the app
+drops the connections for a moment, but keeps the sessions and the sandboxes'
+proxies. Only sessions the new settings no longer allow end: those on the host
+when it is no longer offered, a linked web server's with `web_links_vm_only`,
+those in VMs when the VMs' settings changed, and all of them when `vault`
+changed. A server from before sessions
 runs the command as a plain channel, which ends with the connection.
 
 A channel whose program is `cmdterm-remote:sessions` runs nothing either. The
@@ -397,6 +415,13 @@ real value only on a request to the hosts the secret names:
   get a copy in the server's data directory with fakes in place of the tokens, which
   the sandbox sees in place of the file. The file itself stays as it is.
 - Variables an agent logs in with, such as `ANTHROPIC_API_KEY`, get fakes too.
+
+The sandbox does not see the server's `XDG_RUNTIME_DIR`, with the sockets of its
+session bus and agents, but an empty directory it may write. On Linux it also gets a
+state directory of the project's own in place of `$XDG_STATE_HOME` or
+`~/.local/state`, kept in the server's data directory. The server's entries show
+through read-only, except ble.sh's `blesh`, as in sandboxes on the app's own machine.
+Programs such as ble.sh do not start when they cannot write these two.
 
 Pushes and other guarded requests wait for an answer from the app, which the server
 sends on `cmdterm-remote:sandbox-events` while the app keeps that channel open. With
