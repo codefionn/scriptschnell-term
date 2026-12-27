@@ -79,15 +79,17 @@ impl Machine {
         PublicKey::parse(&self.key)
     }
 
-    /// The location of its home folder: `cmdterm://name/~/`, or
-    /// `destination:~/` for an SSH host.
+    /// The location of its home folder: `cmdterm://name/~/`, or for an SSH
+    /// host what [`ssh_prefix`] starts with.
     pub fn home(&self) -> String {
         match self.kind {
             Kind::Ssh => format!(
-                "{}:~/",
-                self.addresses
-                    .first()
-                    .map_or(self.name.as_str(), String::as_str)
+                "{}~/",
+                ssh_prefix(
+                    self.addresses
+                        .first()
+                        .map_or(self.name.as_str(), String::as_str)
+                )
             ),
             _ => format!("cmdterm://{}/~/", self.name),
         }
@@ -307,6 +309,15 @@ pub fn clean_name(name: &str) -> String {
         .take(63)
         .collect();
     name.trim_matches(|c| c == '-' || c == '.').to_owned()
+}
+
+/// What a location on the SSH host `destination` starts with, before its
+/// path: `[user@]host:`, or `ssh://[user@]host:port/` with a port.
+pub fn ssh_prefix(destination: &str) -> String {
+    match split_port(destination) {
+        (host, Some(port)) => format!("ssh://{host}:{port}/"),
+        (_, None) => format!("{destination}:"),
+    }
 }
 
 /// `host` and the port of `host:port`, `[v6]:port` or a bare host.

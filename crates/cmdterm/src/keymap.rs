@@ -956,15 +956,16 @@ impl Workspace {
     /// with `None`. The settings show the recorder in its row.
     pub fn record_binding(&self, action: Option<Action>) {
         let mut inner = self.borrow_mut();
-        // Stopping hands focus back to the row that recorded.
-        if let Some(recorded) = inner.settings_ui.recording.clone() {
-            inner.settings_ui.last_binding = Some(recorded);
+        let recorded = inner.settings_ui.recording.clone();
+        if recorded.is_some() || action.is_some() {
+            inner.release_settings_focus();
+        }
+        if recorded.is_some() {
             inner.settings_ui.binding_serial += 1;
         }
-        // The recorder holds the settings' focus ref, no field.
-        if action.is_some() {
-            inner.settings_ui.finding_page = false;
-            inner.settings_ui.finding_extension = false;
+        // Stopping hands focus back to the row that recorded.
+        if action.is_none() && recorded.is_some() {
+            inner.settings_ui.last_binding = recorded;
         }
         inner.settings_ui.recording = action;
         inner.dirty.settings = true;
@@ -1027,7 +1028,7 @@ impl Workspace {
                 }
             }
             user.insert(name, Some(action_name));
-            inner.settings_ui.recording = None;
+            inner.release_settings_focus();
             inner.settings_ui.last_binding = Some(action.clone());
             inner.settings_ui.binding_serial += 1;
             inner.dirty.settings = true;
@@ -1056,6 +1057,7 @@ impl Workspace {
             for keys in Self::user_entries(&inner.keymap, &inner.settings.keybindings, action) {
                 inner.settings.keybindings.remove(&keys);
             }
+            inner.release_settings_focus();
             inner.settings_ui.last_binding = Some(action.clone());
             inner.settings_ui.binding_serial += 1;
             inner.dirty.settings = true;

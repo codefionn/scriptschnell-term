@@ -41,6 +41,9 @@ ML-DSA-65 identities, X25519 + ML-KEM-768 key exchange).
   on, and SSH hosts. The Open project prompt offers only these. Each row opens a
   project or a session there, removes the machine, and has a switch that shows its
   projects in your sidebar.
+- **Compute for agents**: under **Compute environments** on the same page, or on a
+  project's settings page for that project alone, **Add one of your machines** lets
+  agents run commands on a machine and copy files with `control compute`.
 - **Pairing**: under **Let another device join**, **Show a pairing code** turns serving
   on if needed and shows a 12-character code that works once, for 10 minutes. On the
   other device, type this machine's address and the code under **Add a machine**, then

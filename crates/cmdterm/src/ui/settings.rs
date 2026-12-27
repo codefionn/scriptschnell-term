@@ -445,6 +445,8 @@ pub enum Picker {
     ForgeHost,
     /// The guard of a new entry on the project's Allowed or Blocked page.
     ProjectGuard,
+    /// The machine to add as a compute environment.
+    ComputeMachine,
 }
 
 /// What the overlay is showing.
@@ -536,6 +538,37 @@ pub struct SettingsState {
     pub log_seen: u64,
     /// Clear was clicked once on the Logs page; the next click clears.
     pub confirm_clear_log: bool,
+}
+
+impl crate::workspace::Inner {
+    /// Lets go of the settings' focus ref wherever it is: a field typed in,
+    /// an open dropdown, the key recorder or the row of the last binding.
+    /// Only one control may carry it, or the build panics, so whatever takes
+    /// it calls this first. The settings rebuild when a control loses it
+    /// that [`SettingsFocusKey`] knows.
+    pub(crate) fn release_settings_focus(&mut self) {
+        let ui = &mut self.settings_ui;
+        let held = ui.finding_page
+            || ui.finding_extension
+            || ui.finding_log
+            || ui.picker.is_some()
+            || ui.recording.is_some()
+            || ui.last_binding.is_some()
+            || self.forges.typing;
+        ui.finding_page = false;
+        ui.finding_extension = false;
+        ui.finding_log = false;
+        ui.picker = None;
+        ui.recording = None;
+        ui.last_binding = None;
+        ui.machines.form.filtering_hosts = false;
+        ui.machines.form.typing_key = false;
+        ui.machines.form.typing_address = false;
+        self.forges.typing = false;
+        if held {
+            self.dirty.settings = true;
+        }
+    }
 }
 
 impl SettingsFocusKey {
@@ -843,13 +876,8 @@ impl Workspace {
             inner.settings_ui.page_query.clear();
             inner.settings_ui.found_jump = false;
             inner.settings_ui.found_reveal = false;
+            inner.release_settings_focus();
             inner.settings_ui.finding_page = true;
-            inner.settings_ui.finding_extension = false;
-            inner.settings_ui.finding_log = false;
-            inner.settings_ui.machines.form.filtering_hosts = false;
-            inner.settings_ui.machines.form.typing_key = false;
-            inner.settings_ui.machines.form.typing_address = false;
-            inner.forges.typing = false;
         }
         inner.settings_ui.open = true;
         inner.settings_ui.sandbox_applied = Some(inner.settings.sandbox.clone());
@@ -1044,14 +1072,8 @@ impl Workspace {
     /// ref, so every other field lets it go.
     fn find_page_focused(&self) {
         let mut inner = self.borrow_mut();
-        let inner = &mut *inner;
+        inner.release_settings_focus();
         inner.settings_ui.finding_page = true;
-        inner.settings_ui.finding_extension = false;
-        inner.settings_ui.finding_log = false;
-        inner.settings_ui.machines.form.filtering_hosts = false;
-        inner.settings_ui.machines.form.typing_key = false;
-        inner.settings_ui.machines.form.typing_address = false;
-        inner.forges.typing = false;
     }
 
     /// Escape in the find field: empties it while it has text, so a second
@@ -1168,9 +1190,8 @@ impl Workspace {
         if inner.settings_ui.extension_query != query {
             inner.settings_ui.extension_query.clear();
             inner.settings_ui.extension_query.push_str(query);
+            inner.release_settings_focus();
             inner.settings_ui.finding_extension = true;
-            // Only one field holds the settings' focus ref.
-            inner.settings_ui.finding_page = false;
             inner.dirty.settings = true;
         }
     }
@@ -1262,18 +1283,10 @@ impl Workspace {
             inner.settings_ui.section = section;
             inner.settings_ui.found_jump = false;
             inner.settings_ui.found_reveal = false;
-            inner.settings_ui.machines.form.filtering_hosts = false;
+            inner.release_settings_focus();
             inner.settings_ui.machines.form.removed_host = None;
-            inner.settings_ui.machines.form.typing_key = false;
-            inner.settings_ui.machines.form.typing_address = false;
-            inner.settings_ui.finding_extension = false;
-            inner.settings_ui.finding_page = false;
-            inner.settings_ui.finding_log = false;
             inner.settings_ui.confirm_clear_log = false;
             inner.settings_ui.extension_open = false;
-            inner.settings_ui.last_binding = None;
-            inner.forges.typing = false;
-            inner.settings_ui.picker = None;
             inner.settings_ui.confirm_reset = false;
             inner.dirty.settings = true;
         }
@@ -1333,19 +1346,13 @@ impl Workspace {
     /// search.
     pub fn toggle_picker(&self, picker: Picker) {
         let mut inner = self.borrow_mut();
-        let ui = &mut inner.settings_ui;
-        ui.picker = if ui.picker == Some(picker) {
-            None
+        if inner.settings_ui.picker == Some(picker) {
+            inner.settings_ui.picker = None;
         } else {
-            Some(picker)
-        };
-        // The open list holds the settings' focus ref, no field.
-        if ui.picker.is_some() {
-            ui.finding_page = false;
-            ui.finding_extension = false;
-            ui.finding_log = false;
+            inner.release_settings_focus();
+            inner.settings_ui.picker = Some(picker);
         }
-        ui.picker_query.clear();
+        inner.settings_ui.picker_query.clear();
         inner.dirty.settings = true;
     }
 
@@ -1398,6 +1405,7 @@ impl Workspace {
         }
         let query = text.strip_prefix(shown).unwrap_or(text);
         let mut inner = self.borrow_mut();
+        inner.release_settings_focus();
         inner.settings_ui.picker = Some(picker);
         inner.settings_ui.picker_query.clear();
         inner.settings_ui.picker_query.push_str(query);
@@ -2545,6 +2553,9 @@ fn keyboard_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     let row_width = content_width() - SCROLLBAR_ROOM;
     let mut list = Column::new().width(row_width);
     let reset_width = 84.0;
+    // An action bound to several keys has a row for each; the first takes
+    // focus.
+    let mut focus = Some(focus);
     for (title, keys, source, action) in rows {
         if !shown_actions.is_empty() && !shown_actions.contains(&title) {
             continue;
@@ -2557,6 +2568,7 @@ fn keyboard_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             } else {
                 (tr.recording_was)(&title, &keys)
             };
+            let focus = focus.take().unwrap_or_default();
             list = list.child(key_recorder(ws, scheme, tr, title, row_width, focus));
             continue;
         }
@@ -2602,10 +2614,9 @@ fn keyboard_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
         );
         // The row whose binding was just recorded or reset takes focus
         // back, so Enter does not land on the next one.
-        let row: Box<dyn View> = if is_last {
-            Box::new(row.with_ref(focus))
-        } else {
-            Box::new(row)
+        let row: Box<dyn View> = match focus.take_if(|_| is_last) {
+            Some(focus) => Box::new(row.with_ref(focus)),
+            None => Box::new(row),
         };
         let row = found_mark(&title, row);
         if changed {
@@ -5143,9 +5154,8 @@ impl Workspace {
         if inner.settings_ui.log_query != query {
             inner.settings_ui.log_query.clear();
             inner.settings_ui.log_query.push_str(query);
+            inner.release_settings_focus();
             inner.settings_ui.finding_log = true;
-            // Only one field holds the settings' focus ref.
-            inner.settings_ui.finding_page = false;
             inner.dirty.settings = true;
         }
     }
@@ -5567,6 +5577,126 @@ mod tests {
         )
         .unwrap();
         app.frame();
+    }
+
+    #[test]
+    fn one_control_holds_the_settings_focus_whatever_was_used_before_it() {
+        use crate::machines::MachineText;
+        use crate::pairing::PairText;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        // Two rows of the Keyboard page show an action with two keys.
+        let action = crate::keymap::simple_actions().next().unwrap();
+        for keys in ["ctrl+alt+shift+f11", "ctrl+alt+shift+f12"] {
+            (ws.borrow_mut().settings.keybindings)
+                .insert(keys.to_owned(), Some(action.settings_name()));
+        }
+        ws.rebuild_keymap();
+        let bound = |ws: &Workspace| {
+            let inner = ws.borrow();
+            let bindings = inner.keymap.bindings.iter();
+            bindings.filter(|b| b.action == action).count()
+        };
+        assert!(bound(&ws) >= 2);
+        ws.toggle_remote_advanced();
+
+        type Use<'a> = (&'a str, Box<dyn Fn(&Workspace) + 'a>);
+        let find = || -> Use {
+            // Opening the settings puts focus in the find field.
+            let open = |ws: &Workspace| {
+                ws.close_settings();
+                ws.open_settings();
+            };
+            ("find", Box::new(open))
+        };
+        let pair =
+            |name, field| -> Use { (name, Box::new(move |ws| ws.set_pair_text(field, "typed"))) };
+        let remote: Vec<Use> = vec![
+            find(),
+            pair("owner", PairText::Owner),
+            pair("this name", PairText::ThisName),
+            pair("code", PairText::Code),
+            pair("ssh", PairText::Ssh),
+            ("address", Box::new(|ws| ws.set_pair_address("desk"))),
+            (
+                "key",
+                Box::new(|ws| ws.set_machine_text(MachineText::KeyLine, "key")),
+            ),
+        ];
+        let keyboard: Vec<Use> = vec![
+            find(),
+            (
+                "keymap",
+                Box::new(|ws| {
+                    ws.close_picker();
+                    ws.toggle_picker(Picker::Keymap);
+                }),
+            ),
+            (
+                "record",
+                Box::new(|ws| ws.record_binding(Some(action.clone()))),
+            ),
+            (
+                "stop",
+                Box::new(|ws| {
+                    ws.record_binding(Some(action.clone()));
+                    ws.record_binding(None);
+                }),
+            ),
+            // Last, as it takes the two keys away.
+            ("reset", Box::new(|ws| ws.reset_binding(&action))),
+        ];
+        for (section, uses) in [
+            (SettingsSection::Remote, remote),
+            (SettingsSection::Keyboard, keyboard),
+        ] {
+            for (before, first) in &uses {
+                for (after, second) in &uses {
+                    ws.open_settings();
+                    ws.show_settings_section(section);
+                    first(&ws);
+                    second(&ws);
+                    // Two holders of the ref panic here.
+                    let app = crate::build_app(&ws, VIEWPORT);
+                    let held = app.resolve_ref(ws.regions().settings_focus);
+                    assert!(held.is_some(), "{before}, then {after}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_pairing_keeps_focus_in_the_code_field() {
+        use crate::pairing::{PairJob, PairText};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        ws.show_settings_section(SettingsSection::Remote);
+        ws.open_settings();
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        ws.take_dirty();
+        // The settings open with focus in the find field, and typing a code
+        // takes it from there.
+        ws.set_pair_text(PairText::Code, "1234");
+        rebuild(&ws, &mut app);
+        ws.pair_machine(false);
+        assert_eq!(
+            ws.borrow().settings_ui.machines.pairing.job.get(),
+            PairJob::Failed(EN.pair_needs_address.into())
+        );
+        rebuild(&ws, &mut app);
+        let focused = app.focused_widget().unwrap();
+        let name = app.scene().a11y(focused).unwrap().name.clone();
+        assert_eq!(name.as_deref(), Some(EN.pairing_code));
     }
 
     #[test]
@@ -6653,6 +6783,82 @@ mod tests {
         assert!(
             raw.contains("\"compute\"") && raw.contains("ci-box:/srv"),
             "{raw}"
+        );
+    }
+
+    #[test]
+    fn a_known_machine_becomes_a_compute_environment_with_one_pick() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("cfg/state.json")),
+            SettingsStore::new(root.join("cfg/settings.json")),
+            &root.join("cfg/extensions"),
+        );
+        let id = ws.borrow_mut().state.add_project(
+            "demo".into(),
+            cmdterm_env::Environment::Local,
+            root.join("repo"),
+            crate::vcs::VcsKind::Git,
+            None,
+        );
+        ws.borrow_mut().state.active_project = Some(id);
+        // Without a machine there is no menu.
+        ws.open_project_settings();
+        let app = crate::build_app(&ws, VIEWPORT);
+        let menu =
+            |app: &schnellui::App| app.find_widget(Role::ComboBox, Some(EN.compute_add_machine));
+        assert!(menu(&app).is_none());
+
+        ws.add_ssh_machine(Some("me@gpu:2222"));
+        ws.add_ssh_machine(Some("other@gpu"));
+        let mut app = crate::build_app(&ws, VIEWPORT);
+        ws.take_dirty();
+        app.dispatch_click(menu(&app).unwrap());
+        rebuild(&ws, &mut app);
+        assert_eq!(visible_options(&app).len(), 2);
+        let option = app
+            .find_widget(Role::ListBoxOption, Some(&(EN.env_ssh)("me@gpu:2222")))
+            .unwrap();
+        app.dispatch_click(option);
+        rebuild(&ws, &mut app);
+        let entry = |name: &str, location: &str| crate::state::ComputeEnv {
+            name: name.into(),
+            location: location.into(),
+            shell: None,
+        };
+        let saved = StateStore::new(root.join("cfg/state.json")).load().unwrap();
+        assert_eq!(
+            saved.project(id).unwrap().compute,
+            [entry("gpu", "ssh://me@gpu:2222/~")]
+        );
+
+        // The port is the SSH one, and the folder the home there.
+        let (env, path) = crate::workspace::parse_location("ssh://me@gpu:2222/~").unwrap();
+        let mut target = cmdterm_env::SshTarget::new("me@gpu");
+        target.port = Some(2222);
+        assert_eq!(env, cmdterm_env::Environment::Ssh(target));
+        assert_eq!(path, std::path::Path::new("~"));
+
+        // The added one leaves the menu, and a second one of the same name
+        // gets a number.
+        let left = ws.compute_choices(Some(id));
+        assert_eq!(left.len(), 1);
+        ws.add_compute_choice(Some(id), &left[0]);
+        assert_eq!(
+            ws.borrow().state.project(id).unwrap().compute[1],
+            entry("gpu-2", "other@gpu:~")
+        );
+        assert!(ws.compute_choices(Some(id)).is_empty());
+
+        // The project's own do not reach other projects, so the Remote
+        // machines page still offers both.
+        assert_eq!(ws.compute_choices(None).len(), 2);
+        let machine = crate::ui::EnvChoice::Machine("desk".into());
+        ws.add_compute_choice(None, &machine);
+        assert_eq!(
+            ws.borrow().settings.compute,
+            [entry("desk", "cmdterm://desk/~")]
         );
     }
 

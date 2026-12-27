@@ -6,6 +6,23 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+### Added
+
+- **Add one of your machines**, under Compute environments on the Remote machines page and
+  on each project's settings page, makes a paired machine, server, SSH host or VM a compute
+  environment for agents with one pick, without typing its name and location.
+- `ssh://host:port/~/dir` locations start in the home folder on that host.
+
+### Fixed
+
+- Opening a project on an SSH host that was added with a port, such as `me@box:2222`, no
+  longer looks for a folder of that name on this machine.
+
+- The app no longer crashes on the Remote machines settings page when you type a pairing
+  code, a name or an SSH host right after opening the settings, for example to add a
+  machine again that was not paired yet. The Keyboard page no longer crashes when you open
+  the keymap list after changing a binding, or change an action that has several keys.
+
 ## [0.1.8] - 2026-12-27
 
 ### Added

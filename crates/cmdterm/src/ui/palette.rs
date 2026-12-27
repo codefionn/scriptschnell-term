@@ -342,7 +342,7 @@ impl EnvChoice {
             EnvChoice::Here => String::new(),
             EnvChoice::Vm(name) => format!("vm://{name}/"),
             EnvChoice::Machine(address) => format!("cmdterm://{address}/"),
-            EnvChoice::Ssh(host) => format!("{host}:"),
+            EnvChoice::Ssh(host) => cmdterm_remote::book::ssh_prefix(host),
         }
     }
 
@@ -1825,7 +1825,8 @@ impl Workspace {
                 self.show_settings_section(crate::ui::SettingsSection::Remote);
                 self.open_settings();
                 let mut inner = self.borrow_mut();
-                inner.settings_ui.finding_page = false;
+                inner.release_settings_focus();
+                inner.settings_ui.machines.pairing.typing = None;
                 inner.settings_ui.machines.form.typing_address = true;
             }
             Action::SettingsPage(page) => {

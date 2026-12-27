@@ -388,6 +388,33 @@ fn compute_section(
             REMOVE_WIDTH,
         ));
     }
+    // The machines the app knows are one pick away; the fields under it
+    // take any other location.
+    let choices = ws.compute_choices(project);
+    if !choices.is_empty() {
+        let (open, focus) = {
+            let inner = ws.borrow();
+            (
+                inner.settings_ui.picker == Some(Picker::ComputeMachine),
+                inner.regions.settings_focus,
+            )
+        };
+        let toggle = ws.clone();
+        let mut menu = Dropdown::new(tr.compute_add_machine)
+            .placeholder(tr.compute_add_machine)
+            .min_width(SELECT_WIDTH)
+            .text_size(INPUT_TEXT_SIZE)
+            .open(open)
+            .on_toggle(move || toggle.toggle_picker(Picker::ComputeMachine));
+        for choice in choices {
+            let pick = ws.clone();
+            menu = menu.option(
+                DropdownOption::new(choice.label(tr))
+                    .on_select(move || pick.add_compute_choice(project, &choice)),
+            );
+        }
+        column = column.child(focused(scheme, menu, open, focus));
+    }
     let name_width = ((page_width() - BUTTON_WIDTH - GAP * 2.0) * 0.3).floor();
     let location_width = (page_width() - BUTTON_WIDTH - GAP * 2.0 - name_width).max(80.0);
     let add = ws.clone();

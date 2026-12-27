@@ -6790,7 +6790,13 @@ pub fn parse_location(input: &str) -> Option<(Environment, PathBuf)> {
         }
         let mut target = cmdterm_env::SshTarget::new(host);
         target.port = port;
-        return Some((Environment::Ssh(target), PathBuf::from(format!("/{path}"))));
+        // `ssh://box:2222/~/src` is relative to the home there.
+        let path = if path.starts_with('~') {
+            PathBuf::from(path)
+        } else {
+            PathBuf::from(format!("/{path}"))
+        };
+        return Some((Environment::Ssh(target), path));
     }
     // Any other scheme, such as an extension's that is not loaded, is not
     // an SSH host.

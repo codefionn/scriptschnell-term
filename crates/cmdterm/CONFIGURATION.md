@@ -930,11 +930,14 @@ NetBird and Nebula peers by address. Nebula's firewall must let port 22 (SSH) or
   see Control socket below), as `[{"name": "gpu", "location": "gpu-box:~/work"}]`. The
   Remote machines page of the settings adds and removes them, and each project's page
   adds its own (`compute` in `state.json`). A project's entry with the same name takes
-  the place of the setting's in that project.
+  the place of the setting's in that project. On both pages **Add one of your machines**
+  lists the machines the app knows (paired machines and servers, SSH hosts, the hosts of
+  `~/.ssh/config` and VMs) and adds the picked one with its home as the folder.
 - `compute[].name`: what agents call it: 1 to 64 letters, digits, `-`, `_` and `.`,
   starting with a letter or digit.
 - `compute[].location`: where it is, written as a project location: `host:~/dir` or
-  `ssh://[user@]host[:port]/dir` for an SSH host, `cmdterm://machine/~/dir` for a
+  `ssh://[user@]host[:port]/dir` for an SSH host (`/~/dir` starts in the home there),
+  `cmdterm://machine/~/dir` for a
   remote machine, `vm://name/~/dir` for a VM of this machine, an extension's
   `scheme://target/dir`, or a folder of this machine. Commands start in the folder,
   and relative paths there lead from it.

@@ -144,10 +144,11 @@ impl Workspace {
         crate::served::reachable_addresses(serving.bound, &vpn)
     }
 
-    /// Mirrors one of the page's own fields. Sets no dirty flag: the field
-    /// keeps its text.
+    /// Mirrors one of the page's own fields. The field keeps its text, so
+    /// the page rebuilds only when another control gives up focus to it.
     pub fn set_pair_text(&self, field: PairText, value: &str) {
         let mut inner = self.borrow_mut();
+        inner.release_settings_focus();
         let ui = &mut inner.settings_ui.machines;
         let pairing = &mut ui.pairing;
         match field {

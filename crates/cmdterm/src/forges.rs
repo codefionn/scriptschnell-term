@@ -1372,10 +1372,8 @@ impl Workspace {
         // Sign in is on only with a token, so the form rebuilds when the
         // field turns empty or not, and keeps the field focused.
         if was_empty != token.is_empty() {
+            inner.release_settings_focus();
             inner.forges.typing = true;
-            // Only one field holds the settings' focus ref.
-            inner.settings_ui.finding_page = false;
-            inner.settings_ui.finding_extension = false;
             inner.dirty.settings = true;
         }
         inner

@@ -856,15 +856,29 @@ impl Workspace {
         text.clear();
         text.push_str(value);
         // The Allow and Add buttons are off while their field is empty.
-        if was_empty != value.trim().is_empty() {
-            match field {
-                MachineText::KeyLine => inner.settings_ui.machines.form.typing_key = true,
-                MachineText::Address => inner.settings_ui.machines.form.typing_address = true,
-                _ => {}
+        if was_empty != value.trim().is_empty()
+            && matches!(field, MachineText::KeyLine | MachineText::Address)
+        {
+            inner.dirty.settings = true;
+        }
+        // The field typed in holds the settings' focus ref, and no other
+        // control does.
+        match field {
+            MachineText::KeyLine => {
+                inner.release_settings_focus();
+                inner.settings_ui.machines.form.typing_key = true;
             }
-            if matches!(field, MachineText::KeyLine | MachineText::Address) {
+            MachineText::Address => {
+                inner.release_settings_focus();
+                inner.settings_ui.machines.form.typing_address = true;
+            }
+            // It also filters the list under it.
+            MachineText::SandboxHost => {
+                inner.release_settings_focus();
+                inner.settings_ui.machines.form.filtering_hosts = true;
                 inner.dirty.settings = true;
             }
+            _ => {}
         }
         // A failed connection's error goes once the address changes, so it
         // never names an address the field no longer holds.
@@ -872,18 +886,7 @@ impl Workspace {
             && matches!(inner.settings_ui.machines.probe.get(), Probe::Failed { .. })
         {
             inner.settings_ui.machines.probe.set(Probe::Idle);
-            inner.settings_ui.machines.form.typing_address = true;
             inner.dirty.settings = true;
-        }
-        // The hosts field also filters the list under it.
-        if field == MachineText::SandboxHost {
-            inner.settings_ui.machines.form.filtering_hosts = true;
-            inner.dirty.settings = true;
-        }
-        // Only one field holds the settings' focus ref: the one typed in.
-        if inner.dirty.settings {
-            inner.settings_ui.finding_page = false;
-            inner.settings_ui.finding_extension = false;
         }
     }
 
@@ -2433,34 +2436,107 @@ impl Workspace {
                 inner.dirty.settings = true;
                 return;
             }
-            let entry = crate::state::ComputeEnv {
-                name: name.clone(),
+            crate::state::ComputeEnv {
+                name,
                 location,
                 shell: None,
-            };
-            let list = match project {
-                Some(id) => match inner.state.project_mut(id) {
-                    Some(project) => &mut project.compute,
-                    None => return,
-                },
-                None => &mut inner.settings.compute,
-            };
-            match list.iter_mut().find(|known| known.name == name) {
-                Some(known) => *known = entry,
-                None => list.push(entry),
             }
+        };
+        if self.put_compute_env(project, added) {
+            let mut inner = self.borrow_mut();
             let form = &mut inner.settings_ui.machines.form;
             form.compute_name.clear();
             form.compute_location.clear();
-            form.compute_error = None;
-            inner.dirty.settings = true;
-            let text = (tr.compute_added)(&name);
-            inner.toast(false, text);
-            true
-        };
-        if added {
-            self.compute_changed(project);
         }
+    }
+
+    /// Puts `entry` on the list of project `project`, or of the settings for
+    /// `None`, in place of one of the same name, and saves it. Returns
+    /// whether that list exists.
+    fn put_compute_env(&self, project: Option<u64>, entry: crate::state::ComputeEnv) -> bool {
+        {
+            let mut inner = self.borrow_mut();
+            let text = (inner.tr.compute_added)(&entry.name);
+            let list = match project {
+                Some(id) => match inner.state.project_mut(id) {
+                    Some(project) => &mut project.compute,
+                    None => return false,
+                },
+                None => &mut inner.settings.compute,
+            };
+            match list.iter_mut().find(|known| known.name == entry.name) {
+                Some(known) => *known = entry,
+                None => list.push(entry),
+            }
+            inner.settings_ui.machines.form.compute_error = None;
+            inner.dirty.settings = true;
+            inner.toast(false, text);
+        }
+        self.compute_changed(project);
+        true
+    }
+
+    /// The machines the user has that are no compute environment of project
+    /// `project` or the settings yet: VMs, the Remote machines page's and
+    /// the hosts of `~/.ssh/config`. Cold: reads small files.
+    pub fn compute_choices(&self, project: Option<u64>) -> Vec<EnvChoice> {
+        let mut choices = self.env_choices();
+        for host in user_ssh_hosts() {
+            let choice = EnvChoice::Ssh(host);
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+        let env_of =
+            |location: &str| crate::workspace::parse_location(location).map(|(env, _)| env);
+        let added: Vec<_> = (self.compute_in_reach(project).iter())
+            .filter_map(|entry| env_of(&entry.location))
+            .collect();
+        choices.retain(|choice| {
+            *choice != EnvChoice::Here
+                && env_of(&choice.location("~"))
+                    .is_some_and(|env| !env.is_local() && !added.contains(&env))
+        });
+        choices
+    }
+
+    /// The compute environments of the settings, and those of project
+    /// `project`.
+    fn compute_in_reach(&self, project: Option<u64>) -> Vec<crate::state::ComputeEnv> {
+        let inner = self.borrow();
+        let own = project.and_then(|id| inner.state.project(id));
+        let own = own.map_or(&[][..], |project| &project.compute);
+        [&inner.settings.compute[..], own].concat()
+    }
+
+    /// Adds a machine of [`Self::compute_choices`] as a compute environment
+    /// that starts in its home, under its own name, with a number after it
+    /// when another one has that name.
+    pub fn add_compute_choice(&self, project: Option<u64>, choice: &EnvChoice) {
+        self.close_picker();
+        let name = match choice {
+            EnvChoice::Here => return,
+            EnvChoice::Vm(name) | EnvChoice::Machine(name) => {
+                cmdterm_remote::book::clean_name(name)
+            }
+            EnvChoice::Ssh(destination) => crate::pairing::ssh_name(destination),
+        };
+        let name = match name.trim_start_matches('_') {
+            "" => "machine",
+            name => name,
+        };
+        let taken = self.compute_in_reach(project);
+        let free = |name: &String| taken.iter().all(|entry| entry.name != *name);
+        let name = std::iter::once(name.to_owned())
+            .chain((2..).map(|n| format!("{}-{n}", &name[..name.len().min(56)])))
+            .find(free)
+            .unwrap_or_default();
+        let entry = crate::state::ComputeEnv {
+            name,
+            location: choice.location("~"),
+            shell: None,
+        };
+        self.put_compute_env(project, entry);
     }
 
     /// Removes compute environment `name` from project `project`, or from

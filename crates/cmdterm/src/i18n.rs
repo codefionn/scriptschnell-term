@@ -1628,6 +1628,8 @@ pub struct Strings {
     pub compute_add: &'static str,
     /// The Add button's accessible name.
     pub compute_add_name: &'static str,
+    /// The menu that adds a machine the app knows.
+    pub compute_add_machine: &'static str,
     pub compute_invalid_name: &'static str,
     pub compute_invalid_location: &'static str,
     pub compute_added: fn(&str) -> String,
@@ -3504,6 +3506,7 @@ pub static EN: Strings = Strings {
     compute_location: "Location, such as gpu-box:~/work or ssh://user@host/srv/build",
     compute_add: "Add",
     compute_add_name: "Add compute environment",
+    compute_add_machine: "Add one of your machines…",
     compute_invalid_name: "Names use letters, digits, -, _ and ., start with a letter or digit, and have at most 64 characters.",
     compute_invalid_location: "The app cannot read this location. Use host:~/dir, ssh://host/dir, cmdterm://machine/~/dir, vm://name/~/dir or a folder of this machine.",
     compute_added: |name| format!("Added {name}"),
@@ -5219,6 +5222,7 @@ pub static DE: Strings = Strings {
     compute_location: "Ort, etwa gpu-box:~/work oder ssh://user@host/srv/build",
     compute_add: "Hinzufügen",
     compute_add_name: "Rechenumgebung hinzufügen",
+    compute_add_machine: "Einen deiner Rechner hinzufügen…",
     compute_invalid_name: "Namen bestehen aus Buchstaben, Ziffern, -, _ und ., beginnen mit einem Buchstaben oder einer Ziffer und haben höchstens 64 Zeichen.",
     compute_invalid_location: "Die App kann diesen Ort nicht lesen. Nutze host:~/dir, ssh://host/dir, cmdterm://rechner/~/dir, vm://name/~/dir oder einen Ordner dieses Rechners.",
     compute_added: |name| format!("{name} hinzugefügt"),
