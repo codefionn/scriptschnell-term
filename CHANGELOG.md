@@ -6,6 +6,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-27
+
 ### Added
 
 - Closing a tab, a pane or the other tabs asks first when a program still runs there,
@@ -1011,7 +1013,8 @@ Initial release.
 - Self-updates from GitHub releases and the codefionn.eu mirror, with signed release
   manifests.
 
-[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/codefionn/scriptschnell-term/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.8
 [0.1.7]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.7
 [0.1.6]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.6
 [0.1.5]: https://github.com/codefionn/scriptschnell-term/releases/tag/v0.1.5
