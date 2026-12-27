@@ -927,14 +927,15 @@ fn bundled_extensions_load_and_answer_environment_ready() {
 #[test]
 fn claude_code_copies_nothing_to_remote_machines() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir(home.path().join(".claude")).unwrap();
+    // A directory counts as there too, which Windows does not open as a file.
+    std::fs::create_dir_all(home.path().join(".claude/skills")).unwrap();
     for file in ["settings.json", ".credentials.json"] {
         std::fs::write(home.path().join(".claude").join(file), "{}").unwrap();
     }
     let source = format!(
         "local os_getenv = function() return {:?} end\n\
          local settings = {{ kinds = {{ 'devcontainer', 'vm', 'remote', 'ssh' }}, \
-         copy = {{ 'settings.json' }}, credentials = true, install = true }}\n",
+         copy = {{ 'settings.json', 'skills', 'missing' }}, credentials = true, install = true }}\n",
         home.path().to_str().unwrap()
     ) + &include_str!("../../../../extensions/claude-code/init.lua")
         .replace("os.getenv(", "os_getenv(")
@@ -950,8 +951,8 @@ fn claude_code_copies_nothing_to_remote_machines() {
         )
     };
     for (kind, machine, expected) in [
-        ("devcontainer", "local", (2, 1)),
-        ("vm", "dev", (2, 1)),
+        ("devcontainer", "local", (3, 1)),
+        ("vm", "dev", (3, 1)),
         ("remote", "box", (0, 1)),
         ("ssh", "box", (0, 1)),
         ("devcontainer", "box", (0, 1)),
@@ -970,8 +971,8 @@ fn claude_code_copies_nothing_to_remote_machines() {
     }
     for (kind, runtime, expected) in [
         ("local", "host", (0, 0)),
-        ("local", "devcontainer", (2, 1)),
-        ("vm", "host", (2, 1)),
+        ("local", "devcontainer", (3, 1)),
+        ("vm", "host", (3, 1)),
         ("remote", "host", (0, 1)),
         ("remote", "devcontainer", (0, 1)),
         ("remote", "sandbox", (0, 0)),

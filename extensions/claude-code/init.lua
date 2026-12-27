@@ -32,16 +32,18 @@ for _, kind in ipairs(settings.kinds) do
   config.kinds[kind] = true
 end
 
-local home = os.getenv("HOME") or ""
+local home = os.getenv("HOME") or os.getenv("USERPROFILE") or ""
 local source = home .. "/.claude"
 
 local function exists(path)
-  local file = io.open(path, "r")
+  local file, _, code = io.open(path, "r")
   if file then
     file:close()
     return true
   end
-  return false
+  -- Windows does not open directories: it denies access (EACCES) to one that
+  -- is there.
+  return term.os == "windows" and code == 13
 end
 
 local function copy_setup(worktree)

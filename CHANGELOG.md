@@ -82,6 +82,8 @@ All notable changes to scriptschnell-term are in this file. The format is
   /nix/store/...", because the app mounted the proxy's certificates over its own
   machine's paths instead of the server's.
 - The tooltip of a focused row no longer covers the context menu opened on it.
+- The `claude-code` and `dotfiles` extensions copy files and folders on Windows. They
+  did not find the home directory there, nor any folder in it.
 
 ### Security
 
