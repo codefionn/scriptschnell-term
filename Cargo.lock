@@ -4816,7 +4816,7 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 [[package]]
 name = "schnellui"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#6782c334262d8be51cf85fc3492cae343e75c297"
+source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -4860,7 +4860,7 @@ dependencies = [
 [[package]]
 name = "schnellui-icons-md"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#6782c334262d8be51cf85fc3492cae343e75c297"
+source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
 dependencies = [
  "md-icons",
  "schnellui",
@@ -4869,7 +4869,7 @@ dependencies = [
 [[package]]
 name = "schnellui-macro"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#6782c334262d8be51cf85fc3492cae343e75c297"
+source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4880,7 +4880,7 @@ dependencies = [
 [[package]]
 name = "schnellui-view-parser"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#6782c334262d8be51cf85fc3492cae343e75c297"
+source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
 dependencies = [
  "proc-macro2",
  "quote",

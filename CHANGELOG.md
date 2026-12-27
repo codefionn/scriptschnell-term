@@ -15,6 +15,9 @@ All notable changes to scriptschnell-term are in this file. The format is
   the shell marks its prompts (OSC 133).
 - `term.context()` tells extensions the `kind` of the project's environment: `local`,
   `ssh`, `remote`, `vm` or `custom`.
+- The app takes touch input. A tap clicks, a long press opens the context menu or selects
+  a word, a swipe up or down scrolls lists and pages, and tabs, splitters and scrollbars
+  can be dragged.
 - `scriptschnell-term-remote exec --session NAME --attach` only attaches to a session. It
   exits with 213 when the machine does not have it and starts nothing.
 
@@ -76,6 +79,7 @@ All notable changes to scriptschnell-term are in this file. The format is
   on another distribution. They exited at once with "bwrap: Can't mkdir parents for
   /nix/store/...", because the app mounted the proxy's certificates over its own
   machine's paths instead of the server's.
+- The tooltip of a focused row no longer covers the context menu opened on it.
 
 ### Security
 
