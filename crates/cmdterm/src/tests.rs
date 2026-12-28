@@ -6651,6 +6651,7 @@ fn an_idle_agent_in_a_hidden_terminal_freezes_and_resumes_when_shown() {
     app.frame();
     ws.freeze_idle_agents(Instant::now(), Duration::ZERO);
     assert_eq!(agent.freeze_state(), Freeze::Stopped);
+    assert_eq!(agent.running(), None, "closes without a question");
     // The shell is in the foreground again once the agent ended.
     let group = agent.session.foreground_group();
     wait_until(|| agent.session.foreground_group() != group);
@@ -6663,6 +6664,7 @@ fn an_idle_agent_in_a_hidden_terminal_freezes_and_resumes_when_shown() {
         "held-input\r".into(),
     )));
     assert!(typed.is_handled());
+    assert!(agent.running().is_some(), "input waits for the agent");
     wait_for_text(&ws, &mut app, "agent-up:--resume 3f2a-11:end");
     wait_for_text(&ws, &mut app, "got:held-input");
     assert_eq!(agent.freeze_state(), Freeze::Live);
@@ -6754,6 +6756,12 @@ fn idle_agents_relaunch_on_their_sessions() {
     });
     let panels = panel_ids(&ws).len();
 
+    // Closing asks for the working one and the one with a draft only.
+    assert!(working.running().is_some());
+    assert!(drafting.running().is_some());
+    assert_eq!(shell.running(), None);
+    assert_eq!(direct.running(), None);
+
     ws.relaunch_idle_agents("another-agent");
     let notice = |ws: &Workspace| ws.borrow().notices.back().unwrap().text.clone();
     assert_eq!(notice(&ws), "No Claude Code session is idle");
@@ -6787,6 +6795,12 @@ fn idle_agents_relaunch_on_their_sessions() {
             .iter()
             .any(|n| n.text.contains("unexpectedly"))
     );
+
+    // The idle agent's tab closes at once.
+    let tab = tab_count(&ws) - 1;
+    ws.ask_close(crate::closing::Close::Tab(tab));
+    assert!(!ws.approval_is_open());
+    assert_eq!(panel_ids(&ws).len(), panels - 1);
 }
 
 /// A forge extension that notes what `check` gets and reports the branch

@@ -13,6 +13,12 @@ All notable changes to scriptschnell-term are in this file. The format is
   environment for agents with one pick, without typing its name and location.
 - `ssh://host:port/~/dir` locations start in the home folder on that host.
 
+### Changed
+
+- Closing a tab or pane no longer asks when the coding agent in it is idle: it finished its
+  turn, its session can be resumed, and you have not started typing the next prompt. An
+  agent that works, asks something or has a draft still gets the question.
+
 ### Fixed
 
 - Opening a project on an SSH host that was added with a port, such as `me@box:2222`, no

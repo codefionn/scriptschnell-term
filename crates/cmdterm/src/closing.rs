@@ -124,11 +124,12 @@ impl Workspace {
 }
 
 impl TerminalPanel {
-    /// What ends with this terminal, or `None` when its program exited or
-    /// its shell waits at a prompt. Jobs a shell runs in the background do
-    /// not count. Cold: reads the process table.
+    /// What ends with this terminal, or `None` when its program exited, its
+    /// shell waits at a prompt or its agent is idle in a session that can be
+    /// resumed. Jobs a shell runs in the background do not count. Cold:
+    /// reads the process table.
     pub fn running(&self) -> Option<Running> {
-        if self.session.exit_code().is_some() {
+        if self.session.exit_code().is_some() || self.idle_agent() {
             return None;
         }
         let certain = |name: String| {
@@ -137,8 +138,7 @@ impl TerminalPanel {
                 certain: true,
             })
         };
-        // A frozen agent resumes when its terminal shows, so to the user it
-        // still runs.
+        // An agent that resumes with input waiting for it goes on working.
         if self.freeze_state() != Freeze::Live {
             return certain(self.title());
         }

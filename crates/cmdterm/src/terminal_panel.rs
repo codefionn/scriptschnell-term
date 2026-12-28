@@ -607,6 +607,26 @@ impl TerminalPanel {
         self.shown_title.borrow()
     }
 
+    /// Whether an agent waits here at an empty prompt, after its turn or
+    /// since it started, in a session the app can resume: ending it loses
+    /// nothing. One that works, asks something or has a draft is not idle.
+    pub fn idle_agent(&self) -> bool {
+        let agent = self.agent_session.borrow();
+        let Some(agent) = agent.as_ref().filter(|agent| {
+            agent.session.is_some() && crate::agents::resume_command(agent).is_some()
+        }) else {
+            return false;
+        };
+        match self.freeze.get() {
+            Freeze::Stopped => true,
+            Freeze::Thawing => self.held.borrow().is_empty(),
+            Freeze::Live if self.session.agent_state() == crate::term::Attention::Done => true,
+            // The agent has not reported in this run. One in a remote
+            // session of an earlier run may be in the middle of a turn.
+            Freeze::Live => !agent.working && !self.attached && self.session.at_empty_prompt(),
+        }
+    }
+
     /// Since when the agent sat idle while hidden, as the last freeze check
     /// saw it.
     pub fn idle_since(&self) -> Option<Instant> {
