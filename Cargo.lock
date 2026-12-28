@@ -149,6 +149,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3738,7 +3739,7 @@ dependencies = [
  "objc2-quartz-core 0.2.2",
  "objc2-symbols",
  "objc2-uniform-type-identifiers",
- "objc2-user-notifications",
+ "objc2-user-notifications 0.2.2",
 ]
 
 [[package]]
@@ -3763,6 +3764,18 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-user-notifications"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -4816,7 +4829,7 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 [[package]]
 name = "schnellui"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -4832,9 +4845,11 @@ dependencies = [
  "icu_segmenter",
  "image",
  "ksni",
+ "naga",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
  "once_cell",
  "parking_lot 0.13.0",
  "parley",
@@ -4860,7 +4875,7 @@ dependencies = [
 [[package]]
 name = "schnellui-icons-md"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "md-icons",
  "schnellui",
@@ -4869,7 +4884,7 @@ dependencies = [
 [[package]]
 name = "schnellui-macro"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4880,7 +4895,7 @@ dependencies = [
 [[package]]
 name = "schnellui-view-parser"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5382,7 +5397,7 @@ version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
- "skrifa 0.50.0",
+ "skrifa 0.49.0",
  "yazi",
  "zeno",
 ]
@@ -5471,7 +5486,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.7",
  "windows-sys 0.61.2",

@@ -12,12 +12,18 @@ All notable changes to scriptschnell-term are in this file. The format is
   on each project's settings page, makes a paired machine, server, SSH host or VM a compute
   environment for agents with one pick, without typing its name and location.
 - `ssh://host:port/~/dir` locations start in the home folder on that host.
+- Screen readers read the text in the app's own text fields by character, word and line,
+  follow the caret and the selection there, and can move them.
+- On Linux, text selected in one of the app's text fields becomes the primary selection,
+  and a middle click in a field pastes it.
 
 ### Changed
 
 - Closing a tab or pane no longer asks when the coding agent in it is idle: it finished its
   turn, its session can be resumed, and you have not started typing the next prompt. An
   agent that works, asks something or has a draft still gets the question.
+- The app prefers DirectX 12 on Windows and Vulkan on Linux, with shaders compiled ahead of
+  time. Set `WGPU_BACKEND` to pick another backend.
 
 ### Fixed
 
@@ -28,6 +34,8 @@ All notable changes to scriptschnell-term are in this file. The format is
   code, a name or an SSH host right after opening the settings, for example to add a
   machine again that was not paired yet. The Keyboard page no longer crashes when you open
   the keymap list after changing a binding, or change an action that has several keys.
+
+- A frame that the system skipped no longer risks leaving outdated content in the next one.
 
 ## [0.1.8] - 2026-12-27
 

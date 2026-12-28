@@ -5621,7 +5621,7 @@ dependencies = [
  "objc2-quartz-core 0.2.2",
  "objc2-symbols",
  "objc2-uniform-type-identifiers",
- "objc2-user-notifications",
+ "objc2-user-notifications 0.2.2",
 ]
 
 [[package]]
@@ -5646,6 +5646,18 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-user-notifications"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -7071,7 +7083,7 @@ dependencies = [
 [[package]]
 name = "schnellui"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_winit",
@@ -7087,9 +7099,11 @@ dependencies = [
  "icu_segmenter",
  "image",
  "ksni",
+ "naga",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
  "once_cell",
  "parking_lot 0.13.0",
  "parley",
@@ -7115,7 +7129,7 @@ dependencies = [
 [[package]]
 name = "schnellui-icons-md"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "md-icons",
  "schnellui",
@@ -7124,7 +7138,7 @@ dependencies = [
 [[package]]
 name = "schnellui-macro"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7135,7 +7149,7 @@ dependencies = [
 [[package]]
 name = "schnellui-servo"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "cookie 0.18.4",
  "dpi",
@@ -7150,7 +7164,7 @@ dependencies = [
 [[package]]
 name = "schnellui-view-parser"
 version = "0.1.0"
-source = "git+https://github.com/codefionn/schnellui#a2cd0f9d2b6eb49f2eb507cd2554910096adb45e"
+source = "git+https://github.com/codefionn/schnellui#01b8713b8ae7934fc2dab45f879f57022d449c3a"
 dependencies = [
  "proc-macro2",
  "quote",
