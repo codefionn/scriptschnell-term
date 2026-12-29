@@ -961,6 +961,17 @@ impl EnvCommand {
     /// keeps the last `limit` bytes of stdout and of stderr each, and says
     /// how many bytes each printed in all.
     pub fn output_bounded(&self, timeout: Duration, limit: usize) -> io::Result<BoundedOutput> {
+        self.output_bounded_unless(timeout, limit, &|| false)
+    }
+
+    /// [`Self::output_bounded`], killing the command once `stop` returns
+    /// true, which it is asked every few milliseconds.
+    pub fn output_bounded_unless(
+        &self,
+        timeout: Duration,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<BoundedOutput> {
         let mut child = self
             .to_std()
             .stdin(Stdio::null())
@@ -1002,9 +1013,10 @@ impl EnvCommand {
             if let Some(status) = child.try_wait()? {
                 break (Some(status), false);
             }
-            if Instant::now() >= deadline {
+            let late = Instant::now() >= deadline;
+            if late || stop() {
                 let _ = child.kill();
-                break (child.wait().ok(), true);
+                break (child.wait().ok(), late);
             }
             std::thread::sleep(Duration::from_millis(20));
         };

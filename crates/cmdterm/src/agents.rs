@@ -511,14 +511,24 @@ Agents of all the app's terminals (none of these asks the user):
                         wait until the app sees it change (default 3600
                         seconds; exit 1 on timeout)
   locks [--json]        the locks agents hold or wait for
-  unlock NAME           free this terminal's hold on lock NAME, such as one
+  unlock NAME [--compute ENV]
+                        free this terminal's hold on lock NAME, such as one
                         a command left that was killed or runs on in the
-                        background
+                        background; --compute for a lock on ENV's machine
   run [OPTIONS] [--] COMMAND...
                         run COMMAND once it fits beside the other runs of
                         this machine: the app estimates its memory and
                         cores from past runs of similar commands and starts
                         it when they are free, also with --mutex
+      --compute ENV     run COMMAND on the compute environment ENV instead,
+                        once it fits beside the other runs of that machine;
+                        copy files there with compute push first. Several
+                        words run as they are, a single one as a line of
+                        the shell there. Output comes when COMMAND ends
+      --cwd DIR         with --compute: the folder there to start in
+                        (default: the environment's folder)
+      --timeout SECONDS with --compute: stop COMMAND after this long and
+                        exit with 124 (default and most 7200)
       --mutex NAME      also wait until NAME is free on this machine
       --estimate-ram SIZE
                         the memory COMMAND will likely need, instead of
@@ -552,7 +562,8 @@ or for good; later suggestions of only those keys then apply at once.
 On Linux the hard limits use systemd-run --user when it works; without it
 --cpus needs taskset, --max-ram limits address space (ulimit -v), and
 --cpu-quota and --max-tasks fail. Elsewhere only --reserve-ram and
---max-cpu-time work. run exits with COMMAND's status.
+--max-cpu-time work, and with --compute only --reserve-ram. run exits
+with COMMAND's status.
 Exit status 0 means done; 1 means the app refused (the message says why,
 403 when the user denied it); 2 means no control socket or bad arguments.
 USAGE
@@ -577,6 +588,14 @@ post_json() { call POST "$1" -H 'Content-Type: application/json' --data-binary "
 json() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' -e 's/\r//g' |
     awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
+}
+# Runs the exec request $2 on compute environment $1, prints the output and
+# exits with the command's status. $3 is a scratch file.
+compute_exec() {
+  call POST "/compute/$1/exec?format=text" -D "$3" \
+    -H 'Content-Type: application/json' --data-binary "$2"
+  status=$(tr -d '\r' < "$3" | awk -F': *' 'tolower($1) == "x-exit-code" { print $2 }')
+  exit "${status:-1}"
 }
 need() { [ "$1" -le "$2" ] || { usage >&2; exit 2; }; }
 fail() { echo "control: $*" >&2; exit 2; }
@@ -732,10 +751,7 @@ case $command in
         else
           head=$(mktemp) || exit 2
           trap 'rm -f "$head"' EXIT
-          call POST "/compute/$target/exec?format=text" -D "$head" \
-            -H 'Content-Type: application/json' --data-binary "{$fields}"
-          status=$(tr -d '\r' < "$head" | awk -F': *' 'tolower($1) == "x-exit-code" { print $2 }')
-          exit "${status:-1}"
+          compute_exec "$target" "{$fields}" "$head"
         fi
         ;;
       push|pull)
@@ -1003,12 +1019,30 @@ case $command in
   unlock)
     need 1 $#
     case $1 in ''|*[!A-Za-z0-9._-]*) fail "bad lock name $1" ;; esac
-    call DELETE "/locks/$1"; echo
+    case ${2:-} in
+      '') call DELETE "/locks/$1" ;;
+      --compute)
+        need 3 $#
+        case $3 in ''|*[!A-Za-z0-9._-]*) fail "bad compute environment $3" ;; esac
+        call DELETE "/locks/$1?compute=$3" ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    echo
     ;;
   run)
     mutex= procs= max_ram= reserve= keep_free=1073741824 cpus= quota= tasks= cpu_time= est_ram= est_cpus=
+    compute= cwd= timeout=
     while [ "$#" -gt 0 ]; do
       case $1 in
+        --compute)
+          need 2 $#
+          case $2 in ''|*[!A-Za-z0-9._-]*) fail "bad compute environment $2" ;; esac
+          compute=$2 ;;
+        --cwd) need 2 $#; cwd=$2 ;;
+        --timeout)
+          need 2 $#
+          case $2 in *[!0-9]*|'') fail "bad timeout $2" ;; esac
+          timeout=$2 ;;
         --mutex) need 2 $#; mutex=$2 ;;
         --estimate-ram) need 2 $#; est_ram=$(size "$2") || exit 2 ;;
         --estimate-cpus) need 2 $#; est_cpus=$2 ;;
@@ -1043,6 +1077,12 @@ case $command in
       '') ;;
       *[!0-9.]*|.*|*.*.*|*.) fail "bad --estimate-cpus $est_cpus, use a number such as 4 or 1.5" ;;
     esac
+    if [ -n "$compute" ]; then
+      [ -z "$max_ram$cpus$quota$tasks$cpu_time" ] ||
+        fail "--max-ram, --cpus, --cpu-quota, --max-tasks and --max-cpu-time do not work with --compute; use --reserve-ram"
+    elif [ -n "$cwd$timeout" ]; then
+      fail "--cwd and --timeout need --compute"
+    fi
     [ -n "$reserve" ] || reserve=$max_ram
     # The hard limits, in the environment this terminal runs in.
     vmem=
@@ -1075,16 +1115,19 @@ case $command in
     # likely use fits beside the other runs. Without a mutex it queues on
     # the machine alone.
     name=${mutex:-run}
-    what=${mutex:-room on this machine}
+    what=${mutex:-room on ${compute:-this machine}}
+    # The run around this one holds room here, not on a compute environment.
     nested=false
-    [ -z "${SCRIPTSCHNELL_TERM_RUN:-}" ] || nested=true
+    [ -z "${SCRIPTSCHNELL_TERM_RUN:-}" ] || [ -n "$compute" ] || nested=true
+    # The app knows the memory and cores of a compute environment.
+    place=${compute:+"\"compute\": \"$compute\", "}
     [ -n "$procs" ] || if [ -n "$mutex" ]; then procs=1; else procs=0; fi
     dir=$(mktemp -d) || exit 2
     trap 'rm -rf "$dir"' EXIT
     granted= refused=
     if mkfifo "$dir/lock"; then
-      printf '{"max_processes": %s, "ram": %s, "total_ram": %s, "keep_free": %s, "cpus": %s, "shell": %s, "estimate_ram": %s, "estimate_cpus": %s, "nested": %s, "command": "%s"}' \
-        "$procs" "${reserve:-0}" "$(total_ram)" "$keep_free" "$(cpu_count)" "$$" "${est_ram:-null}" "${est_cpus:-null}" "$nested" "$(json "$*")" > "$dir/body"
+      printf '{%s"max_processes": %s, "ram": %s, "total_ram": %s, "keep_free": %s, "cpus": %s, "shell": %s, "estimate_ram": %s, "estimate_cpus": %s, "nested": %s, "command": "%s"}' \
+        "$place" "$procs" "${reserve:-0}" "$(total_ram)" "$keep_free" "$(cpu_count)" "$$" "${est_ram:-null}" "${est_cpus:-null}" "$nested" "$(json "$*")" > "$dir/body"
       # The lock is held while this request stays open.
       printf 'header = "Authorization: Bearer %s"\n' "$SCRIPTSCHNELL_TERM_TOKEN" |
         curl -sS -N --fail-with-body -K - -H 'Expect:' -H 'Content-Type: application/json' \
@@ -1107,7 +1150,7 @@ case $command in
           'needs '*) echo "control: this command $line" >&2 ;;
           'held by '*'(this terminal)'*)
             echo "control: $held$line" >&2
-            echo "control: that command started in this terminal; if it is no longer needed, stop it, and if it is gone, free the lock with: control unlock $name" >&2 ;;
+            echo "control: that command started in this terminal; if it is no longer needed, stop it, and if it is gone, free the lock with: control unlock $name${compute:+ --compute $compute}" >&2 ;;
           'held by '*) echo "control: $held$line" >&2 ;;
           '') ;;
           *) refused=1; printf '%s\n' "$line" >&2 ;;
@@ -1116,11 +1159,28 @@ case $command in
       if [ -z "$granted" ]; then
         # An app that does not answer, or whose machine went away while
         # this waited, holds up no run without a mutex.
-        [ -z "$refused$mutex$reserve" ] || exit 1
+        [ -z "$refused$mutex$reserve$compute" ] || exit 1
         echo "control: the app did not answer; running without waiting" >&2
       fi
     elif [ -n "$mutex$reserve" ]; then
       exit 2
+    fi
+    if [ -n "$compute" ]; then
+      # One word is a line for the shell there; several run as they are.
+      if [ "$#" -eq 1 ]; then
+        line="\"$(json "$1")\""
+      else
+        line=
+        for word in "$@"; do line="$line, \"$(json "$word")\""; done
+        line="[${line#, }]"
+      fi
+      timeout=${timeout:-7200}
+      fields="\"command\": $line, \"timeout\": $timeout"
+      [ -z "$cwd" ] || fields="$fields, \"cwd\": \"$(json "$cwd")\""
+      # Closing this request, as when this shell is interrupted, stops the
+      # command.
+      ( max_time=$((timeout + 60)); compute_exec "$compute" "{$fields}" "$dir/head" ) 3<&-
+      exit $?
     fi
     times > "$dir/before"
     (
@@ -5241,6 +5301,125 @@ mod tests {
         let (code, _, err) = run(&["compute", "exec", "mine", "true"]);
         assert_eq!(code, Some(1));
         assert!(err.contains("there are box, other"), "{err}");
+    }
+
+    /// `control run --compute` runs its command on a compute environment,
+    /// under the locks of that machine.
+    #[cfg(unix)]
+    #[test]
+    fn the_control_client_runs_on_a_compute_environment_under_its_locks() {
+        let curl = Environment::Local.command("curl").arg("--version").output();
+        if !curl.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: no curl");
+            return;
+        }
+        let (dir, home) = home();
+        install_helpers(&home);
+        let server =
+            crate::control::start(&dir.path().join("extensions"), dir.path(), || {}).unwrap();
+        let control = server.control.clone();
+        let remote = dir.path().join("remote");
+        std::fs::create_dir_all(remote.join("sub")).unwrap();
+        control.publish_compute(crate::control::ComputeConfig {
+            global: vec![crate::state::ComputeEnv {
+                name: "box".into(),
+                location: remote.to_string_lossy().into_owned(),
+                shell: None,
+            }],
+            ..Default::default()
+        });
+        // The terminal is on another machine than the environment.
+        let token = control.register(crate::control::Terminal {
+            project_id: None,
+            project: "app".into(),
+            worktree: "/src/app".into(),
+            machine: "desk".into(),
+            kind: "ssh",
+        });
+        let socket = control.socket().to_string_lossy().into_owned();
+        let run = |args: &[&str]| {
+            let vars = [
+                ("SCRIPTSCHNELL_TERM_SOCKET", socket.as_str()),
+                ("SCRIPTSCHNELL_TERM_TOKEN", token.as_str()),
+            ];
+            let out = run_helper(dir.path(), CONTROL_PATH, args, &vars);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let both = format!("{text}{}", String::from_utf8_lossy(&out.stderr));
+            (out.status.code(), text, both)
+        };
+        // One word is a shell line, several keep their quoting.
+        let (code, out, all) = run(&[
+            "run",
+            "--compute",
+            "box",
+            "--",
+            "pwd; echo oops >&2; exit 3",
+        ]);
+        assert_eq!(code, Some(3), "{all}");
+        assert!(out.contains("remote\noops\n"), "{all}");
+        let (code, out, all) = run(&[
+            "run",
+            "--compute",
+            "box",
+            "--cwd",
+            "sub",
+            "sh",
+            "-c",
+            "pwd; echo \"$1\"",
+            "sh",
+            "it's  so",
+        ]);
+        assert_eq!(code, Some(0), "{all}");
+        assert!(out.ends_with("remote/sub\nit's  so\n"), "{all}");
+        let (code, _, all) = run(&["run", "--compute", "box", "--timeout", "1", "sleep", "5"]);
+        assert_eq!(code, Some(124), "{all}");
+        let (code, _, all) = run(&["run", "--compute", "nope", "true"]);
+        assert_eq!(code, Some(1), "{all}");
+        assert!(all.contains("there are box"), "{all}");
+        for wrong in [
+            &["run", "--compute", "box", "--max-ram", "1G", "true"][..],
+            &["run", "--cwd", "sub", "true"],
+            &["run", "--compute", "a/b", "true"],
+        ] {
+            assert_eq!(run(wrong).0, Some(2), "{wrong:?}");
+        }
+
+        // The lock is the environment's machine's: a run of the terminal's
+        // own machine passes it, and a killed client stops its command.
+        let mut held = Environment::Local
+            .command("sh")
+            .arg(dir.path().join(CONTROL_PATH))
+            .args(["run", "--compute", "box", "--mutex", "m", "--"])
+            .arg("echo $$ > pid; exec sleep 60")
+            .var("SCRIPTSCHNELL_TERM_SOCKET", &socket)
+            .var("SCRIPTSCHNELL_TERM_TOKEN", &token)
+            .to_std();
+        let mut held = std::os::unix::process::CommandExt::process_group(&mut held, 0)
+            .spawn()
+            .unwrap();
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let pid = || std::fs::read_to_string(remote.join("pid")).unwrap_or_default();
+        wait_for("started", &|| pid().ends_with('\n'));
+        let locks = run(&["locks"]).1;
+        assert!(
+            locks.contains("local") && !locks.contains("desk"),
+            "{locks}"
+        );
+        assert_eq!(run(&["run", "--mutex", "m", "true"]).0, Some(0));
+        let group = rustix::process::Pid::from_child(&held);
+        rustix::process::kill_process_group(group, rustix::process::Signal::TERM).unwrap();
+        let _ = held.wait();
+        let sleeper = rustix::process::Pid::from_raw(pid().trim().parse().unwrap()).unwrap();
+        wait_for("stopped", &|| {
+            rustix::process::test_kill_process(sleeper).is_err()
+        });
+        wait_for("freed", &|| run(&["locks"]).1.is_empty());
     }
 
     /// `control settings`, `settings-search` and `set` read, search and

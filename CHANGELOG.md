@@ -12,6 +12,10 @@ All notable changes to scriptschnell-term are in this file. The format is
   on each project's settings page, makes a paired machine, server, SSH host or VM a compute
   environment for agents with one pick, without typing its name and location.
 - `ssh://host:port/~/dir` locations start in the home folder on that host.
+- `control run --compute ENV` runs a build or test on a compute environment and staggers it
+  with the other runs on that machine, by estimated memory and cores and with `--mutex`.
+  `--cwd` and `--timeout` set the folder there and the longest run, and
+  `control unlock NAME --compute ENV` frees a lock there.
 - Screen readers read the text in the app's own text fields by character, word and line,
   follow the caret and the selection there, and can move them.
 - On Linux, text selected in one of the app's text fields becomes the primary selection,
@@ -32,6 +36,8 @@ All notable changes to scriptschnell-term are in this file. The format is
 - Closing a tab or pane no longer asks when the coding agent in it is idle: it finished its
   turn, its session can be resumed, and you have not started typing the next prompt. An
   agent that works, asks something or has a draft still gets the question.
+- `control compute exec` stops its command when the client is interrupted, instead of letting
+  it run until its timeout.
 - The app prefers DirectX 12 on Windows and Vulkan on Linux, with shaders compiled ahead of
   time. Set `WGPU_BACKEND` to pick another backend.
 

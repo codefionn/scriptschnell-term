@@ -229,6 +229,7 @@ sh $control send --worktree 'rebasing in 5 minutes'   # also --project, --all
 sh $control send reviewer --untrusted-file issue.txt 'issue 412 as filed, triage it'
 sh $control run -- cargo test                 # starts once its estimated memory is free
 sh $control run --mutex cargo -- cargo test   # also take turns on the lock cargo
+sh $control run --compute gpu -- cargo test   # on a compute environment, see below
 ```
 
 - Messages to you arrive with your next tool call. When you sit idle at your prompt, the
@@ -258,12 +259,18 @@ sh $control compute ls gpu src                       # the files of src there, a
 sh $control compute push gpu ./model runs --exclude '*.ckpt'   # ./model into runs/ there
 sh $control compute exec gpu --cwd runs/model -- 'python train.py --epochs 3'
 sh $control compute pull gpu runs/model/out ./results   # out/ back into ./results/
+sh $control run --compute gpu --cwd app -- cargo test   # exec that waits for room there
 ```
 
 - `exec` prints the command's output and exits with its status, 124 after
   `--timeout` (default 600 seconds, up to 7200). `--json` prints stdout, stderr and
   the status as JSON. A Windows host runs PowerShell instead of bash, so write the
   command for it there.
+- Run builds and test suites there through `run --compute ENV`, which staggers them with
+  the other runs on that machine, with `--mutex` and the estimates as here. It copies
+  nothing: push the files first. It takes `--cwd` and `--timeout` (default 7200 seconds)
+  and refuses `--max-ram` and the other hard limits. Several words run as they are; pass
+  a shell line with `&&` or `|` as one quoted word.
 - Relative paths there start in the environment's folder; here, in your current one.
   `--replace` removes the destination's copy first, so no stale files stay.
 - Your side of a copy stays inside your sandbox: copy out what you can read, into

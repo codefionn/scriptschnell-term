@@ -101,6 +101,7 @@ heavy build locks without approval prompts:
 - `control run --mutex cargo --max-ram 8GiB -- cargo test`: queues heavy commands behind a
   named per-machine lock and caps RAM, CPU cores (`--cpus`), CPU quota (`--cpu-quota`)
   and task count (`--max-tasks`). `control locks` shows who holds or waits on locks.
+  `--compute ENV` runs the command on a compute environment, under that machine's locks.
 
 ## Debug browser, change request and extension tools
 

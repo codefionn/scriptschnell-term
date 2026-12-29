@@ -17,6 +17,9 @@ pub(super) struct Given {
     pub cores: Option<f64>,
     /// It runs inside another `control run`, whose estimate covers it.
     pub nested: bool,
+    /// The compute environment it runs on, by name; `None` for the
+    /// terminal's own machine.
+    pub compute: Option<String>,
 }
 
 /// The process on the other end of a control connection, as this
@@ -34,19 +37,21 @@ pub(super) fn client_pid(_stream: &Stream) -> Option<u32> {
 
 impl Control {
     /// What `request` will likely use: what its caller said, else what
-    /// similar commands used before in `terminal`'s project and kind.
+    /// similar commands used before in `terminal`'s project and in
+    /// environments of `kind`.
     pub(super) fn demand(
         &self,
         request: &super::bus::LockRequest,
         given: &Given,
         terminal: &Terminal,
+        kind: &str,
     ) -> Demand {
         if given.nested {
             return Demand::default();
         }
         let learned = match (given.ram, given.cores) {
             (Some(_), Some(_)) => None,
-            _ => (self.estimates).estimate(&request.command, &terminal.project, terminal.kind),
+            _ => (self.estimates).estimate(&request.command, &terminal.project, kind),
         };
         let ram = given.ram.or(learned.and_then(|e| e.ram)).unwrap_or(0);
         let mut cores = (given.cores)

@@ -114,7 +114,8 @@ It prints JSON:
   (which needs `restrict_network` off), none of this applies, and neither does it
   on macOS, Windows or a remote machine, where `localhost` is the host's already.
 - Machines the user set up for agents (`sh ~/.local/share/cmdterm/control compute`
-  lists them) run commands outside your sandbox: `control compute exec NAME -- CMD`.
+  lists them) run commands outside your sandbox: `control compute exec NAME -- CMD`,
+  or `control run --compute NAME -- CMD` for builds and tests, which wait for room there.
   Copies to and from them (`control compute push` and `pull`) read and write on your
   side only what your sandbox allows, so a refused copy here is the sandbox, not the
   other machine.

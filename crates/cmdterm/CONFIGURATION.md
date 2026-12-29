@@ -1678,7 +1678,8 @@ without asking: adding one is your consent. `control compute` lists the ones the
 terminal's project may use, `control compute ls gpu src` lists a folder there,
 `control compute exec gpu -- 'make -j16 test'` runs a command there and exits with its
 status (`--timeout`, default 600 seconds, up to 7200; `--json` for stdout, stderr and
-status as JSON; the answer keeps the last MiB of each), `control compute push gpu
+status as JSON; the answer keeps the last MiB of each; closing the connection stops the
+command), `control compute push gpu
 ./data runs --exclude '*.tmp'` copies a file or folder of the terminal into `runs`
 there, keeping its name, and `control compute pull gpu runs/out .` copies one back.
 `--replace` removes what the destination holds under that name first. The terminal's
@@ -1686,7 +1687,8 @@ side of a copy runs as a command of the terminal's own environment: in a sandbox
 reads and writes only what the sandbox lets it, and in a devcontainer it sees the
 container's files. The API is `GET /v1/compute`, `GET /v1/compute/NAME/files?path=`,
 `POST /v1/compute/NAME/exec` (`{"command": "...", "cwd": "...", "timeout": 600}`; with
-`?format=text` the body is the output and `X-Exit-Code` the status) and `POST
+`?format=text` the body is the output and `X-Exit-Code` the status; `command` may also be
+a list of words, which run as they are) and `POST
 /v1/compute/NAME/push` or `/pull` (`{"from": "...", "to": "...", "exclude": [],
 "replace": false}`).
 
@@ -1864,6 +1866,20 @@ sandbox, `--cpus` uses `taskset`, `--max-ram` limits address space with `ulimit 
 `--cpu-quota` and `--max-tasks` fail. On macOS only `--reserve-ram` and `--max-cpu-time`
 work. `control locks` lists who holds and waits for what.
 
+`control run --compute ENV -- COMMAND` runs the command on a compute environment instead,
+once it fits beside the other runs on that machine, whose memory (a container's limit
+where it has one) and cores the app asks for once. Locks, reservations and estimates
+count there, together with the runs of terminals on that machine. The estimates come from
+runs elsewhere: these runs add nothing to them. It copies no files; use `control compute
+push` and `pull`. Several words run as they are, a single one is a line for the shell
+there. `--cwd DIR` is the folder to start in and `--timeout SECONDS` ends the command with
+status 124 (7200 by default, which is also the most). The output, the last MiB of it, comes
+when the command ends. `--max-ram`, `--cpus`, `--cpu-quota`, `--max-tasks` and
+`--max-cpu-time` are refused. `control unlock NAME --compute ENV` frees a hold there.
+Interrupting the client frees the lock and stops the command, with all its processes on
+remote machines and VMs. On an SSH host the app only ends its `ssh`, and on this machine
+only the process it started, so what does not notice that may run on.
+
 The API is HTTP/1.1, one request per connection, with `Authorization: Bearer
 $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 
@@ -1899,8 +1915,8 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `GET /messages` | The inbox, marked read. `?peek=1` leaves it, `wait=SECONDS` (up to 7200) waits for the first message, `format=text`, `hook&event=EVENT` (hook JSON with the messages as `additionalContext`; `shape=flat` puts it at the top level, `shape=text` sends plain text) or `stop` (a Stop hook's block while messages wait). 410 when this terminal's agent has not joined |
 | `GET /locks` | Every lock with its machine, capacity, holders and those waiting, each with its `estimate` and the memory its processes hold (`used`) where known; `?format=text` for lines |
 | `POST /runs/done` | Body `{"shell": PID, "status": N, "cpu": SECONDS}`: the held run of this terminal whose `control run` shell is `PID` ended. The app records it for the estimates unless the command did not start (126, 127); a status from 128 up counts only its memory. Returns `{"recorded": true}` |
-| `POST /locks/NAME` | Body `{"max_processes": 1, "ram": BYTES, "total_ram": BYTES, "keep_free": BYTES, "cpus": N, "shell": PID, "estimate_ram": BYTES, "estimate_cpus": N, "nested": false, "command": "..."}`, each optional: queue for the lock. `shell` is the PID of the client's shell, which the app finds the command's processes by. The response streams `waiting N` with a `held by ID for AGE: COMMAND` line per holder it waits for (`ID (this terminal)` for the caller's own), and a `needs about SIZE and N cores (SOURCE), ...` line first when the estimate is what waits, then `granted`, and stays open while the lock is held, with an empty line every 10 seconds without other news; closing the connection frees it, and `released` ends it when the hold went away. 409 when the lock runs with another `max_processes`, 413 when `ram` exceeds what the machine has |
-| `DELETE /locks/NAME` | Frees the holds the caller's terminal has on lock `NAME` of its machine; its waiting requests stay. Answers `{"lock": NAME, "freed": N}` |
+| `POST /locks/NAME` | Body `{"compute": "gpu", "max_processes": 1, "ram": BYTES, "total_ram": BYTES, "keep_free": BYTES, "cpus": N, "shell": PID, "estimate_ram": BYTES, "estimate_cpus": N, "nested": false, "command": "..."}`, each optional: queue for the lock. `compute` names the compute environment the command runs on: the lock is then one of that machine, and the app fills in its `total_ram` and `cpus`. `shell` is the PID of the client's shell, which the app finds the command's processes by. The response streams `waiting N` with a `held by ID for AGE: COMMAND` line per holder it waits for (`ID (this terminal)` for the caller's own), and a `needs about SIZE and N cores (SOURCE), ...` line first when the estimate is what waits, then `granted`, and stays open while the lock is held, with an empty line every 10 seconds without other news; closing the connection frees it, and `released` ends it when the hold went away. 409 when the lock runs with another `max_processes`, 413 when `ram` exceeds what the machine has |
+| `DELETE /locks/NAME` | Frees the holds the caller's terminal has on lock `NAME` of its machine; its waiting requests stay. `?compute=ENV` frees those on that compute environment's machine instead. Answers `{"lock": NAME, "freed": N}` |
 
 An agent is `"claude"`, `"codex"`, `"opencode"`, `"pi"`, `"copilot"`, `"qwen"`,
 `"gemini"`, `"kimi"`, `"vibe"`, `"agy"` or an extension agent's name, or `{"agent": "claude",

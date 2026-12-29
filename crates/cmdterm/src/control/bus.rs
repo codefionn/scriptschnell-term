@@ -189,6 +189,8 @@ pub(super) struct Join {
 #[derive(Clone, Debug, Default)]
 pub(super) struct LockRequest {
     pub name: String,
+    /// The machine the command runs on; `None` for the terminal's own.
+    pub machine: Option<String>,
     /// Holders at once; 0 for no bound.
     pub capacity: usize,
     /// Memory to reserve, in bytes.
@@ -743,7 +745,7 @@ impl Bus {
             return Err((
                 413,
                 format!(
-                    "{} asked for, but this machine has {} for jobs ({} minus {} kept free)",
+                    "{} asked for, but the machine has {} for jobs ({} minus {} kept free)",
                     bytes(request.ram),
                     bytes(budget),
                     bytes(request.total_ram),
@@ -751,7 +753,8 @@ impl Bus {
                 ),
             ));
         }
-        let key = (peer.terminal.machine.clone(), request.name.clone());
+        let machine = (request.machine).unwrap_or_else(|| peer.terminal.machine.clone());
+        let key = (machine, request.name.clone());
         let ticket = Ticket {
             n: self.next_ticket + 1,
             token: token.to_owned(),
@@ -861,14 +864,15 @@ impl Bus {
         lines
     }
 
-    /// Frees the holds `token`'s terminal has on lock `name` of its
-    /// machine, such as one a killed command left behind. Its waiting
-    /// requests stay. Returns how many it freed.
-    pub fn unlock(&mut self, token: &str, name: &str) -> usize {
+    /// Frees the holds `token`'s terminal has on lock `name` of
+    /// `machine`, by default its own, such as one a killed command left
+    /// behind. Its waiting requests stay. Returns how many it freed.
+    pub fn unlock(&mut self, token: &str, name: &str, machine: Option<String>) -> usize {
         let Some(peer) = self.peers.get(token) else {
             return 0;
         };
-        let key = (peer.terminal.machine.clone(), name.to_owned());
+        let machine = machine.unwrap_or_else(|| peer.terminal.machine.clone());
+        let key = (machine, name.to_owned());
         let Some(group) = self.groups.get_mut(&key) else {
             return 0;
         };
@@ -1546,9 +1550,9 @@ mod tests {
         );
         assert!(bus.blockers(first, "a").is_empty());
         // Another terminal cannot free it; waiting requests stay.
-        assert_eq!(bus.unlock("b", "cargo"), 0);
-        assert_eq!(bus.unlock("a", "other"), 0);
-        assert_eq!(bus.unlock("a", "cargo"), 1);
+        assert_eq!(bus.unlock("b", "cargo", None), 0);
+        assert_eq!(bus.unlock("a", "other", None), 0);
+        assert_eq!(bus.unlock("a", "cargo", None), 1);
         assert_eq!(bus.hold(first), None);
         assert_eq!(bus.hold(mine), Some(Hold::Held));
         assert_eq!(bus.hold(theirs), Some(Hold::Waiting(0)));
@@ -1624,6 +1628,24 @@ mod tests {
         assert_eq!(bus.hold(busy), Some(Hold::Waiting(0)));
         bus.release(first);
         assert_eq!(bus.hold(busy), Some(Hold::Held));
+    }
+
+    #[test]
+    fn runs_on_a_compute_environment_count_on_its_machine() {
+        let mut bus = bus();
+        let on = |machine: &str| LockRequest {
+            machine: Some(machine.into()),
+            ..lock("cargo", 1, 10 << 30)
+        };
+        let here = bus.enqueue("a", lock("cargo", 1, 10 << 30)).unwrap();
+        let there = bus.enqueue("a", on("gpu")).unwrap();
+        let next = bus.enqueue("b", on("gpu")).unwrap();
+        assert_eq!(bus.hold(here), Some(Hold::Held));
+        assert_eq!(bus.hold(there), Some(Hold::Held));
+        assert_eq!(bus.hold(next), Some(Hold::Waiting(0)));
+        assert_eq!(bus.unlock("a", "cargo", Some("gpu".into())), 1);
+        assert_eq!(bus.hold(here), Some(Hold::Held));
+        assert_eq!(bus.hold(next), Some(Hold::Held));
     }
 
     #[test]

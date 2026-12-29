@@ -10,6 +10,8 @@
 //!   "timeout": 600}` runs a command in bash there, or in PowerShell on a
 //!   Windows host, and answers with its exit status and output. With
 //!   `?format=text` the body is the output alone and `X-Exit-Code` the status.
+//!   `command` is a line for that shell, or a list of words, which are quoted
+//!   for it. The command is stopped when the client closes the connection.
 //! - `POST /v1/compute/<name>/push` and `/pull` with `{"from": "...",
 //!   "to": "...", "exclude": [...], "replace": false}` copy a file or folder
 //!   into a folder on the other side, keeping its name.
@@ -20,6 +22,7 @@
 //! adding an environment is the user's consent to its use.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -48,6 +51,21 @@ pub(super) enum Shell {
         program: &'static str,
         home: String,
     },
+}
+
+/// What a compute environment has for `control run` commands, 0 where
+/// unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Room {
+    pub ram: u64,
+    pub cpus: u32,
+}
+
+/// Where a `control run --compute` command runs, as the locks count it.
+pub(super) struct Place {
+    pub machine: String,
+    pub kind: &'static str,
+    pub room: Room,
 }
 
 const DEFAULT_TIMEOUT: u64 = 600;
@@ -109,6 +127,74 @@ pub(super) fn resolve(
         target.program = Some(program.to_owned());
     }
     Some((env, path.to_string_lossy().into_owned()))
+}
+
+/// Prints the cores, the memory in bytes and the container's memory limit,
+/// `max` or nothing without one.
+const ROOM_POSIX: &str = r#"n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)
+if [ -r /proc/meminfo ]; then m=$(awk '/^MemTotal:/ { printf "%.0f", $2 * 1024 }' /proc/meminfo); else m=$(sysctl -n hw.memsize 2>/dev/null); fi
+echo "${n:-0} ${m:-0} $(cat /sys/fs/cgroup/memory.max 2>/dev/null)""#;
+
+/// [`ROOM_POSIX`] in PowerShell, whose hosts have no such limit.
+const ROOM_POWERSHELL: &str = "[Console]::Out.Write([string][Environment]::ProcessorCount + ' ' + (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory)";
+
+/// What `target` has, `None` when it did not say.
+fn room(target: &Target) -> Option<Room> {
+    let command = match &target.shell {
+        Shell::Posix => target.env.command("sh").args(["-c", ROOM_POSIX]),
+        Shell::PowerShell { program, .. } => powershell(&target.env, program, ROOM_POWERSHELL),
+    };
+    let out = command.output_bounded(QUICK, 4096).ok()?;
+    parse_room(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_room(text: &str) -> Option<Room> {
+    let mut words = text.split_whitespace();
+    let cpus = words.next()?.parse().ok()?;
+    let ram: u64 = words.next()?.parse().ok()?;
+    let limit = words.next().and_then(|word| word.parse::<u64>().ok());
+    Some(Room {
+        ram: limit.map_or(ram, |limit| ram.min(limit)),
+        cpus,
+    })
+}
+
+/// `words` as a line of `shell` that runs exactly them.
+fn command_line(shell: &Shell, words: &[&str]) -> String {
+    let plain = |word: &str| {
+        !word.is_empty()
+            && (word.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-_./:=+".contains(&b))
+    };
+    let mut line = String::new();
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            line.push(' ');
+        }
+        match shell {
+            // A first word with `=` would be an assignment.
+            Shell::Posix if plain(word) && (i > 0 || !word.contains('=')) => line.push_str(word),
+            Shell::Posix => {
+                line.push('\'');
+                line.push_str(&word.replace('\'', "'\\''"));
+                line.push('\'');
+            }
+            // PowerShell splits a parameter such as `-Dx.y=1` at the dot.
+            Shell::PowerShell { .. }
+                if plain(word)
+                    && !(word.starts_with('-') && word.contains(['.', ':', '=']))
+                    && (i > 0 || word.as_bytes()[0].is_ascii_alphabetic()) =>
+            {
+                line.push_str(word);
+            }
+            Shell::PowerShell { .. } => {
+                if i == 0 {
+                    line.push_str("& ");
+                }
+                line.push_str(&ps_quote(word));
+            }
+        }
+    }
+    line
 }
 
 /// `script` as PowerShell's `-EncodedCommand` takes it: base64 of UTF-16LE.
@@ -310,6 +396,7 @@ impl Control {
         let mut state = self.lock();
         if state.compute != config {
             state.shells.clear();
+            state.rooms.clear();
         }
         state.compute = config;
     }
@@ -338,7 +425,8 @@ impl Control {
             ("POST", [name, "exec"]) => match self.target(terminal, name) {
                 Ok(target) => {
                     let text = request.query("format").as_deref() == Some("text");
-                    exec(&target, &request.body, text)
+                    let gone = || request.gone.load(Ordering::Acquire);
+                    exec(&target, &request.body, text, &gone)
                 }
                 Err(response) => response,
             },
@@ -388,8 +476,42 @@ impl Control {
         Response::json(200, &json!({ "environments": list }))
     }
 
-    /// The environment `name` that `terminal` may use, with its shell.
-    fn target(&self, terminal: &Terminal, name: &str) -> Result<Target, Response> {
+    /// The machine of the environment `name` that `terminal` may use, as
+    /// locks name it.
+    pub(super) fn compute_machine(
+        &self,
+        terminal: &Terminal,
+        name: &str,
+    ) -> Result<String, Response> {
+        let (_, env, _) = self.entry(terminal, name)?;
+        Ok(env.base().label().to_owned())
+    }
+
+    /// Where a run on the environment `name` counts, and what that machine
+    /// has, which is asked once.
+    pub(super) fn compute_place(&self, terminal: &Terminal, name: &str) -> Result<Place, Response> {
+        let target = self.target(terminal, name)?;
+        let key = shell_key(&target.entry);
+        let known = self.lock().rooms.get(&key).copied();
+        let room = known.or_else(|| {
+            let found = room(&target)?;
+            self.lock().rooms.insert(key, found);
+            Some(found)
+        });
+        Ok(Place {
+            machine: target.env.base().label().to_owned(),
+            kind: kind(&target.env),
+            room: room.unwrap_or_default(),
+        })
+    }
+
+    /// The entry `name` that `terminal` may use, with its environment and
+    /// folder.
+    fn entry(
+        &self,
+        terminal: &Terminal,
+        name: &str,
+    ) -> Result<(ComputeEnv, Environment, String), Response> {
         if !crate::state::valid_compute_name(name) {
             return Err(Response::error(400, "bad compute environment name"));
         }
@@ -419,7 +541,13 @@ impl Control {
                 ),
             ));
         };
-        let key = format!("{}\n{:?}", entry.location, entry.shell);
+        Ok((entry.clone(), env, dir))
+    }
+
+    /// The environment `name` that `terminal` may use, with its shell.
+    fn target(&self, terminal: &Terminal, name: &str) -> Result<Target, Response> {
+        let (entry, env, dir) = self.entry(terminal, name)?;
+        let key = shell_key(&entry);
         let known = self.lock().shells.get(&key).cloned();
         let shell = match known {
             Some(shell) => shell,
@@ -430,12 +558,33 @@ impl Control {
             }
         };
         Ok(Target {
-            entry: entry.clone(),
+            entry,
             env,
             dir,
             shell,
         })
     }
+}
+
+/// The key of what the app found out about `entry`'s machine.
+fn shell_key(entry: &ComputeEnv) -> String {
+    format!("{}\n{:?}", entry.location, entry.shell)
+}
+
+/// The `command` of an exec body as a line of `shell`, empty without one.
+fn command_of(body: &Value, shell: &Shell) -> Result<String, String> {
+    let Some(Value::Array(words)) = body.get("command") else {
+        return Ok(field(body, "command", MAX_COMMAND)?
+            .unwrap_or_default()
+            .to_owned());
+    };
+    let words: Option<Vec<&str>> = words.iter().map(Value::as_str).collect();
+    let words = words.ok_or("command must be a string or a list of strings")?;
+    let line = command_line(shell, &words);
+    if line.len() > MAX_COMMAND || line.contains('\0') {
+        return Err("command is too long or holds a NUL byte".to_owned());
+    }
+    Ok(line)
 }
 
 /// `GET /v1/compute/<name>/files`: the entries of a folder, or the one
@@ -544,20 +693,19 @@ foreach ($f in $items) {
 /// stderr into stdout when `$3` is 1.
 const EXEC_POSIX: &str = r#"b=$(x "$1"); c=$(x "$2"); if [ -n "$b" ]; then cd -- "$b" || exit 126; fi; if [ -n "$c" ]; then cd -- "$c" || exit 126; fi; if [ "$3" = 1 ]; then exec 2>&1; fi; if command -v bash >/dev/null 2>&1; then exec bash -c "$4"; else exec sh -c "$4"; fi"#;
 
-/// `POST /v1/compute/<name>/exec`.
-fn exec(target: &Target, body: &[u8], text: bool) -> Response {
+/// `POST /v1/compute/<name>/exec`. The command is killed once `gone` says
+/// that nobody waits for its answer.
+fn exec(target: &Target, body: &[u8], text: bool, gone: &dyn Fn() -> bool) -> Response {
     let body: Value = match serde_json::from_slice(body) {
         Ok(body @ Value::Object(_)) => body,
         Ok(_) => return Response::error(400, "the body is a JSON object"),
         Err(error) => return Response::error(400, &format!("body is not JSON: {error}")),
     };
     let (command, cwd) = match (
-        field(&body, "command", MAX_COMMAND),
+        command_of(&body, &target.shell),
         field(&body, "cwd", MAX_PATH),
     ) {
-        (Ok(Some(command)), Ok(cwd)) if !command.trim().is_empty() => {
-            (command, cwd.unwrap_or_default())
-        }
+        (Ok(command), Ok(cwd)) if !command.trim().is_empty() => (command, cwd.unwrap_or_default()),
         (Err(message), _) | (_, Err(message)) => return Response::error(400, &message),
         _ => return Response::error(400, "say what to run in \"command\""),
     };
@@ -583,7 +731,7 @@ fn exec(target: &Target, body: &[u8], text: bool) -> Response {
                 target.dir.as_str(),
                 cwd,
                 if text { "1" } else { "0" },
-                command,
+                command.as_str(),
             ])
         }
         Shell::PowerShell { program, home } => {
@@ -601,7 +749,7 @@ fn exec(target: &Target, body: &[u8], text: bool) -> Response {
             powershell(&target.env, program, &script)
         }
     };
-    let out = match run.output_bounded(Duration::from_secs(timeout), OUTPUT_LIMIT) {
+    let out = match run.output_bounded_unless(Duration::from_secs(timeout), OUTPUT_LIMIT, gone) {
         Ok(out) => out,
         Err(error) => return Response::error(500, &format!("could not start: {error}")),
     };
@@ -846,6 +994,36 @@ mod tests {
             .collect();
         assert_eq!(String::from_utf16(&units).unwrap(), "é'x");
         assert_eq!(ps_quote("it's"), "'it''s'");
+    }
+
+    #[test]
+    fn words_become_a_line_that_runs_exactly_them() {
+        let posix = |words: &[&str]| command_line(&Shell::Posix, words);
+        assert_eq!(posix(&["cargo", "test", "-p", "x"]), "cargo test -p x");
+        assert_eq!(
+            posix(&["sh", "-c", "echo 'a b'; exit 3", ""]),
+            r"sh -c 'echo '\''a b'\''; exit 3' ''"
+        );
+        assert_eq!(posix(&["A=1", "B=2"]), "'A=1' B=2");
+        let shell = Shell::PowerShell {
+            program: "pwsh",
+            home: "C:\\Users\\me".into(),
+        };
+        let pwsh = |words: &[&str]| command_line(&shell, words);
+        assert_eq!(pwsh(&["dotnet", "test", "-v"]), "dotnet test -v");
+        assert_eq!(
+            pwsh(&["C:\\my tools\\x.exe", "it's", "-Dx.y=1"]),
+            "& 'C:\\my tools\\x.exe' 'it''s' '-Dx.y=1'"
+        );
+    }
+
+    #[test]
+    fn a_containers_memory_limit_counts_as_its_memory() {
+        let room = |ram, cpus| Some(Room { ram, cpus });
+        assert_eq!(parse_room("8 1000 max\n"), room(1000, 8));
+        assert_eq!(parse_room("8 1000 400\n"), room(400, 8));
+        assert_eq!(parse_room("8 1000"), room(1000, 8));
+        assert_eq!(parse_room("sh: not found"), None);
     }
 
     #[test]

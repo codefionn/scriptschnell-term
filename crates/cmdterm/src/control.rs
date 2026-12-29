@@ -489,6 +489,8 @@ struct State {
     /// How each compute environment runs commands, by location and shell
     /// setting, once found.
     shells: HashMap<String, compute::Shell>,
+    /// The memory and cores of each, by the same key, once found.
+    rooms: HashMap<String, compute::Room>,
 }
 
 /// A call of an extension's tool, for the UI thread to run.
@@ -1256,7 +1258,14 @@ impl Control {
                 }
             }
             ("DELETE", ["v1", "locks", name]) => {
-                let freed = self.lock().bus.unlock(token, name);
+                let machine = match request.query("compute") {
+                    Some(compute) => match self.compute_machine(&terminal, &compute) {
+                        Ok(machine) => Some(machine),
+                        Err(response) => return response,
+                    },
+                    None => None,
+                };
+                let freed = self.lock().bus.unlock(token, name, machine);
                 if freed > 0 {
                     self.bus_changed.notify_all();
                 }
@@ -1827,7 +1836,8 @@ impl Control {
     }
 
     /// Answers one connection. `POST /v1/locks/NAME` keeps it open while
-    /// the lock is held; the others answer once.
+    /// the lock is held; the others answer once. A command on a compute
+    /// environment ends when its client closes the connection.
     fn serve(&self, request: &Request, stream: &mut Stream) {
         let path = request.path.split('?').next().unwrap_or("");
         if request.method == "POST"
@@ -1842,19 +1852,37 @@ impl Control {
             self.lock().bus.touch(token);
             return self.hold(token, &percent_decode(name), &request.body, stream);
         }
+        if request.method == "POST"
+            && path.starts_with("/v1/compute/")
+            && path.ends_with("/exec")
+            && let Ok(watch) = stream.try_clone()
+        {
+            let _ = watch.set_read_timeout(None);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    read_to_close(watch);
+                    request.gone.store(true, Ordering::Release);
+                });
+                let _ = self.handle(request).write(stream);
+                // Ends the read above.
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            });
+            return;
+        }
         let _ = self.handle(request).write(stream);
     }
 
     /// `POST /v1/locks/NAME` with `{"max_processes": 1, "ram": bytes,
     /// "total_ram": bytes, "keep_free": bytes, "command": "..."}`: queues
-    /// for the lock and streams lines: `waiting N` while N requests are
+    /// for the lock, on the machine of the compute environment that
+    /// `"compute"` names when it is there, and streams lines: `waiting N` while N requests are
     /// ahead, each followed by a `held by ...` line per request it waits
     /// for, `granted` once held and `released` when the terminal closed or
     /// `DELETE /v1/locks/NAME` freed it. An empty line follows every
     /// [`LOCK_PULSE`] without other news. The client closing the connection
     /// gives the lock back at once.
     fn hold(&self, token: &str, name: &str, body: &[u8], stream: &mut Stream) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let (mut request, given) = match lock_request(name, body) {
             Ok(request) => request,
             Err(message) => {
@@ -1865,7 +1893,24 @@ impl Control {
         request.client = runs::client_pid(stream);
         let terminal = self.lock().terminals.get(token).cloned();
         if let Some(terminal) = terminal {
-            request.demand = self.demand(&request, &given, &terminal);
+            let mut kind = terminal.kind;
+            if let Some(compute) = &given.compute {
+                let place = match self.compute_place(&terminal, compute) {
+                    Ok(place) => place,
+                    Err(response) => {
+                        let _ = response.write(stream);
+                        return;
+                    }
+                };
+                kind = place.kind;
+                request.machine = Some(place.machine);
+                request.total_ram = place.room.ram;
+                request.cpus = place.room.cpus;
+                // The command's processes are not below the client's shell.
+                request.client = None;
+                request.shell = None;
+            }
+            request.demand = self.demand(&request, &given, &terminal, kind);
         }
         let queued = self.lock().bus.enqueue(token, request);
         let ticket = match queued {
@@ -1880,22 +1925,13 @@ impl Control {
             self.lock().bus.release(ticket);
             self.bus_changed.notify_all();
         };
-        let Ok(mut watch) = stream.try_clone() else {
+        let Ok(watch) = stream.try_clone() else {
             return give_back();
         };
         let _ = watch.set_read_timeout(None);
         std::thread::scope(|scope| {
-            // The client sends nothing more: a read ends when it closes.
             scope.spawn(|| {
-                let mut buf = [0u8; 64];
-                loop {
-                    match watch.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
+                read_to_close(watch);
                 give_back();
             });
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
@@ -2095,6 +2131,21 @@ fn prompt_idle(inputs: Vec<crate::term::SessionInput>) {
         });
 }
 
+/// Reads until the client closes its connection. It sends nothing more
+/// after its request.
+fn read_to_close(mut stream: Stream) {
+    use std::io::Read;
+    let mut buf = [0u8; 64];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// The body of a lock request for lock `name`.
 fn lock_request(name: &str, body: &[u8]) -> Result<(bus::LockRequest, runs::Given), String> {
     let ok = !name.is_empty()
@@ -2138,6 +2189,11 @@ fn lock_request(name: &str, body: &[u8]) -> Result<(bus::LockRequest, runs::Give
         ram: optional("estimate_ram")?.map(|v| v as u64),
         cores: optional("estimate_cpus")?,
         nested: body["nested"].as_bool().unwrap_or(false),
+        compute: match &body["compute"] {
+            Value::Null => None,
+            Value::String(name) => Some(name.clone()),
+            _ => return Err("\"compute\" must be the name of a compute environment".into()),
+        },
     };
     Ok((request, given))
 }
@@ -2391,6 +2447,9 @@ struct Request {
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// Whether the client closed the connection before its answer, set
+    /// only for commands on compute environments.
+    gone: AtomicBool,
 }
 
 impl Request {
@@ -2454,6 +2513,7 @@ impl Request {
             path: path.to_owned(),
             headers,
             body,
+            gone: AtomicBool::new(false),
         })
     }
 }
