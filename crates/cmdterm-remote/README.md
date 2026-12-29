@@ -235,6 +235,46 @@ down, and its reader sees a plain end of the stream, as a Unix socket
 cannot end with an error; a protocol with lengths, such as HTTP, notices
 the missing bytes.
 
+### Terminal output on slow connections
+
+`exec` asks remote machines for compressed output automatically, both for
+terminals and for commands such as a Git status check. The server sends
+small echoes and incompressible blocks as plain bytes. Input and socket
+forwards keep their usual format. Older clients, masters and servers
+continue to exchange uncompressed output.
+
+The PTY byte in `Open` is 1 for a normal PTY and 3 when the client also
+accepts compressed output. A command without a PTY keeps that byte at zero
+and requests compression with bit 1 of the trailing `exit_if_ended` byte.
+Earlier masters read either flag as a boolean and write it back as 1,
+so they only receive messages they know.
+In an `Attached` reply bit 0 of the byte after the offset accepts
+`Batch` and bit 1 confirms that the machine handles compression.
+
+`Compressed` (type 11) carries standard output and `CompressedStderr`
+(type 12) carries standard error. Both have a big-endian 32-bit header.
+The low 30 bits give the original length, up to 128 KiB. The two high
+bits describe the payload.
+
+| High bits | How to recover the output |
+| --- | --- |
+| `00` | Inflate one complete zlib stream. |
+| `01` | Read a big-endian 16-bit offset and replace up to six bytes at that offset in a copy of the preceding block. |
+| `10` | Inflate one complete zlib stream and XOR it with the preceding block. |
+| `11` | Invalid. |
+
+Both kinds of redraw require the immediately preceding decoded block of
+the same length. Even a plain progress line can be the base for the next
+update. Each attachment and each output stream has its own history.
+Every `Attached` starts fresh.
+Replay offsets and the master's queue limit count original bytes.
+If a session client cannot decode a block it reconnects without compression
+from the end of the last complete block.
+
+With compression enabled, a visible session sends the first output right
+away and groups subsequent small writes for up to 32 ms. A full 32 KiB,
+the next output after input, and the last output on exit go out at once.
+
 ## Connected machines
 
 A target `gate,box` reaches the server `box` through the server `gate`, like

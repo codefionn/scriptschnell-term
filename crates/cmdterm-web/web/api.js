@@ -81,10 +81,11 @@ export function oidcStartUrl(id) {
   return `/auth/oidc/${enc(id)}/start`;
 }
 
-export function terminalUrl(machineId, { session, cols, rows, cwd, resume }) {
+export function terminalUrl(machineId, { session, cols, rows, cwd, resume, deflate }) {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const q = new URLSearchParams({ session, cols: String(cols), rows: String(rows) });
   if (cwd) q.set('cwd', cwd);
   if (resume > 0) q.set('resume', String(resume));
+  if (deflate) q.set('encoding', 'deflate');
   return `${proto}//${location.host}/api/machines/${enc(machineId)}/terminal?${q}`;
 }

@@ -32,6 +32,7 @@ schnellui-widgets = { git = "https://github.com/codefionn/schnellui" }
 schnellui-icons-md = { git = "https://github.com/codefionn/schnellui" }
 oximond = { git = "https://github.com/codefionn/oximond" }
 
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 rustix = { version = "1.1.6", features = ["fs", "process", "pty", "stdio", "termios"] }
 shell-words = "1.1.1"
 serde = { version = "1.0.230", features = ["derive"] }

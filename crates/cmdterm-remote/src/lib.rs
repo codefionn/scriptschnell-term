@@ -41,6 +41,7 @@ pub mod local;
 pub mod mux;
 pub mod oidc;
 pub mod operator;
+pub mod output;
 pub mod pairing;
 pub mod projects;
 pub mod proto;

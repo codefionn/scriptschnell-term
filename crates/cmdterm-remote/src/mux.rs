@@ -138,7 +138,12 @@ pub fn serve_closing(
                 }
             }
             // Server-to-client messages have no meaning here.
-            Msg::Stderr(..) | Msg::Exit(..) | Msg::OpenFailed(..) | Msg::Attached(..) => {}
+            Msg::Stderr(..)
+            | Msg::Compressed(..)
+            | Msg::CompressedStderr(..)
+            | Msg::Exit(..)
+            | Msg::OpenFailed(..)
+            | Msg::Attached(..) => {}
         }
     };
     for (_, mut channel) in channels {

@@ -627,6 +627,7 @@ fn run(paths: &Paths, command: Command) -> io::Result<u8> {
                 OpenSpec {
                     vm,
                     pty: pty.then_some((80, 24)),
+                    deflate: matches!(target, ExecTarget::Remote(_)),
                     shell,
                     cwd: cwd.unwrap_or_default(),
                     program: command.next().unwrap_or_default(),

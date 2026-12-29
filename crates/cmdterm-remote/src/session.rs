@@ -39,7 +39,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::exec::{Channel, OUTBOX_DEPTH, Outbox};
-use crate::proto::{Msg, OpenSpec};
+use crate::output::{Encoder, MAX_BLOCK};
+use crate::proto::{Attachment, Msg, OpenSpec};
 use crate::relay::kept::Relays;
 
 /// The program of a channel that ends the session it names instead of
@@ -84,13 +85,16 @@ const HIGH_WATER: u64 = 256 * 1024;
 /// How long the program waits for such a client while it takes nothing.
 /// Then the program goes on, and the client misses what the buffer drops.
 const STALLED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-/// Largest data message sent to a client.
+/// Largest data message sent to a visible terminal.
 const CHUNK: usize = 32 * 1024;
+/// Limit bursts of small updates to about 30 frames per second. A full
+/// chunk, a key echo, a terminal becoming visible and exit never wait.
+const FRAME: Duration = Duration::from_millis(32);
 /// How long output waits for a client that does not show the terminal.
 const BATCH_DELAY: Duration = Duration::from_secs(5);
 /// Output that goes to such a client at once, in one message. Below
 /// [`HIGH_WATER`], so a busy program does not wait for the delay.
-const BATCH_BYTES: usize = 128 * 1024;
+const BATCH_BYTES: usize = MAX_BLOCK;
 /// Sessions one client key may keep.
 const MAX_SESSIONS: usize = 64;
 /// Exits of ended sessions kept for clients that resume them later.
@@ -223,6 +227,9 @@ impl Sessions {
                 self.make_room(owner)?;
                 let mut inner_spec = spec.clone();
                 inner_spec.session.clear();
+                // Keep original bytes for mode tracking and replay. Each
+                // attachment chooses its own encoding after the buffer.
+                inner_spec.deflate = false;
                 inner_spec.resume = None;
                 inner_spec.exit_if_ended = false;
                 inner_spec.run = None;
@@ -491,6 +498,8 @@ struct Client {
     sent: u64,
     /// It does not show the output right now ([`Msg::Batch`]).
     batch: bool,
+    /// Send the next visible output immediately after input.
+    interactive: bool,
     /// It took nothing for [`STALLED`], so the program does not wait for
     /// it until it takes output again.
     stalled: bool,
@@ -528,6 +537,7 @@ impl Session {
             out: out.clone(),
             sent: from,
             batch: false,
+            interactive: false,
             stalled: false,
         });
         state.detached_at = None;
@@ -545,7 +555,7 @@ impl Session {
         // here, and must not hold up the session's program or the other
         // sessions. Only this attach's forwarder sends on the channel, and
         // it starts below.
-        announce(&out, id, from, prefix);
+        announce(&out, id, from, prefix, spec.deflate);
         if let Some(((cols, rows), same)) = resize {
             let mut channel = self.channel.lock().unwrap();
             // The same size again would not reach the program, so step
@@ -556,7 +566,8 @@ impl Session {
             channel.resize(cols, rows);
         }
         let forwarder = self.clone();
-        thread::spawn(move || forwarder.forward(generation));
+        let deflate = spec.deflate;
+        thread::spawn(move || forwarder.forward(generation, deflate));
         generation
     }
 
@@ -575,7 +586,9 @@ impl Session {
 
     /// Sends output and the exit to the client of `generation` until another
     /// client takes over, it goes away, or the session ended.
-    fn forward(self: Arc<Self>, generation: u64) {
+    fn forward(self: Arc<Self>, generation: u64, deflate: bool) {
+        let mut encoder = Encoder::default();
+        let mut next_frame = Instant::now();
         // When held back output goes to a batching client at the latest.
         let mut due: Option<Instant> = None;
         loop {
@@ -601,7 +614,8 @@ impl Session {
                     let mut prefix = b"\x1bc".to_vec();
                     state.modes.restore(&mut prefix);
                     drop(state);
-                    if !announce(&out, id, start, prefix) {
+                    encoder = Encoder::default();
+                    if !announce(&out, id, start, prefix, deflate) {
                         self.detach(generation);
                         return;
                     }
@@ -610,9 +624,16 @@ impl Session {
                 }
                 let (id, sent, batch) = (client.id, client.sent, client.batch);
                 let held = (end - sent) as usize;
-                if held > 0 && batch && !exited && held < BATCH_BYTES {
+                let limit = if batch { BATCH_BYTES } else { CHUNK };
+                if held > 0 && held < limit && !exited && (batch || deflate) {
                     let now = Instant::now();
-                    let at = *due.get_or_insert(now + BATCH_DELAY);
+                    let at = if batch {
+                        *due.get_or_insert(now + BATCH_DELAY)
+                    } else if due.is_some() || client.interactive {
+                        now
+                    } else {
+                        next_frame
+                    };
                     if now < at {
                         state = self
                             .changed
@@ -624,10 +645,10 @@ impl Session {
                 }
                 if held > 0 {
                     due = None;
-                    let limit = if batch { BATCH_BYTES } else { CHUNK };
                     let chunk = state.output.copy(sent, limit);
                     let client = state.client.as_mut().expect("checked above");
                     client.sent += chunk.len() as u64;
+                    client.interactive = false;
                     // The last chunk went out, so it reads.
                     client.stalled = false;
                     break (id, client.out.clone(), chunk);
@@ -656,7 +677,13 @@ impl Session {
             };
             drop(state);
             self.changed.notify_all();
-            if out.send(Msg::Data(id, chunk)).is_err() {
+            let msg = if deflate {
+                next_frame = Instant::now() + FRAME;
+                encoder.encode(id, chunk)
+            } else {
+                Msg::Data(id, chunk)
+            };
+            if out.send(msg).is_err() {
                 self.detach(generation);
                 return;
             }
@@ -742,12 +769,19 @@ impl Session {
 
 /// Tells client `id` that output from offset `from` follows, after
 /// `prefix`, which is not part of it. False when the client is gone.
-fn announce(out: &Outbox, id: u32, from: u64, prefix: Vec<u8>) -> bool {
+fn announce(out: &Outbox, id: u32, from: u64, prefix: Vec<u8>, deflate: bool) -> bool {
     // The client counts the prefix, so the offset starts before it. Said
     // after the prefix, a connection that drops in between would look like
     // one to a server without sessions, and the client would give up.
     let before = from.checked_sub(prefix.len() as u64);
-    let attached = Msg::Attached(id, before.unwrap_or(from), true);
+    let attached = Msg::Attached(
+        id,
+        Attachment {
+            offset: before.unwrap_or(from),
+            batches: true,
+            deflate,
+        },
+    );
     if prefix.is_empty() {
         return out.send(attached).is_ok();
     }
@@ -765,17 +799,17 @@ struct Handle {
     generation: u64,
 }
 
-impl Handle {
-    fn current(&self) -> bool {
-        self.session.state().generation == self.generation
-    }
-}
-
 impl Channel for Handle {
     fn input(&mut self, data: Vec<u8>) {
-        if self.current() {
-            self.session.channel.lock().unwrap().input(data);
+        let mut state = self.session.state();
+        if state.generation != self.generation {
+            return;
         }
+        if let Some(client) = state.client.as_mut() {
+            client.interactive = true;
+        }
+        drop(state);
+        self.session.channel.lock().unwrap().input(data);
     }
 
     fn close_input(&mut self) {}
@@ -987,7 +1021,7 @@ mod tests {
         let (mut offset, mut data) = (None, Vec::new());
         while !String::from_utf8_lossy(&data).contains(needle) {
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-                Msg::Attached(_, from, _) => offset = Some(from),
+                Msg::Attached(_, attachment) => offset = Some(attachment.offset),
                 Msg::Data(_, bytes) if offset.is_some() => data.extend(bytes),
                 Msg::Data(..) => {}
                 other => panic!("unexpected {other:?}"),
@@ -1050,6 +1084,63 @@ mod tests {
     }
 
     #[test]
+    fn compression_belongs_to_the_attachment_and_resume_counts_original_bytes() {
+        let sessions = Sessions::new(None);
+        let spec = OpenSpec {
+            deflate: true,
+            ..shell_spec("compressed", "printf '%08000d' 1; read l")
+        };
+        let (mut client, rx) = open(&sessions, 1, &spec);
+        let attached = |id, offset, deflate| {
+            Msg::Attached(
+                id,
+                Attachment {
+                    offset,
+                    batches: true,
+                    deflate,
+                },
+            )
+        };
+        assert_eq!(rx.recv().unwrap(), attached(1, 0, true));
+        let mut decoder = crate::output::Decoder::default();
+        let mut bytes = Vec::new();
+        let mut compressed = false;
+        while bytes.len() < 8000 {
+            let msg = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            compressed |= matches!(msg, Msg::Compressed(1, ..));
+            assert_eq!(msg.channel(), 1);
+            bytes.extend_from_slice(decoder.output(&msg).unwrap());
+        }
+        assert!(compressed);
+        assert_eq!(bytes, format!("{:08000}", 1).as_bytes());
+        client.kill();
+
+        // An older client can start in the middle of a compressed block.
+        let resume = OpenSpec {
+            deflate: false,
+            resume: Some(1234),
+            ..spec.clone()
+        };
+        let (mut client, rx) = open(&sessions, 2, &resume);
+        assert_eq!(rx.recv().unwrap(), attached(2, 1234, false));
+        assert_eq!(rx.recv().unwrap(), Msg::Data(2, bytes[1234..].to_vec()));
+        client.kill();
+
+        // A compressed replay also starts at the exact requested byte.
+        let resume = OpenSpec {
+            resume: Some(4567),
+            ..spec
+        };
+        let (_client, rx) = open(&sessions, 3, &resume);
+        assert_eq!(rx.recv().unwrap(), attached(3, 4567, true));
+        let msg = rx.recv().unwrap();
+        assert!(matches!(msg, Msg::Compressed(3, ..)));
+        decoder.reset();
+        assert_eq!(decoder.output(&msg).unwrap(), &bytes[4567..]);
+        sessions.stop_all();
+    }
+
+    #[test]
     fn a_newer_attach_takes_the_session_over() {
         let sessions = Sessions::new(None);
         let spec = shell_spec("s2", "read l; echo got:$l; sleep 30");
@@ -1103,6 +1194,34 @@ mod tests {
             }
         }
         sessions.stop_all();
+    }
+
+    #[test]
+    fn a_full_hidden_batch_and_the_tail_on_exit_use_the_original_bytes() {
+        let sessions = Sessions::new(None);
+        let spec = OpenSpec {
+            deflate: true,
+            ..shell_spec(
+                "b2",
+                "stty -echo; echo ready; read l; head -c 131072 /dev/zero; read l; printf 'last'",
+            )
+        };
+        let (mut channel, rx) = open(&sessions, 1, &spec);
+        read_until(&rx, "ready");
+        channel.batch(true);
+        channel.input(b"x\r".to_vec());
+        let msg = rx.recv_timeout(BATCH_DELAY / 2).unwrap();
+        assert!(matches!(msg, Msg::Compressed(1, header, _) if header.size() == BATCH_BYTES));
+        let mut decoder = crate::output::Decoder::default();
+        let data = decoder.output(&msg).unwrap();
+        assert_eq!(data.len(), BATCH_BYTES);
+        assert!(data.iter().all(|&b| b == 0));
+        channel.input(b"y\r".to_vec());
+        assert_eq!(
+            rx.recv_timeout(BATCH_DELAY / 2).unwrap(),
+            Msg::Data(1, b"last".to_vec())
+        );
+        assert_eq!(rx.recv_timeout(BATCH_DELAY / 2).unwrap(), Msg::Exit(1, 0));
     }
 
     #[test]
@@ -1388,8 +1507,8 @@ mod tests {
         let (mut offsets, mut last) = (Vec::new(), Vec::new());
         while !String::from_utf8_lossy(&last).contains("finished") {
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-                Msg::Attached(_, from, _) => {
-                    offsets.push(from);
+                Msg::Attached(_, attachment) => {
+                    offsets.push(attachment.offset);
                     last.clear();
                 }
                 Msg::Data(_, data) => last.extend(data),

@@ -14,8 +14,49 @@ const BACKOFF_START = 1000;
 const BACKOFF_MAX = 30000;
 // A tab hidden this long may hold a socket the phone has silently dropped.
 const STALE_AFTER_HIDDEN = 10000;
+const WAKE_TIMEOUT = 3000;
 
 const encoder = new TextEncoder();
+
+// Hand xterm only complete blocks, so a retry can resume cleanly.
+// The high bits mark a redraw relative to the preceding block.
+async function decodeOutput(bytes, previous) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const header = view.getUint32(1);
+  const size = header & 0x3fffffff;
+  const delta = header >>> 30;
+  if (delta === 3 || size > 128 * 1024 || bytes.length - 5 >= size || (delta && previous?.length !== size)) {
+    throw new Error('Invalid terminal block');
+  }
+  if (delta === 1) {
+    const start = view.getUint16(5);
+    const changes = bytes.subarray(7);
+    if (changes.length > 6 || start + changes.length > size) throw new Error('Invalid terminal patch');
+    // Scrollback and xterm can still be using the original.
+    const output = previous.slice();
+    output.set(changes, start);
+    return output;
+  }
+  const stream = new Blob([bytes.subarray(5)]).stream().pipeThrough(new DecompressionStream('deflate'));
+  const reader = stream.getReader();
+  const output = new Uint8Array(size);
+  let at = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value.length > size - at) {
+      await reader.cancel();
+      throw new Error('Oversized terminal block');
+    }
+    output.set(value, at);
+    at += value.length;
+  }
+  if (at !== size) throw new Error('Incomplete terminal block');
+  if (delta) {
+    for (let i = 0; i < size; i++) output[i] ^= previous[i];
+  }
+  return output;
+}
 
 function cssVar(name, fallback) {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -66,9 +107,15 @@ export function renderTerminal(root, route) {
   let backoff = BACKOFF_START;
   let retryTimer = 0;
   let countdownTimer = 0;
+  let wakeTimer = 0;
   let retryAt = 0;
   let disposed = false;
   let hiddenSince = 0;
+  let lastMessage = 0;
+  let offerDeflate = typeof DecompressionStream === 'function';
+  let deflate = false;
+  let previous = null;
+  let batches = false;
   let lastError = '';
   // Byte offset of the session's output up to which the terminal shows it.
   let offset = 0;
@@ -167,7 +214,7 @@ export function renderTerminal(root, route) {
 
   // Input.
   function send(text) {
-    if (phase !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (phase !== 'live' || wakeTimer || !ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(encoder.encode(text));
   }
 
@@ -187,7 +234,7 @@ export function renderTerminal(root, route) {
 
   term.onData((data) => send(withMods(data)));
   term.onBinary((data) => {
-    if (phase !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (phase !== 'live' || wakeTimer || !ws || ws.readyState !== WebSocket.OPEN) return;
     const bytes = new Uint8Array(data.length);
     for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
     ws.send(bytes);
@@ -233,6 +280,8 @@ export function renderTerminal(root, route) {
   function clearTimers() {
     clearTimeout(retryTimer);
     clearInterval(countdownTimer);
+    clearTimeout(wakeTimer);
+    wakeTimer = 0;
     retryTimer = 0;
     countdownTimer = 0;
   }
@@ -248,12 +297,20 @@ export function renderTerminal(root, route) {
       old.onclose = null;
       old.close();
     }
-    connect();
+    connect(false);
   }
 
-  function connect() {
+  function connect(automatic = true) {
     if (disposed || phase === 'ended') return;
+    if (automatic && (document.hidden || !navigator.onLine)) {
+      phase = 'waiting';
+      scheduleRetry();
+      return;
+    }
     phase = 'connecting';
+    setLive(false);
+    deflate = batches = false;
+    previous = null;
     pre = [];
     setStatus(lastError ? 'Reconnecting' : 'Connecting', 'connecting');
     let url;
@@ -268,38 +325,69 @@ export function renderTerminal(root, route) {
       rows: term.rows || 24,
       cwd,
       resume: offset,
+      deflate: offerDeflate,
     });
     let opened = false;
     const sock = new WebSocket(url);
     sock.binaryType = 'arraybuffer';
     ws = sock;
     sock.onopen = () => {
+      if (ws !== sock) return;
       opened = true;
       phase = 'pre';
     };
-    sock.onmessage = (ev) => {
-      if (ws !== sock) return;
+    // Inflation is asynchronous. Plain output, subsequent attachments,
+    // exit and socket close must all wait for the preceding block.
+    let pending = Promise.resolve();
+    let failed = false;
+    async function receive(ev) {
+      if (ws !== sock || failed) return;
       if (typeof ev.data === 'string') return onControl(ev.data);
-      const bytes = new Uint8Array(ev.data);
+      let bytes = new Uint8Array(ev.data);
       if (phase === 'pre') {
         // Restores terminal modes; counts toward no offset.
         pre.push(bytes);
         return;
       }
       if (phase !== 'live') return;
+      if (deflate && bytes[0] === 0xff && bytes[1] !== 0xff) {
+        try {
+          bytes = await decodeOutput(bytes, previous);
+        } catch {
+          if (ws !== sock) return;
+          // Resume from the last good byte without compression.
+          failed = true;
+          offerDeflate = false;
+          phase = 'waiting';
+          sock.close();
+          return;
+        }
+        if (ws !== sock) return;
+      } else {
+        // A doubled marker escapes a literal 0xff.
+        if (deflate && bytes[0] === 0xff) bytes = bytes.subarray(1);
+      }
+      // Even a plain progress line may be the base of the next update.
+      if (deflate) previous = bytes;
       term.write(bytes);
       scrollback.append(bytes);
       offset += bytes.length;
+    }
+    sock.onmessage = (ev) => {
+      if (ws !== sock) return;
+      lastMessage = Date.now();
+      finishWake();
+      pending = pending.then(() => receive(ev));
     };
-    sock.onclose = () => {
+    sock.onclose = () => pending.then(() => {
       if (ws !== sock) return;
       ws = null;
       if (disposed || phase === 'ended') return;
       setLive(false);
       phase = 'waiting';
-      if (!opened) probe();
+      if (!opened && navigator.onLine && !document.hidden) probe();
       scheduleRetry();
-    };
+    });
     sock.onerror = () => {
       // onclose follows and handles it.
     };
@@ -313,6 +401,9 @@ export function renderTerminal(root, route) {
       return;
     }
     if (msg.type === 'attached') {
+      previous = null;
+      deflate = offerDeflate && msg.encoding === 'deflate';
+      batches = !!msg.batches;
       const n = Number(msg.offset) || 0;
       if (n !== offset || placeholder) {
         // The saved output does not end where the server resumes: start over from N.
@@ -324,6 +415,7 @@ export function renderTerminal(root, route) {
       for (const b of pre) term.write(b);
       pre = [];
       phase = 'live';
+      if (document.hidden) batch(true);
       backoff = BACKOFF_START;
       lastError = '';
       setOffline(false);
@@ -370,6 +462,12 @@ export function renderTerminal(root, route) {
 
   function scheduleRetry() {
     clearTimers();
+    // Let visibilitychange or online wake a disconnected phone.
+    if (document.hidden || !navigator.onLine) {
+      if (!navigator.onLine) setStatus(haveSaved ? 'Offline, saved output' : 'Offline', 'offline');
+      else setStatus('Disconnected', 'waiting');
+      return;
+    }
     const delay = backoff;
     backoff = Math.min(backoff * 2, BACKOFF_MAX);
     retryAt = Date.now() + delay;
@@ -390,19 +488,50 @@ export function renderTerminal(root, route) {
   }
 
   function onOnline() {
-    if (phase === 'waiting' || phase === 'idle') connectNow();
+    if (document.hidden) return;
+    if (phase === 'waiting') connectNow();
+    else if (phase === 'live' && Date.now() - lastMessage > STALE_AFTER_HIDDEN) checkConnection();
+  }
+
+  function batch(on, ack) {
+    if (batches && phase === 'live' && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'batch', on, ack }));
+      return true;
+    }
+    return false;
+  }
+
+  // Reattaching can force a full repaint. Ask for a reply on the
+  // existing socket first. Keep input off until the socket answers.
+  function checkConnection() {
+    if (wakeTimer) return;
+    if (!batch(false, true)) return connectNow();
+    setLive(false);
+    setStatus('Checking connection', 'connecting');
+    wakeTimer = setTimeout(connectNow, WAKE_TIMEOUT);
+  }
+
+  function finishWake() {
+    if (!wakeTimer) return;
+    clearTimeout(wakeTimer);
+    wakeTimer = 0;
+    setLive(true);
+    setStatus('Connected', 'live');
   }
 
   function onVisibility() {
     if (document.visibilityState === 'hidden') {
       hiddenSince = Date.now();
+      finishWake();
+      batch(true);
       scrollback.flush();
       return;
     }
-    const wasLong = hiddenSince && Date.now() - hiddenSince > STALE_AFTER_HIDDEN;
+    const stale = hiddenSince && Date.now() - Math.max(hiddenSince, lastMessage) > STALE_AFTER_HIDDEN;
     hiddenSince = 0;
-    if (phase === 'waiting') connectNow();
-    else if (phase === 'live' && wasLong) connectNow();
+    if (phase === 'waiting' && navigator.onLine) return connectNow();
+    if (phase === 'live' && stale && navigator.onLine) checkConnection();
+    else batch(false);
   }
 
   function onPageHide() {

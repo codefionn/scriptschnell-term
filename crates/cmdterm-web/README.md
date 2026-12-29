@@ -181,7 +181,29 @@ of the session's output this browser already has, so only the rest is sent.
 - Browser to server: binary messages are input. Text messages are JSON
   `{"type": "resize", "cols", "rows"}`.
 
+Browsers with `DecompressionStream` request `encoding=deflate`. Only after
+the server confirms `"encoding":"deflate"` in `attached` does a leading
+`0xff` in a binary message have special meaning. Two leading `0xff` bytes
+encode a literal first `0xff`. A single one introduces the four-byte header
+and compressed block described in [Terminal output on slow connections](../cmdterm-remote/README.md#terminal-output-on-slow-connections).
+All other bytes travel unchanged. Input stays plain. The web server passes
+compressed blocks through from the machine or compresses output from older
+machines itself. The browser counts and saves the restored bytes. If decoding
+fails it reconnects without compression from the last complete block.
+
+When `attached` includes `"batches":true`, the browser sends
+`{"type":"batch","on":true}` when the tab becomes hidden. The machine groups
+output for up to five seconds or 128 KiB. Sending `"on":false` on return
+flushes any waiting output. After a long idle period the browser adds
+`"ack":true` to that message. The server replies with `{"type":"ack"}`.
+The browser reuses the connection if any message arrives within three
+seconds. A disconnected tab waits until it is visible and online to retry.
+
 ## Offline
+
+The web server sends gzip copies of the app's static files to browsers that
+accept them. During installation or an update the service worker checks
+the files against the server's ETags and reuses unchanged copies.
 
 The service worker (`web/sw.js`) keeps the app's files, so the page opens without a
 network. The app keeps the last machine list and up to 256 KiB of output per session in

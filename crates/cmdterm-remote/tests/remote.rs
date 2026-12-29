@@ -370,6 +370,56 @@ fn environment_remote_runs_commands_and_ptys() {
     assert!(text(&output).contains("has-tty"), "{}", text(&output));
 }
 
+/// A background command can write to both streams. They keep separate
+/// compression histories, even when their writes interleave.
+#[test]
+fn remote_commands_compress_stdout_and_stderr_separately() {
+    let s = setup(ServerConfig::default(), "");
+    let stdout = b"\x1b[32m\0file name\xff\x1b[0m\n".repeat(8192);
+    let stderr = b"\x1b[31mwarning: file skipped\x1b[0m\n".repeat(8192);
+    let out = s.root.join("out");
+    let err = s.root.join("err");
+    std::fs::write(&out, &stdout).unwrap();
+    std::fs::write(&err, &stderr).unwrap();
+    for options in [&[][..], &["--direct"]] {
+        let result = s.exec(
+            options,
+            &[
+                "sh",
+                "-c",
+                "cat \"$1\" & cat \"$2\" >&2; wait; exit 7",
+                "sh",
+                out.to_str().unwrap(),
+                err.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(result.status.code(), Some(7));
+        assert!(result.stdout == stdout);
+        assert!(result.stderr == stderr);
+    }
+}
+
+/// Both the master and a direct connection carry binary output without
+/// changing it, for ordinary PTYs and for sessions.
+#[test]
+fn pty_output_round_trips_through_the_master_and_directly() {
+    let s = setup(ServerConfig::default(), "");
+    let bytes = b"\x1b[32m\0remote terminal\xff\x1b[0m\r".repeat(8192);
+    let file = s.root.join("output");
+    std::fs::write(&file, &bytes).unwrap();
+    for options in [
+        &["--pty"][..],
+        &["--pty", "--direct"],
+        &["--pty", "--session", "master"],
+        &["--pty", "--direct", "--session", "direct"],
+    ] {
+        let result = s.exec(options, &["cat", file.to_str().unwrap()]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        assert_eq!(result.stdout.len(), bytes.len(), "{options:?}");
+        assert!(result.stdout == bytes, "{options:?}");
+    }
+}
+
 /// A TCP forwarder in front of the server whose connections the test can
 /// cut, like a network that goes away.
 struct Cuttable {
@@ -476,7 +526,8 @@ fn sessions_survive_lost_connections_and_clients() {
             .args(extra);
         command
     };
-    let script = "stty -echo; read a; echo got-$a; read b; echo got-$b; sleep 30";
+    let script =
+        "stty -echo; read a; printf '%08000d' 1; echo got-$a; read b; echo got-$b; sleep 30";
     let mut first = Reaped(
         session(&["--", "sh", "-c", script])
             .stdin(Stdio::piped())

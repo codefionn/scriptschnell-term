@@ -27,7 +27,12 @@ sha3 = "0.12.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 ureq.workspace = true
 
+[build-dependencies]
+flate2.workspace = true
+sha2 = "0.11.3"
+
 [dev-dependencies]
+flate2.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tempfile.workspace = true
 tokio-tungstenite = "0.30.0"

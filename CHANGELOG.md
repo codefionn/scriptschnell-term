@@ -19,6 +19,16 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- Remote terminals use less data on slow connections. The app and the web client
+  group bursts of output and compress logs and repeated screen redraws.
+  Output after a keystroke goes out right away.
+- Connections to remote machines also compress command output, including background
+  Git checks. On SSH hosts the app requests SSH's built-in compression.
+- Hidden browser tabs collect terminal output in batches and wait until they are
+  visible again to reconnect after a dropped connection. Returning to an idle
+  terminal reuses its connection when it still works.
+- The web terminal downloads compressed app files and reuses unchanged files
+  when it updates its offline cache.
 - Closing a tab or pane no longer asks when the coding agent in it is idle: it finished its
   turn, its session can be resumed, and you have not started typing the next prompt. An
   agent that works, asks something or has a draft still gets the question.

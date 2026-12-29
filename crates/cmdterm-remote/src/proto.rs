@@ -6,7 +6,7 @@
 //! A client opens a channel with [`Msg::Open`], streams input with
 //! [`Msg::Data`] and [`Msg::Eof`], and ends it with [`Msg::Close`], also after
 //! the server has sent [`Msg::Exit`]. The server sends output as
-//! [`Msg::Data`] and [`Msg::Stderr`], then one [`Msg::Exit`] or
+//! [`Msg::Data`] and [`Msg::Stderr`] or their compressed forms, then one [`Msg::Exit`] or
 //! [`Msg::OpenFailed`].
 //!
 //! A channel that names a session ([`OpenSpec::session`]) outlives its
@@ -22,6 +22,8 @@
 
 use std::io;
 
+use crate::output::Header;
+
 /// What a channel runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenSpec {
@@ -29,6 +31,8 @@ pub struct OpenSpec {
     pub vm: String,
     /// Allocate a PTY of this size.
     pub pty: Option<(u16, u16)>,
+    /// Accept compressed terminal or command output.
+    pub deflate: bool,
     /// Run the login shell instead of `program`.
     pub shell: bool,
     pub cwd: String,
@@ -61,12 +65,28 @@ pub struct OpenSpec {
     pub run: Option<u64>,
 }
 
+/// How the server will send output on this attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attachment {
+    /// The first byte of the replay, counted before compression.
+    pub offset: u64,
+    /// The server takes [`Msg::Batch`].
+    pub batches: bool,
+    /// The server handles compression. Relays must keep its block boundaries.
+    pub deflate: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     Open(u32, OpenSpec),
     /// Input from the client, or standard output (the PTY) from the server.
     Data(u32, Vec<u8>),
+    /// Standard output or PTY output as a compressed block. Only sent to clients that set
+    /// [`OpenSpec::deflate`]. See [`crate::output`] for the header.
+    Compressed(u32, Header, Vec<u8>),
     Stderr(u32, Vec<u8>),
+    /// Like [`Msg::Compressed`], with a separate history for standard error.
+    CompressedStderr(u32, Header, Vec<u8>),
     /// The client's input ended.
     Eof(u32),
     /// New PTY size in columns and rows.
@@ -77,11 +97,9 @@ pub enum Msg {
     /// The client is done with the channel. The server kills what still
     /// runs, or detaches a session's channel and keeps it running.
     Close(u32),
-    /// The channel attached to its session. [`Msg::Data`] that follows is
-    /// the session's output from this byte offset on; data sent before it
-    /// restores the terminal's modes and counts toward no offset. The
-    /// flag says whether the server takes [`Msg::Batch`].
-    Attached(u32, u64, bool),
+    /// The channel attached to its session. Data sent before this
+    /// restores the terminal's modes and counts toward no offset.
+    Attached(u32, Attachment),
     /// Whether the client shows the session's output right now. While it
     /// does not, the server sends output in larger, rarer messages.
     Batch(u32, bool),
@@ -97,12 +115,23 @@ const OPEN_FAILED: u8 = 7;
 const CLOSE: u8 = 8;
 const ATTACHED: u8 = 9;
 const BATCH: u8 = 10;
+const COMPRESSED: u8 = 11;
+const COMPRESSED_STDERR: u8 = 12;
+
+// Older peers read any nonzero PTY byte as "has a PTY". Pipes need
+// that byte to stay zero, so they use the same bit in the trailing
+// exit_if_ended flag, which only has meaning for sessions. An older
+// master writes either flag back as 1, dropping the compression request.
+const PTY: u8 = 1;
+const DEFLATE: u8 = 2;
 
 impl Msg {
     pub fn channel(&self) -> u32 {
         match self {
             Self::Open(c, _)
             | Self::Data(c, _)
+            | Self::Compressed(c, ..)
+            | Self::CompressedStderr(c, ..)
             | Self::Stderr(c, _)
             | Self::Eof(c)
             | Self::Resize(c, ..)
@@ -119,6 +148,8 @@ impl Msg {
         match &mut self {
             Self::Open(c, _)
             | Self::Data(c, _)
+            | Self::Compressed(c, ..)
+            | Self::CompressedStderr(c, ..)
             | Self::Stderr(c, _)
             | Self::Eof(c)
             | Self::Resize(c, ..)
@@ -136,6 +167,8 @@ impl Msg {
         let (kind, channel) = match self {
             Self::Open(c, _) => (OPEN, c),
             Self::Data(c, _) => (DATA, c),
+            Self::Compressed(c, ..) => (COMPRESSED, c),
+            Self::CompressedStderr(c, ..) => (COMPRESSED_STDERR, c),
             Self::Stderr(c, _) => (STDERR, c),
             Self::Eof(c) => (EOF, c),
             Self::Resize(c, ..) => (RESIZE, c),
@@ -152,7 +185,7 @@ impl Msg {
                 put_str(out, &spec.vm);
                 match spec.pty {
                     Some((cols, rows)) => {
-                        out.push(1);
+                        out.push(if spec.deflate { PTY | DEFLATE } else { PTY });
                         out.extend_from_slice(&cols.to_be_bytes());
                         out.extend_from_slice(&rows.to_be_bytes());
                     }
@@ -174,7 +207,8 @@ impl Msg {
                 // and older peers skip what they do not know. A resume
                 // offset counts as well: dropping it would make
                 // decode(encode(m)) lose the offset.
-                let more = spec.exit_if_ended || spec.run.is_some();
+                let pipe_deflate = spec.deflate && spec.pty.is_none();
+                let more = spec.exit_if_ended || spec.run.is_some() || pipe_deflate;
                 if !spec.session.is_empty() || !spec.cpu.is_empty() || more || spec.resume.is_some()
                 {
                     put_str(out, &spec.session);
@@ -190,23 +224,29 @@ impl Msg {
                     put_str(out, &spec.cpu);
                 }
                 if more {
-                    out.push(u8::from(spec.exit_if_ended));
+                    out.push(u8::from(spec.exit_if_ended) | if pipe_deflate { DEFLATE } else { 0 });
                 }
                 if let Some(run) = spec.run {
                     out.extend_from_slice(&run.to_be_bytes());
                 }
             }
             Self::Data(_, bytes) | Self::Stderr(_, bytes) => out.extend_from_slice(bytes),
+            Self::Compressed(_, header, bytes) | Self::CompressedStderr(_, header, bytes) => {
+                out.extend_from_slice(&header.to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
             Self::Resize(_, cols, rows) => {
                 out.extend_from_slice(&cols.to_be_bytes());
                 out.extend_from_slice(&rows.to_be_bytes());
             }
             Self::Exit(_, code) => out.extend_from_slice(&code.to_be_bytes()),
-            Self::Attached(_, offset, batches) => {
-                out.extend_from_slice(&offset.to_be_bytes());
+            Self::Attached(_, attachment) => {
+                out.extend_from_slice(&attachment.offset.to_be_bytes());
                 // Trailing, so older clients read the offset and skip it.
-                if *batches {
-                    out.push(1);
+                let flags =
+                    u8::from(attachment.batches) | if attachment.deflate { DEFLATE } else { 0 };
+                if flags != 0 {
+                    out.push(flags);
                 }
             }
             Self::Batch(_, on) => out.push(u8::from(*on)),
@@ -222,7 +262,8 @@ impl Msg {
         let msg = match kind {
             OPEN => {
                 let vm = r.string()?;
-                let pty = match r.u8()? {
+                let pty_flags = r.u8()?;
+                let pty = match pty_flags {
                     0 => None,
                     _ => Some((r.u16()?, r.u16()?)),
                 };
@@ -250,13 +291,15 @@ impl Msg {
                 } else {
                     r.string()?
                 };
-                let exit_if_ended = !r.0.is_empty() && r.u8()? != 0;
+                let tail = if r.0.is_empty() { 0 } else { r.u8()? };
+                let flags = if pty.is_some() { pty_flags } else { tail };
                 let run = if r.0.is_empty() { None } else { Some(r.u64()?) };
                 Self::Open(
                     channel,
                     OpenSpec {
                         vm,
                         pty,
+                        deflate: flags & DEFLATE != 0,
                         shell,
                         cwd,
                         program,
@@ -265,19 +308,41 @@ impl Msg {
                         session,
                         resume,
                         cpu,
-                        exit_if_ended,
+                        exit_if_ended: tail & 1 != 0,
                         run,
                     },
                 )
             }
             DATA => Self::Data(channel, r.rest()),
+            COMPRESSED | COMPRESSED_STDERR => {
+                let header = Header::parse(r.u32()?)?;
+                if r.0.len() >= header.size() {
+                    return Err(bad());
+                }
+                if kind == COMPRESSED {
+                    Self::Compressed(channel, header, r.rest())
+                } else {
+                    Self::CompressedStderr(channel, header, r.rest())
+                }
+            }
             STDERR => Self::Stderr(channel, r.rest()),
             EOF => Self::Eof(channel),
             RESIZE => Self::Resize(channel, r.u16()?, r.u16()?),
             EXIT => Self::Exit(channel, r.u32()? as i32),
             OPEN_FAILED => Self::OpenFailed(channel, r.string()?),
             CLOSE => Self::Close(channel),
-            ATTACHED => Self::Attached(channel, r.u64()?, !r.0.is_empty() && r.u8()? != 0),
+            ATTACHED => {
+                let offset = r.u64()?;
+                let flags = if r.0.is_empty() { 0 } else { r.u8()? };
+                Self::Attached(
+                    channel,
+                    Attachment {
+                        offset,
+                        batches: flags & 1 != 0,
+                        deflate: flags & DEFLATE != 0,
+                    },
+                )
+            }
             BATCH => Self::Batch(channel, r.u8()? != 0),
             _ => return Err(bad()),
         };
@@ -415,16 +480,38 @@ mod tests {
                 19,
                 OpenSpec {
                     pty: Some((80, 24)),
+                    deflate: true,
                     session: "s".into(),
                     run: Some(u64::MAX - 1),
                     ..OpenSpec::default()
                 },
             ),
-            Msg::Attached(12, 4096, false),
-            Msg::Attached(13, 1, true),
+            Msg::Attached(
+                12,
+                Attachment {
+                    offset: 4096,
+                    ..Attachment::default()
+                },
+            ),
+            Msg::Attached(
+                13,
+                Attachment {
+                    offset: 1,
+                    batches: true,
+                    deflate: true,
+                },
+            ),
             Msg::Batch(14, true),
             Msg::Batch(15, false),
             Msg::Open(1, OpenSpec::default()),
+            Msg::Open(
+                20,
+                OpenSpec {
+                    deflate: true,
+                    program: "git".into(),
+                    ..OpenSpec::default()
+                },
+            ),
             Msg::Data(2, b"hi\0there".to_vec()),
             Msg::Stderr(3, Vec::new()),
             Msg::Eof(4),
@@ -438,6 +525,50 @@ mod tests {
             msg.encode(&mut buf);
             assert_eq!(Msg::decode(&buf).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn a_master_without_compression_passes_on_a_plain_pty() {
+        let mut spec = OpenSpec {
+            pty: Some((80, 24)),
+            session: "s".into(),
+            resume: Some(44),
+            ..OpenSpec::default()
+        };
+        let mut old = Vec::new();
+        Msg::Open(1, spec.clone()).encode(&mut old);
+        spec.deflate = true;
+        let mut new = Vec::new();
+        Msg::Open(1, spec).encode(&mut new);
+        // After the type, channel and empty VM name, any nonzero byte
+        // meant a PTY. The old master always wrote 1 for it.
+        assert_eq!(new[9], 3);
+        new[9] = 1;
+        assert_eq!(new, old);
+        let Msg::Open(_, spec) = Msg::decode(&new).unwrap() else {
+            unreachable!()
+        };
+        assert!(!spec.deflate);
+    }
+
+    #[test]
+    fn a_pipe_requests_compression_without_requesting_a_pty() {
+        let spec = OpenSpec {
+            deflate: true,
+            program: "git".into(),
+            ..OpenSpec::default()
+        };
+        let mut wire = Vec::new();
+        Msg::Open(1, spec.clone()).encode(&mut wire);
+        assert_eq!(wire[9], 0);
+        assert_eq!(Msg::decode(&wire).unwrap(), Msg::Open(1, spec));
+        // An older master keeps only the boolean it read.
+        *wire.last_mut().unwrap() = 1;
+        let Msg::Open(_, spec) = Msg::decode(&wire).unwrap() else {
+            unreachable!()
+        };
+        assert!(!spec.deflate);
+        assert!(spec.pty.is_none());
     }
 
     /// A spec without a session encodes as before sessions existed, so
@@ -530,11 +661,21 @@ mod tests {
     #[test]
     fn attached_without_batches_keeps_the_old_encoding() {
         let mut old = Vec::new();
-        Msg::Attached(1, 7, false).encode(&mut old);
+        let mut attachment = Attachment {
+            offset: 7,
+            ..Attachment::default()
+        };
+        Msg::Attached(1, attachment).encode(&mut old);
         assert_eq!(old.len(), 1 + 4 + 8);
         let mut new = Vec::new();
-        Msg::Attached(1, 7, true).encode(&mut new);
+        attachment.batches = true;
+        Msg::Attached(1, attachment).encode(&mut new);
         assert!(new.starts_with(&old));
+        assert_eq!(&new[old.len()..], &[1]);
+        assert_eq!(Msg::decode(&new).unwrap(), Msg::Attached(1, attachment));
+        attachment.deflate = true;
+        Msg::Attached(1, attachment).encode(&mut new);
+        assert_eq!(&new[old.len()..], &[3]);
     }
 
     /// A resume offset with no session name must survive a re-encode: the

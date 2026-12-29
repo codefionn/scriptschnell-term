@@ -1519,6 +1519,17 @@ a VPN peer over SSH; the app finds the peer's address when it adds the project a
 stores that address. `?remote` opens the peer as a remote machine instead, and
 `?vm=name` one of its VMs.
 
+On `cmdterm://` connections the app asks for lossless compression of terminal
+and command output. Older servers still work. Both ends need this version
+for compression. The app groups bursts of terminal output for up to 32 ms
+and sends the next output after a keystroke right away.
+
+On SSH connections the app passes `-o Compression=yes` to SSH, including
+when a background command opens the shared connection first. This takes
+precedence over `~/.ssh/config`. An explicit `-o Compression=no` in the
+SSH target's `options` takes precedence over the app's default. An existing
+shared connection keeps its compression setting until it closes.
+
 ## Environment variables
 
 - `SCRIPTSCHNELL_TERM_CONFIG_DIR`: one directory for everything, as `--config-dir`.

@@ -224,6 +224,7 @@ fn a_linked_machine_serves_terminals_to_its_account_only() {
                     tungstenite::Message::Text(text) => {
                         let value: Value = serde_json::from_str(&text).unwrap();
                         if value["type"] == "attached" && !attached {
+                            assert!(value.get("encoding").is_none());
                             attached = true;
                             // The typed line itself must not hold "hello".
                             // Windows' shell is `cmd.exe`, whose escape is `^`.
@@ -264,6 +265,79 @@ fn a_linked_machine_serves_terminals_to_its_account_only() {
         let (_, sessions, _) =
             web.request("GET", &format!("/api/machines/{machine}/sessions"), None);
         sessions[0]["name"] == "t1" && sessions[0]["attached"] == false
+    });
+
+    // A second browser requests compression and resumes from the first
+    // one's byte offset. The same terminal now sends zlib blocks.
+    #[cfg(unix)]
+    runtime.block_on(async {
+        use cmdterm_remote::output::{Decoder, Header};
+        use cmdterm_remote::proto::Msg;
+
+        let resume = output.len();
+        let mut request = open(&web.url);
+        *request.uri_mut() = format!("{terminal}&encoding=deflate&resume={resume}")
+            .parse()
+            .unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut decoder = Decoder::default();
+            let mut bytes = Vec::new();
+            let mut compressed = false;
+            while let Some(Ok(message)) = socket.next().await {
+                match message {
+                    tungstenite::Message::Text(text) => {
+                        let reply: Value = serde_json::from_str(&text).unwrap();
+                        if reply["type"] == "attached" {
+                            assert_eq!(reply["offset"], resume);
+                            assert_eq!(reply["encoding"], "deflate");
+                            assert_eq!(reply["batches"], true);
+                            // A returning tab can check its idle socket without
+                            // another connection or any input to the shell.
+                            let wake = r#"{"type":"batch","on":false,"ack":true}"#;
+                            socket
+                                .send(tungstenite::Message::Text(wake.into()))
+                                .await
+                                .unwrap();
+                            continue;
+                        }
+                        assert_eq!(reply["type"], "ack");
+                        let input = "printf '%08000d' 1\r";
+                        socket
+                            .send(tungstenite::Message::Binary(input.into()))
+                            .await
+                            .unwrap();
+                    }
+                    tungstenite::Message::Binary(data) => {
+                        let block = match data.as_ref() {
+                            [0xff, 0xff, ..] => Msg::Data(1, data[1..].to_vec()),
+                            [0xff, ..] => {
+                                compressed = true;
+                                let header = Header::parse(u32::from_be_bytes(
+                                    data[1..5].try_into().unwrap(),
+                                ))
+                                .unwrap();
+                                Msg::Compressed(1, header, data[5..].to_vec())
+                            }
+                            _ => Msg::Data(1, data.to_vec()),
+                        };
+                        bytes.extend_from_slice(decoder.output(&block).unwrap());
+                    }
+                    _ => {}
+                }
+                if bytes
+                    .windows(8000)
+                    .any(|s| s[7999] == b'1' && s[..7999].iter().all(|&b| b == b'0'))
+                {
+                    assert!(compressed);
+                    return;
+                }
+            }
+            panic!("socket closed before the compressed output");
+        })
+        .await
+        .unwrap();
+        let _ = socket.close(None).await;
     });
 
     // Another account sees nothing of it.

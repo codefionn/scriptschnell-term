@@ -1347,6 +1347,10 @@ fn ssh_base_args(target: &SshTarget) -> Vec<String> {
         args.push(port.to_string());
     }
     args.extend(target.options.iter().cloned());
+    // Whichever call starts the master chooses compression for all its
+    // channels, even when a background poll comes before the terminal.
+    // OpenSSH takes the first value, so a target can still opt out.
+    args.extend(["-o".to_owned(), "Compression=yes".to_owned()]);
     args
 }
 
@@ -1761,6 +1765,30 @@ mod tests {
     }
 
     #[test]
+    fn ssh_requests_compression_even_when_a_poll_starts_the_master() {
+        let env = Environment::ssh("box");
+        let command = env.command("git").arg("status");
+        let shell = env.shell(None);
+        let pty = command.to_pty();
+        let poll: Vec<OsString> = command.to_std().get_args().map(Into::into).collect();
+        for args in [shell.get_argv(), pty.get_argv(), &poll] {
+            assert!(
+                args.windows(2)
+                    .any(|p| p[0] == "-o" && p[1] == "Compression=yes")
+            );
+        }
+        let mut target = SshTarget::new("box");
+        target.options = vec!["-o".into(), "Compression=no".into()];
+        let args = ssh_base_args(&target);
+        assert_eq!(
+            args.iter()
+                .find(|arg| arg.starts_with("Compression="))
+                .unwrap(),
+            "Compression=no"
+        );
+    }
+
+    #[test]
     fn all_ssh_call_sites_use_the_program() {
         let mut target = SshTarget::new("h");
         target.port = Some(2222);
@@ -1774,10 +1802,12 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            args[args.len() - 8..],
+            args[args.len() - 10..],
             [
                 "-p",
                 "2222",
+                "-o",
+                "Compression=yes",
                 "-o",
                 "BatchMode=yes",
                 "-T",

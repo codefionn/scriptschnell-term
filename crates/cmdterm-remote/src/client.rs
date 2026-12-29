@@ -33,6 +33,7 @@ use crate::Paths;
 use crate::handshake::{self, Session};
 use crate::keys::{self, HostTrust, PublicKey};
 use crate::mux::spawn_writer;
+use crate::output::Decoder;
 use crate::proto::{Msg, OpenSpec};
 use crate::session::GONE_EXIT;
 use crate::sys::UnixStream;
@@ -87,6 +88,7 @@ impl Route {
     fn deliver(&self, msg: Msg) {
         let cost = match &msg {
             Msg::Data(_, data) | Msg::Stderr(_, data) => data.len(),
+            Msg::Compressed(_, header, _) | Msg::CompressedStderr(_, header, _) => header.size(),
             _ => 16,
         };
         let wait = self.session.then_some(Duration::ZERO);
@@ -916,14 +918,16 @@ fn exec_inner(paths: &Paths, options: &mut ExecOptions) -> io::Result<i32> {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut buf = Vec::new();
+    let mut decoder = Decoder::default();
+    let mut error_decoder = Decoder::default();
     while reader.read_frame(&mut buf)? {
         match Msg::decode(&buf)? {
-            Msg::Data(_, data) => {
-                stdout.write_all(&data)?;
+            msg @ (Msg::Data(..) | Msg::Compressed(..)) => {
+                stdout.write_all(decoder.output(&msg)?)?;
                 stdout.flush()?;
             }
-            Msg::Stderr(_, data) => {
-                stderr.write_all(&data)?;
+            msg @ (Msg::Stderr(..) | Msg::CompressedStderr(..)) => {
+                stderr.write_all(error_decoder.output(&msg)?)?;
                 stderr.flush()?;
             }
             Msg::Exit(_, code) => {
@@ -998,6 +1002,8 @@ impl Link {
 enum Step {
     Exit(i32),
     Fatal(io::Error),
+    /// Retry this attachment from the last complete block without compression.
+    InvalidOutput(io::Error),
     /// The connection failed or dropped; try again.
     Lost(String),
     /// The server does not have the session.
@@ -1059,6 +1065,7 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
     let run = Some(u64::from_be_bytes(run));
     let mut retry = Duration::from_secs(1);
     let mut shown_problem = String::new();
+    let mut deflate = options.spec.deflate;
     loop {
         let step = match channel_connection(paths, &options.target, options.direct) {
             Err(error) => Step::Lost(error.to_string()),
@@ -1066,6 +1073,7 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
                 start_forwards(paths, options);
                 let mut spec = options.spec.clone();
                 spec.pty = Some(terminal_size().unwrap_or((80, 24)));
+                spec.deflate = deflate;
                 // Every server with sessions answers a resume of one it does
                 // not have without starting anything, so `attach` asks for
                 // the output from its start.
@@ -1102,7 +1110,8 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
                 );
                 return Ok(GONE_EXIT);
             }
-            Step::Fatal(error) => return Err(error),
+            Step::InvalidOutput(_) if deflate && received.is_some() => deflate = false,
+            Step::InvalidOutput(error) | Step::Fatal(error) => return Err(error),
             Step::Lost(problem) => {
                 if received.is_some() && shown_problem.is_empty() {
                     retry = Duration::from_secs(1);
@@ -1154,6 +1163,7 @@ fn session_connection(
     let mut attached = false;
     let mut heard = false;
     let mut buf = Vec::new();
+    let mut decoder = Decoder::default();
     let problem = loop {
         match reader.read_frame(&mut buf) {
             Ok(true) => {}
@@ -1162,23 +1172,29 @@ fn session_connection(
         }
         let msg = match Msg::decode(&buf) {
             Ok(msg) => msg,
+            Err(error) if attached => return Step::InvalidOutput(error),
             Err(error) => break error.to_string(),
         };
         heard = true;
         let shown = match msg {
-            Msg::Data(_, data) => {
+            Msg::Data(..) | Msg::Compressed(..) => {
+                let data = match decoder.output(&msg) {
+                    Ok(data) => data,
+                    Err(error) => return Step::InvalidOutput(error),
+                };
                 if attached {
                     *received = Some(received.unwrap_or(0) + data.len() as u64);
                 }
-                stdout.write_all(&data).and_then(|()| stdout.flush())
+                stdout.write_all(data).and_then(|()| stdout.flush())
             }
             Msg::Stderr(_, data) => stderr.write_all(&data).and_then(|()| stderr.flush()),
-            Msg::Attached(_, offset, batches) => {
+            Msg::Attached(_, attachment) => {
+                decoder.reset();
                 attached = true;
-                *received = Some(offset);
+                *received = Some(attachment.offset);
                 let mut link = link.lock().unwrap();
-                link.batches = batches;
-                if batches && link.hidden {
+                link.batches = attachment.batches;
+                if link.batches && link.hidden {
                     link.send(&Msg::Batch(0, true));
                 }
                 Ok(())
@@ -1261,6 +1277,31 @@ impl Drop for RawMode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_block_does_not_advance_the_resume_offset() {
+        let mut frames = Plain(Vec::new());
+        let mut buf = Vec::new();
+        let attached = crate::proto::Attachment {
+            offset: 509,
+            batches: true,
+            deflate: true,
+        };
+        let mut msg = crate::output::Encoder::default().encode(0, vec![b'x'; 8000]);
+        let Msg::Compressed(_, _, data) = &mut msg else {
+            panic!("expected compression");
+        };
+        data.pop();
+        for frame in [Msg::Attached(0, attached), msg] {
+            frame.encode(&mut buf);
+            frames.write_frame(&buf).unwrap();
+        }
+        let reader = Box::new(Plain(io::Cursor::new(frames.0)));
+        let mut received = None;
+        let step = session_connection(reader, &Mutex::new(Link::default()), &mut received, "s");
+        assert!(matches!(step, Step::InvalidOutput(_)));
+        assert_eq!(received, Some(509));
+    }
 
     /// A terminal's `exec` that stops reading is cut off once too much
     /// waits for it, instead of holding up the master's reader.

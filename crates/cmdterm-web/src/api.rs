@@ -15,6 +15,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use cmdterm_remote::keys::PublicKey;
+use cmdterm_remote::output::{Encoder, Header, MAX_BLOCK};
 use cmdterm_remote::proto::{Msg, OpenSpec};
 use serde::Deserialize;
 use serde_json::json;
@@ -137,13 +138,60 @@ async fn guard(State(app): Shared, request: Request, next: Next) -> Response {
     response
 }
 
+/// Weak ETag and gzip bytes for each entry of `ASSETS`, in the same order.
+static ENCODED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/encoded.rs"));
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut wildcard = false;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        for item in value.to_str().unwrap_or_default().split(',') {
+            let (name, quality) = item.split_once(';').unwrap_or((item, "q=1"));
+            let allowed = quality.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("q")
+                    && value
+                        .trim()
+                        .parse::<f32>()
+                        .is_ok_and(|q| q > 0.0 && q <= 1.0)
+            });
+            if name.trim().eq_ignore_ascii_case("gzip") {
+                return allowed;
+            }
+            if name.trim() == "*" {
+                wildcard = allowed;
+            }
+        }
+    }
+    wildcard
+}
+
 /// The files of the web app.
-async fn asset(uri: Uri) -> Response {
+async fn asset(uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
-    let Some((_, bytes)) = ASSETS.iter().find(|(name, _)| *name == path) else {
+    serve_file(path, &headers)
+}
+
+fn serve_file(path: &str, headers: &HeaderMap) -> Response {
+    let Some((&(_, plain), &(tag, gzip))) = ASSETS
+        .iter()
+        .zip(ENCODED)
+        .find(|((name, _), _)| *name == path)
+    else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+    let cache = [
+        (header::ETAG, tag),
+        (header::VARY, "Accept-Encoding"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    if headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().unwrap_or_default().split(',').any(|entry| {
+            let entry = entry.trim();
+            entry == "*" || entry == tag || Some(entry) == tag.strip_prefix("W/")
+        })
+    }) {
+        return (StatusCode::NOT_MODIFIED, cache).into_response();
+    }
     let kind = match path.rsplit_once('.').map(|(_, ext)| ext) {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
@@ -155,16 +203,12 @@ async fn asset(uri: Uri) -> Response {
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    (
-        [
-            (header::CONTENT_TYPE, kind),
-            // The service worker keeps its own copies; the browser asks
-            // again each time so a new version shows.
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        *bytes,
-    )
-        .into_response()
+    let mime = [(header::CONTENT_TYPE, kind)];
+    if gzip.len() < plain.len() && accepts_gzip(headers) {
+        (cache, mime, [(header::CONTENT_ENCODING, "gzip")], gzip).into_response()
+    } else {
+        (cache, mime, plain).into_response()
+    }
 }
 
 // --- login -------------------------------------------------------------------
@@ -293,18 +337,8 @@ struct DevToken {
 /// The `--dev` login page. The token rides in the URL fragment
 /// (`/auth/token#token=...`), which a GET never sends to the server, so it
 /// stays out of logs and history; the page then POSTs it.
-async fn dev_page() -> Response {
-    let Some((_, bytes)) = ASSETS.iter().find(|(name, _)| *name == "token.html") else {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    };
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        *bytes,
-    )
-        .into_response()
+async fn dev_page(headers: HeaderMap) -> Response {
+    serve_file("token.html", &headers)
 }
 
 /// `--dev` logs in with the token the login page POSTs. The same-origin
@@ -863,6 +897,8 @@ struct TerminalQuery {
     rows: u16,
     #[serde(default)]
     resume: Option<u64>,
+    #[serde(default)]
+    encoding: Option<String>,
 }
 
 fn default_cols() -> u16 {
@@ -906,6 +942,7 @@ async fn terminal(
         .ok_or_else(|| offline("the machine is offline".into()))?;
     let spec = OpenSpec {
         pty: Some((query.cols.clamp(2, 1000), query.rows.clamp(2, 1000))),
+        deflate: query.encoding.as_deref() == Some("deflate"),
         shell: true,
         cwd: query.cwd.unwrap_or_default(),
         session: query.session,
@@ -920,21 +957,104 @@ async fn terminal(
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Control {
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Batch {
+        on: bool,
+        #[serde(default)]
+        ack: bool,
+    },
+}
+
+// A machine from before compression may send a frame per line. After
+// the first write, gather a short burst for the phone. Keep
+// the first different message in order, even a new attachment or exit.
+async fn gather(
+    data: &mut Vec<u8>,
+    rx: &mut tokio::sync::mpsc::Receiver<Msg>,
+    deadline: tokio::time::Instant,
+) -> Option<Msg> {
+    while data.len() < 32 * 1024 && tokio::time::Instant::now() < deadline {
+        let msg = tokio::time::timeout_at(deadline, rx.recv()).await.ok()??;
+        match msg {
+            Msg::Data(_, more) if data.len() + more.len() <= MAX_BLOCK => data.extend(more),
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+// After negotiating deflate, 0xff introduces a four-byte header and
+// a compressed block. Escape a literal leading 0xff by doubling it. Thus
+// keystroke echoes and other small writes usually cost no extra bytes.
+fn plain_output(mut data: Vec<u8>, deflate: bool) -> Message {
+    if deflate && data.first() == Some(&0xff) {
+        data.insert(0, 0xff);
+    }
+    Message::Binary(data.into())
+}
+
+fn compressed_output(header: Header, mut data: Vec<u8>) -> Message {
+    data.splice(..0, [0xff].into_iter().chain(header.to_be_bytes()));
+    Message::Binary(data.into())
 }
 
 /// Passes a terminal between the browser and its session until either
 /// side ends. The session keeps running when the browser leaves.
 async fn relay(mut socket: WebSocket, link: Arc<crate::hub::Link>, spec: OpenSpec) {
+    let requested = spec.deflate;
+    let mut deflate = false;
+    let mut batches = false;
+    // Older machines send plain bytes. Compress those here. For a new
+    // machine even a plain block may be the base of its next redraw.
+    let mut fallback: Option<Encoder> = None;
+    let mut next_frame = tokio::time::Instant::now();
+    let mut pending = None;
     let mut channel = link.open(spec);
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     loop {
         tokio::select! {
-            msg = channel.rx.recv() => {
+            msg = async {
+                match pending.take() {
+                    Some(msg) => Some(msg),
+                    None => channel.rx.recv().await,
+                }
+            } => {
                 let (message, last) = match msg {
-                    Some(Msg::Data(_, data) | Msg::Stderr(_, data)) => (Message::Binary(data.into()), false),
-                    Some(Msg::Attached(_, offset, _)) => (text(json!({"type": "attached", "offset": offset})), false),
+                    Some(Msg::Data(_, mut data)) if deflate => {
+                        let output = if let Some(encoder) = &mut fallback {
+                            pending = gather(&mut data, &mut channel.rx, next_frame).await;
+                            next_frame = tokio::time::Instant::now() + Duration::from_millis(8);
+                            match encoder.compress(&mut data) {
+                                Some(header) => compressed_output(header, data),
+                                None => plain_output(data, true),
+                            }
+                        } else {
+                            plain_output(data, true)
+                        };
+                        (output, false)
+                    }
+                    Some(Msg::Data(_, data) | Msg::Stderr(_, data)) => (plain_output(data, deflate), false),
+                    Some(Msg::Compressed(_, header, data)) if deflate && fallback.is_none() => {
+                        (compressed_output(header, data), false)
+                    }
+                    Some(Msg::Compressed(..)) => break,
+                    Some(Msg::Attached(_, attachment)) => {
+                        batches = attachment.batches;
+                        deflate = requested;
+                        fallback = (deflate && !attachment.deflate).then(Encoder::default);
+                        let mut reply = json!({"type": "attached", "offset": attachment.offset});
+                        if deflate {
+                            reply["encoding"] = "deflate".into();
+                        }
+                        if batches {
+                            reply["batches"] = true.into();
+                        }
+                        (text(reply), false)
+                    }
                     Some(Msg::Exit(_, code)) => (text(json!({"type": "exit", "code": code})), true),
                     Some(Msg::OpenFailed(_, message)) => (text(json!({"type": "error", "message": message})), true),
                     Some(_) => continue,
@@ -946,9 +1066,18 @@ async fn relay(mut socket: WebSocket, link: Arc<crate::hub::Link>, spec: OpenSpe
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Binary(data))) => channel.send(Msg::Data(0, data.to_vec())),
-                Some(Ok(Message::Text(text))) => {
-                    if let Ok(Control::Resize { cols, rows }) = serde_json::from_str(text.as_str()) {
-                        channel.send(Msg::Resize(0, cols.clamp(2, 1000), rows.clamp(2, 1000)));
+                Some(Ok(Message::Text(control))) => {
+                    match serde_json::from_str(control.as_str()) {
+                        Ok(Control::Resize { cols, rows }) => {
+                            channel.send(Msg::Resize(0, cols.clamp(2, 1000), rows.clamp(2, 1000)));
+                        }
+                        Ok(Control::Batch { on, ack }) if batches => {
+                            channel.send(Msg::Batch(0, on));
+                            if ack && socket.send(text(json!({"type": "ack"}))).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
@@ -971,6 +1100,92 @@ fn text(value: serde_json::Value) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_compressed_web_file_matches_its_plain_copy() {
+        use std::io::Read;
+
+        assert_eq!(ASSETS.len(), ENCODED.len());
+        for ((path, bytes), (_, gzip)) in ASSETS.iter().zip(ENCODED) {
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(*gzip)
+                .read_to_end(&mut plain)
+                .unwrap();
+            assert!(plain == *bytes, "{path}");
+            if *path == "vendor/xterm.js" {
+                assert!(gzip.len() < bytes.len() / 3);
+            }
+        }
+    }
+
+    #[test]
+    fn the_browser_can_revalidate_the_terminal_library_in_either_encoding() {
+        let mut headers = HeaderMap::new();
+        let terminal = "vendor/xterm.js";
+        let response = serve_file(terminal, &headers);
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        let tag = response.headers()[header::ETAG].clone();
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, GZip; q=0.9"),
+        );
+        let response = serve_file(terminal, &headers);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(response.headers()[header::ETAG], tag);
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("*, gzip;q=0"),
+        );
+        assert!(!accepts_gzip(&headers));
+        headers.insert(header::IF_NONE_MATCH, tag);
+        assert_eq!(
+            serve_file(terminal, &headers).status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(serve_file("app.js", &headers).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn only_a_negotiated_leading_marker_is_escaped() {
+        let raw = vec![0xff, 0, 0xff];
+        assert_eq!(
+            plain_output(raw.clone(), false),
+            Message::Binary(raw.clone().into())
+        );
+        assert_eq!(
+            plain_output(raw, true),
+            Message::Binary(vec![0xff, 0xff, 0, 0xff].into())
+        );
+        assert_eq!(
+            plain_output(vec![42], true),
+            Message::Binary(vec![42].into())
+        );
+    }
+
+    #[tokio::test]
+    async fn gathering_old_machine_output_stops_at_control_messages() {
+        use cmdterm_remote::proto::Attachment;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+        tx.try_send(Msg::Data(1, b"two".to_vec())).unwrap();
+        let attached = Msg::Attached(
+            1,
+            Attachment {
+                offset: 900,
+                batches: true,
+                deflate: false,
+            },
+        );
+        tx.try_send(attached.clone()).unwrap();
+        tx.try_send(Msg::Data(1, b"three".to_vec())).unwrap();
+        let mut bytes = b"one".to_vec();
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        let pending = gather(&mut bytes, &mut rx, until).await;
+        assert_eq!(bytes, b"onetwo");
+        assert_eq!(pending, Some(attached));
+        assert_eq!(rx.try_recv().unwrap(), Msg::Data(1, b"three".to_vec()));
+    }
 
     #[test]
     fn pairing_codes_read_well_and_normalize() {

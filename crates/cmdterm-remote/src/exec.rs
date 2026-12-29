@@ -266,24 +266,33 @@ fn spawn_input(mut sink: impl Write + Send + 'static) -> InputQueue {
     tx
 }
 
-fn spawn_output(
-    mut source: impl Read + Send + 'static,
-    out: Outbox,
-    wrap: impl Fn(Vec<u8>) -> Msg + Send + 'static,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            match source.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if out.send(wrap(buf[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-            }
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// One reader and compression history per stream. A session's PTY
+/// stays plain here and compresses after its replay buffer instead.
+fn read_output(mut source: impl Read, out: Outbox, id: u32, stream: Stream, deflate: bool) {
+    let mut encoder = crate::output::Encoder::default();
+    let mut buf = vec![0u8; 32 * 1024];
+    while let Ok(n @ 1..) = source.read(&mut buf) {
+        let mut data = buf[..n].to_vec();
+        let header = if deflate {
+            encoder.compress(&mut data)
+        } else {
+            None
+        };
+        let msg = match (&stream, header) {
+            (Stream::Stdout, None) => Msg::Data(id, data),
+            (Stream::Stdout, Some(header)) => Msg::Compressed(id, header, data),
+            (Stream::Stderr, None) => Msg::Stderr(id, data),
+            (Stream::Stderr, Some(header)) => Msg::CompressedStderr(id, header, data),
+        };
+        if out.send(msg).is_err() {
+            break;
         }
-    })
+    }
 }
 
 struct PipeChannel {
@@ -312,16 +321,12 @@ fn open_pipes(
         .map_err(|error| format!("could not start {}: {error}", spec.program))?;
     let pid = child.id();
     let input = spawn_input(child.stdin.take().expect("piped stdin"));
-    let stdout = spawn_output(
-        child.stdout.take().expect("piped stdout"),
-        out.clone(),
-        move |d| Msg::Data(id, d),
-    );
-    let stderr = spawn_output(
-        child.stderr.take().expect("piped stderr"),
-        out.clone(),
-        move |d| Msg::Stderr(id, d),
-    );
+    let deflate = spec.deflate;
+    let output = child.stdout.take().expect("piped stdout");
+    let errors = child.stderr.take().expect("piped stderr");
+    let (std_out, err_out) = (out.clone(), out.clone());
+    let stdout = thread::spawn(move || read_output(output, std_out, id, Stream::Stdout, deflate));
+    let stderr = thread::spawn(move || read_output(errors, err_out, id, Stream::Stderr, deflate));
     let exited = Arc::new(Mutex::new(false));
     let waiter_exited = exited.clone();
     let note = out.clone();
@@ -419,19 +424,9 @@ fn open_pty(
 
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let output = out.clone();
+    let deflate = spec.deflate;
     thread::spawn(move || {
-        let mut reader = reader;
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if output.send(Msg::Data(id, buf[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
+        read_output(reader, output, id, Stream::Stdout, deflate);
         let _ = done_tx.send(());
     });
     thread::spawn(move || {

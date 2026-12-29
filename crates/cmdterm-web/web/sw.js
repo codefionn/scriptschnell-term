@@ -4,7 +4,7 @@
 // Bump VERSION whenever a file in SHELL changes; the new worker then fetches them again
 // and deletes the old cache.
 
-const VERSION = '1';
+const VERSION = '2';
 const SHELL_CACHE = `cmdterm-web-shell-v${VERSION}`;
 // Not versioned: an app update keeps the last machine list. Logging out deletes it.
 const API_CACHE = 'cmdterm-web-api';
@@ -34,8 +34,9 @@ const API_PATHS = new Set([`${BASE}api/machines`, `${BASE}api/me`]);
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(SHELL_CACHE);
-    // Skip the HTTP cache so a new version never stores old files.
-    await cache.addAll(SHELL.map((p) => new Request(p, { cache: 'reload' })));
+    // Validate every file. An unchanged one, including the terminal
+    // library just fetched by the page, can reuse its HTTP cache entry.
+    await cache.addAll(SHELL.map((p) => new Request(p, { cache: 'no-cache' })));
     await self.skipWaiting();
   })());
 });
