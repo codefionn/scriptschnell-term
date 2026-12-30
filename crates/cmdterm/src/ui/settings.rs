@@ -23,7 +23,7 @@ use crate::state::{
 use schnellui::layout::EdgeInsets;
 use schnellui::scene::{Color, Point, Size};
 use schnellui::widgets::{
-    Align, Badge, Button, ButtonAppearance, Column, ComboBox, ComboBoxOption, Dialog,
+    Align, Badge, Button, ButtonAppearance, ButtonGroup, Column, ComboBox, ComboBoxOption, Dialog,
     DialogPosition, Dropdown, DropdownOption, Justify, ListRow, LoadingSpinner, Pad, Panel,
     PasswordInput, Row, Scroll, Switch, Text, TextInput, Theme, ThemeProvider, View, WrapMode,
 };
@@ -192,14 +192,9 @@ fn found_row(row: ListRow, title: &str) -> ListRow {
     }
 }
 
-/// A segment of a segmented control, framed and tinted in the accent when
-/// chosen, like a chosen row.
-fn segment(chosen: bool, text: &str, button: Button) -> Box<dyn View> {
-    tinted_segment(chosen, text, button, None)
-}
-
-/// [`segment`] whose chosen frame and tint take `tint` instead of the
-/// accent, for a choice whose meaning has a color, such as Block or Allow.
+/// A segment of a segmented control, framed and tinted when chosen: in `tint`
+/// for a choice whose meaning has a color, such as Block or Allow, else in the
+/// accent, like a chosen row.
 ///
 /// The chosen segment looks like a chosen row, not like a solid main
 /// button, so the page has one way to say "picked".
@@ -2783,47 +2778,42 @@ fn upper_first(text: &str) -> String {
     }
 }
 
-/// Buttons side by side that pick one of `options`: the current one
-/// filled, the others outlined, so the row reads as one segmented control.
-#[allow(clippy::too_many_arguments)]
-fn segmented<T: Copy + PartialEq + 'static>(
-    mut row: Row,
+/// Joined buttons that pick one of `options`, with the current one marked. Each
+/// is `width` wide, or as wide as its text.
+fn segmented<T: Clone + PartialEq + 'static>(
     title: &str,
-    current: T,
+    current: &T,
     options: Vec<(T, String)>,
-    width: f32,
+    width: Option<f32>,
     tr: &'static Strings,
-    tint: impl Fn(T) -> Option<Color>,
+    tint: impl Fn(&T) -> Option<Color>,
     pick: impl Fn(T) + Clone + 'static,
-) -> Row {
+) -> ButtonGroup {
+    let mut group = ButtonGroup::new().name(title.to_owned());
+    if let Some(chosen) = options.iter().position(|(value, _)| value == current) {
+        group = group.selected(chosen);
+    }
     for (value, text) in options {
         let pick = pick.clone();
-        let appearance = if value == current {
-            ButtonAppearance::Solid
-        } else {
-            ButtonAppearance::Outline
-        };
-        let chosen = value == current;
-        row = row.child(Named(
+        let chosen = value == *current;
+        let tint = tint(&value);
+        let mut button = Button::new(text.clone())
+            .text_size(12.0)
+            .on_click(move || pick(value.clone()));
+        if let Some(width) = width {
+            button = button.width(width);
+        }
+        group = group.child(Named(
             (tr.guard_mode_for)(title, &text).into(),
-            tinted_segment(
-                chosen,
-                &text.clone(),
-                Button::new(text)
-                    .appearance(appearance)
-                    .width(width)
-                    .text_size(12.0)
-                    .on_click(move || pick(value)),
-                tint(value),
-            ),
+            tinted_segment(chosen, &text, button, tint),
         ));
     }
-    row
+    group
 }
 
 /// The fill of a chosen guard mode: rose for Block, brass for Allow, the
 /// accent for Ask.
-fn guard_tint(scheme: &Scheme) -> impl Fn(GuardMode) -> Option<Color> + use<> {
+fn guard_tint(scheme: &Scheme) -> impl Fn(&GuardMode) -> Option<Color> + use<> {
     let (block, allow) = (scheme.lanes[3], scheme.lanes[1]);
     move |mode| match mode {
         GuardMode::Ask => None,
@@ -2846,20 +2836,19 @@ fn guard_row(ws: &Workspace, guard: GuardRow, tr: &'static Strings) -> Row {
         );
     let pick = ws.clone();
     let id = guard.id;
-    segmented(
-        row,
+    row.child(segmented(
         &guard.title,
-        guard.mode,
+        &guard.mode,
         vec![
             (GuardMode::Ask, tr.guard_ask.to_owned()),
             (GuardMode::Block, tr.guard_block.to_owned()),
             (GuardMode::Allow, tr.guard_allow.to_owned()),
         ],
-        mode_width,
+        Some(mode_width),
         tr,
         guard_tint(ws.borrow().scheme),
         move |mode| pick.set_guard_mode(&id, mode),
-    )
+    ))
 }
 
 /// The mode of every forge's guards of `kind`.
@@ -2884,20 +2873,19 @@ fn change_request_row(
                 .width(ext_row_width() - mode_width * 3.0),
         );
     let pick = ws.clone();
-    segmented(
-        row,
+    row.child(segmented(
         title,
-        mode,
+        &mode,
         vec![
             (GuardMode::Ask, tr.guard_ask.to_owned()),
             (GuardMode::Block, tr.guard_block.to_owned()),
             (GuardMode::Allow, tr.guard_allow.to_owned()),
         ],
-        mode_width,
+        Some(mode_width),
         tr,
         guard_tint(ws.borrow().scheme),
         move |mode| pick.set_change_request_mode(kind, mode),
-    )
+    ))
 }
 
 /// A heading inside an extension's page.
@@ -3052,15 +3040,14 @@ fn extension_list(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     let pick = ws.clone();
     // The filter is named, so it does not read as an on/off switch.
     let filter_row = segmented(
-        Row::new().width(EXT_FILTER_WIDTH),
         tr.extension_filter,
-        filter,
+        &filter,
         vec![
             (ExtensionFilter::All, tr.filter_all.to_owned()),
             (ExtensionFilter::Active, tr.filter_active.to_owned()),
             (ExtensionFilter::Disabled, tr.filter_disabled.to_owned()),
         ],
-        EXT_FILTER_WIDTH / 3.0,
+        Some(EXT_FILTER_WIDTH / 3.0),
         tr,
         |_| None,
         move |filter| pick.set_extension_filter(filter),
@@ -4173,11 +4160,16 @@ fn setting_control(
         (SettingKind::Choice(choices), SettingValue::String(current)) => {
             column = described(column.child(setting_title(spec.title.clone())));
             let options = choices.iter().map(|c| (c.clone(), c.clone())).collect();
-            let row = Row::new().gap(4.0);
-            let row = segmented_owned(row, &spec.title, current, options, tr, move |choice| {
-                set(SettingValue::String(choice), true);
-            });
-            Box::new(column.child(row))
+            let group = segmented(
+                &spec.title,
+                &current,
+                options,
+                None,
+                tr,
+                |_| None,
+                move |choice| set(SettingValue::String(choice), true),
+            );
+            Box::new(column.child(group))
         }
         (SettingKind::List | SettingKind::Hosts | SettingKind::Urls, SettingValue::List(items)) => {
             column = described(column.child(setting_title(spec.title.clone())));
@@ -4333,38 +4325,6 @@ fn new_entry(
         Some(error) => column.child(wrapped_label(scheme, error)),
         None => column,
     }
-}
-
-/// [`segmented`] for owned values such as the choices of a setting.
-fn segmented_owned(
-    mut row: Row,
-    title: &str,
-    current: String,
-    options: Vec<(String, String)>,
-    tr: &'static Strings,
-    pick: impl Fn(String) + Clone + 'static,
-) -> Row {
-    for (value, text) in options {
-        let pick = pick.clone();
-        let appearance = if value == current {
-            ButtonAppearance::Solid
-        } else {
-            ButtonAppearance::Outline
-        };
-        let chosen = value == current;
-        row = row.child(Named(
-            (tr.guard_mode_for)(title, &text).into(),
-            segment(
-                chosen,
-                &text.clone(),
-                Button::new(text)
-                    .appearance(appearance)
-                    .text_size(12.0)
-                    .on_click(move || pick(value.clone())),
-            ),
-        ));
-    }
-    row
 }
 
 fn agent_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
@@ -5258,15 +5218,14 @@ fn logs_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     };
     let pick = ws.clone();
     let filter_row = segmented(
-        Row::new().width(LOG_FILTER_WIDTH),
         tr.log_filter,
-        filter,
+        &filter,
         vec![
             (LogFilter::All, tr.filter_all.to_owned()),
             (LogFilter::Warnings, tr.log_warnings.to_owned()),
             (LogFilter::Errors, tr.log_errors.to_owned()),
         ],
-        LOG_FILTER_WIDTH / 3.0,
+        Some(LOG_FILTER_WIDTH / 3.0),
         tr,
         |_| None,
         move |filter| pick.set_log_filter(filter),

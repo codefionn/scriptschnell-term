@@ -33,6 +33,8 @@ All notable changes to scriptschnell-term are in this file. The format is
   terminal reuses its connection when it still works.
 - The web terminal downloads compressed app files and reuses unchanged files
   when it updates its offline cache.
+- Choices shown as buttons side by side in the settings, such as All, Warnings and Errors on
+  the Logs page or Ask, Block and Allow for guarded requests, are joined into one control.
 - Closing a tab or pane no longer asks when the coding agent in it is idle: it finished its
   turn, its session can be resumed, and you have not started typing the next prompt. An
   agent that works, asks something or has a draft still gets the question.
