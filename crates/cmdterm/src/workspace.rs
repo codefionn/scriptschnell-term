@@ -6543,6 +6543,12 @@ impl Inner {
                         if let Some(registration) = &registration {
                             registration.attach(session.status(), session.input());
                             registration.set_pid(session.child_pid());
+                            if let Some(agent) = agent
+                                && let Some(id) = &agent.session
+                                && (attached || typed.is_some() || resumed.is_some())
+                            {
+                                registration.resume(&agent.agent, id, attached);
+                            }
                         }
                         // An agent stopped in the middle of a turn goes on.
                         let carry_on = agent

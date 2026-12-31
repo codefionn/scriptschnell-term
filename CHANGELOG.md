@@ -25,6 +25,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- The ids of agents, as `control who` lists them, are UUIDs that belong to the agent's
+  session instead of numbers such as `app-3`. An agent keeps its id when the app restarts
+  or its session is resumed in another terminal, and gets a new one with a new session, such
+  as after `/clear`. For Claude Code and Codex it is their own session id.
 - Remote terminals use less data on slow connections. The app and the web client
   group bursts of output and compress logs and repeated screen redraws.
   Output after a keystroke goes out right away.

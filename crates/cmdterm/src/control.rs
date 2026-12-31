@@ -601,11 +601,18 @@ impl Control {
         self.lock().bus.set_pid(token, pid);
     }
 
+    /// Gives `token`'s terminal the id of the agent session it resumes, or
+    /// that is `running` in it already.
+    pub fn resume(&self, token: &str, agent: &str, session: &str, running: bool) {
+        self.lock().bus.resume(token, agent, session, running);
+    }
+
     /// Takes `token`'s agent off the agent list, as `DELETE /v1/agents/self`
-    /// does; `session` is the id of the agent session that ended.
+    /// does, once it ended; `session` is the id of its session.
     pub fn leave(&self, token: &str, session: Option<&str>) {
         let mut state = self.lock();
         if state.bus.leave(token, session) {
+            state.bus.renew(token);
             drop(state);
             self.bus_changed.notify_all();
         }
@@ -1617,11 +1624,19 @@ impl Control {
                     Value::Null => Ok(None),
                     _ => Err(format!("\"{key}\" must be a string")),
                 };
+                // Only the hooks ask for the id alone, and the id they send
+                // is the session's.
+                let hook = request.query("format").as_deref() == Some("id");
                 let join = (|| {
+                    let (session, aux) = match field("id")? {
+                        id if hook => (id, None),
+                        id => (None, id),
+                    };
                     Ok::<_, String>(bus::Join {
                         agent: field("agent")?,
-                        aux: field("id")?,
+                        aux,
                         note: field("note")?,
+                        session,
                     })
                 })();
                 if let Err(message) = join.and_then(|join| state.bus.join(token, join)) {
@@ -2707,6 +2722,12 @@ impl Registration {
     /// Notes the process the terminal started, see [`Control::set_pid`].
     pub fn set_pid(&self, pid: Option<u32>) {
         self.control.set_pid(&self.token, pid);
+    }
+
+    /// Gives the terminal the id of the agent session it resumes, or that is
+    /// `running` in it already.
+    pub fn resume(&self, agent: &str, session: &str, running: bool) {
+        self.control.resume(&self.token, agent, session, running);
     }
 
     /// Takes this terminal's agent off the agent list, unless it joined

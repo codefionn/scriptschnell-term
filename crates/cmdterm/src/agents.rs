@@ -4770,7 +4770,10 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(text.contains("scriptschnell-term"), "{text}");
-        assert!(text.contains("as app-1."), "{text}");
+        assert!(
+            text.contains("as 64432523-e722-4ba7-9ca7-f11a58f3f019."),
+            "{text}"
+        );
         assert_eq!(
             session.agent_session(),
             "agy:64432523-e722-4ba7-9ca7-f11a58f3f019"
@@ -5808,7 +5811,12 @@ mod tests {
         let context = context["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
-        assert!(context.contains("as app-1."), "{context}");
+        let id = |who: usize| {
+            let entry: Value = serde_json::from_str(&text(&run(who, &["whoami"]))).unwrap();
+            entry["id"].as_str().unwrap().to_owned()
+        };
+        let ids = [id(0), id(1)];
+        assert!(context.contains(&format!("as {}.", ids[0])), "{context}");
         // Cursor runs Claude Code's hooks and joins under its own name.
         let cursor = Environment::Local
             .command("sh")
@@ -5840,8 +5848,11 @@ mod tests {
             String::from_utf8_lossy(&who.stderr)
         );
         let who = text(&who);
-        assert!(who.contains("* app-1 (s-1)  claude"), "{who}");
-        assert!(who.contains("app-2  codex"), "{who}");
+        assert!(
+            who.contains(&format!("* {} (s-1)  claude", ids[0])),
+            "{who}"
+        );
+        assert!(who.contains(&format!("{}  codex", ids[1])), "{who}");
         assert!(who.contains("fixing the parser"), "{who}");
 
         // A message to the worktree reaches the other agent with its next
@@ -5859,7 +5870,10 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(
-            delivered.contains("app-2 (codex) in app /src/app, to its worktree: parser done"),
+            delivered.contains(&format!(
+                "{} (codex) in app /src/app, to its worktree: parser done",
+                ids[1]
+            )),
             "{delivered}"
         );
         assert!(text(&run(0, &["hook-deliver", "PostToolUse"])).is_empty());
@@ -5873,7 +5887,7 @@ mod tests {
         }
         assert!(run(2, &["leave"]).status.success());
         // Copilot CLI reads the context from a top-level field.
-        assert!(run(1, &["send", "app-1", "flat one"]).status.success());
+        assert!(run(1, &["send", &ids[0], "flat one"]).status.success());
         let flat: Value =
             serde_json::from_str(&text(&run(0, &["hook-deliver", "PostToolUse", "flat"]))).unwrap();
         assert!(
@@ -5914,7 +5928,7 @@ mod tests {
             })
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !text(&run(1, &["locks"])).contains("holds: app-1") {
+        while !text(&run(1, &["locks"])).contains(&format!("holds: {}", ids[0])) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the lock was never held"
@@ -5971,7 +5985,7 @@ mod tests {
         // next empty line from the app ends it and frees the lock. A hold
         // this terminal left is named to its next request, and unlock
         // frees it.
-        let script = r#"control=$1 out=$2
+        let script = r#"control=$1 out=$2 id=$3
 wait_for() {
   n=0
   until eval "$1"; do
@@ -5980,11 +5994,11 @@ wait_for() {
 }
 sh "$control" run --mutex orphan -- sleep 5 >/dev/null 2>&1 &
 pid=$!
-wait_for 'sh "$control" locks | grep -q "holds: app-1 .*sleep 5"'
+wait_for 'sh "$control" locks | grep -q "holds: $id .*sleep 5"'
 kill -9 $pid
 wait_for '! sh "$control" locks | grep -q orphan'
 sh "$control" run --mutex self -- sh -c "echo \$\$ > '$out/stuck'; exec sleep 30" >/dev/null 2>&1 &
-wait_for '[ -s "$out/stuck" ] && sh "$control" locks | grep -q "holds: app-1"'
+wait_for '[ -s "$out/stuck" ] && sh "$control" locks | grep -q "holds: $id"'
 sh "$control" run --mutex self -- echo ran > "$out/second" 2> "$out/second.err" &
 second=$!
 wait_for 'grep -q "this terminal" "$out/second.err"'
@@ -5998,7 +6012,11 @@ cat "$out/second" "$out/second.err"
         let out = run_helper(
             dir.path(),
             "locks.sh",
-            &[&control.to_string_lossy(), &dir.path().to_string_lossy()],
+            &[
+                &control.to_string_lossy(),
+                &dir.path().to_string_lossy(),
+                &ids[0],
+            ],
             &[
                 ("SCRIPTSCHNELL_TERM_SOCKET", &socket),
                 ("SCRIPTSCHNELL_TERM_TOKEN", &tokens[0]),
@@ -6009,7 +6027,7 @@ cat "$out/second" "$out/second.err"
         assert!(printed.contains("\"freed\": 1"), "{printed}");
         assert!(printed.contains("ran\n"), "{printed}");
         assert!(
-            printed.contains("self is held by app-1 (this terminal) for "),
+            printed.contains(&format!("self is held by {} (this terminal) for ", ids[0])),
             "{printed}"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

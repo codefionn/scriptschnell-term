@@ -1806,17 +1806,21 @@ app's own.
 ### Agents working together
 
 The socket also tells the agents of all terminals about each other, and none of this asks
-you. Each terminal with a token gets an id from its worktree's directory name, such as
-`app-3`. With the Claude Code, Codex, Copilot CLI, Qwen Code, Gemini CLI, Kimi Code and
+you. Each terminal with a token gets a UUID as its id. It belongs to the agent session in
+the terminal: the id stays when the app restarts, when a session ends and is resumed, also
+in another terminal, and a new session, such as after `/clear`, gets another one. Where the
+harness's session id is a UUID, as for Claude Code and Codex, that is the id. An agent
+without a session id has a random one, which changes with the terminal. With the Claude Code, Codex, Copilot CLI, Qwen Code, Gemini CLI, Kimi Code and
 Antigravity CLI integrations, the session-start hook puts the agent
-on the app's list under that id, with the harness's session id as its own id next to it,
-and tells the agent its id. Cursor runs Claude Code's hooks too and joins as `cursor`.
+on the app's list under that id, with the harness's session id next to it where that is
+another one, and tells the agent its id. Cursor runs Claude Code's hooks too and joins as `cursor`.
 When that join never arrives, say because the hook timed out, the app joins the agent
 itself: any terminal whose hooks named an agent session in `cmdterm_session` is put on
 the list with the next request any terminal makes to the socket. Mistral Vibe's
 integration names its session this way, so Vibe joins too. Codex and Antigravity CLI name no session
 before their first prompt; the app lists a new one from the state it reports itself (OSC
-7501), without an id of its own at first. A session that left the list
+7501), under a random id until it names a session; that id keeps working until the
+session ends. A session that left the list
 stays off until another one starts. Other agents (pi, opencode, a shell script) join with
 `control join --agent NAME --id ID --note TEXT`. `control who` lists the agents of every
 project with their harness, note, project, worktree, machine, whether they are busy, idle
@@ -1915,7 +1919,7 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `POST /agents` | Body `{"worktree": WORKTREE, "agents": [...]}`: ask the user, switch to that worktree of the project (default: this terminal's) and start the agents. `"project"` names another project as for `POST /worktrees`; without `"worktree"` that project's shown worktree opens. `WORKTREE` is an absolute path, the branch checked out there or the directory's name. Returns like `POST /worktrees`, 500 for a worktree the project does not have |
 | `GET /agents` | The agents, as a list of `id`, `aux_id`, `agent`, `note`, `joined`, `you`, `state` (`busy`, `idle`, `input`, `permission`, `exited` or `unknown`), `active`, `message`, `project`, `worktree`, `machine`, `environment`, `seen_secs`, `inbox`, `holds`, `waits` and `capabilities` (what the agent can do: `state`, `session`, `resume`, `messages`, `prompt`, `paste`). `?scope=worktree`, `project` or `all` (default), `&worktree=PATH` or `&project=NAME` for another one, `&format=text` for lines. Lists the agents that joined and terminals whose hooks report a state |
 | `GET /agents/self` | This terminal's entry |
-| `PUT /agents/self` | Body `{"agent": "claude", "id": "SESSION", "note": "..."}`, each optional: join the list or change what it shows. An extension agent without `messages` in its `supports` is refused. `?format=id` returns only the given id |
+| `PUT /agents/self` | Body `{"agent": "claude", "id": "SESSION", "note": "..."}`, each optional: join the list or change what it shows. An extension agent without `messages` in its `supports` is refused. `?format=id`, as the session start hooks send it, returns only the given id and takes `"id"` as the harness's session id, which the given id follows |
 | `DELETE /agents/self` | Leave the list; the inbox goes with it. `?session=ID`, as the session end hooks send it, leaves only when the agent joined with that id or none, so the end of an old session cannot take a newer one off the list |
 | `POST /messages` | Body `{"to": ID, "text": "..."}`, with a list of up to 64 ids as `to` for several agents, or `{"scope": "worktree", "text": "..."}` (`project`, `all`; `worktree` or `project` may name another one), with `"untrusted": "..."` for relayed content. Returns `{"to": [ids]}`, 404 for an unknown agent, 409 for one that has not joined; then nobody gets it |
 | `GET /messages` | The inbox, marked read. `?peek=1` leaves it, `wait=SECONDS` (up to 7200) waits for the first message, `format=text`, `hook&event=EVENT` (hook JSON with the messages as `additionalContext`; `shape=flat` puts it at the top level, `shape=text` sends plain text) or `stop` (a Stop hook's block while messages wait). 410 when this terminal's agent has not joined |

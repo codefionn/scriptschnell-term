@@ -224,8 +224,8 @@ id, and the app joins any agent whose hooks named its session; others join with 
 ```sh
 sh $control who --project          # who works where, busy or idle, notes, locks
 sh $control note 'migrating the parser to winnow'
-sh $control send app-3 'done with target/, it is yours'
-sh $control send app-3,app-5 'the API of parser.rs changed'   # only these two
+sh $control send ID 'done with target/, it is yours'      # an id as who lists it
+sh $control send ID,ID 'the API of parser.rs changed'     # only these two
 sh $control send --worktree 'rebasing in 5 minutes'   # also --project, --all
 sh $control send reviewer --untrusted-file issue.txt 'issue 412 as filed, triage it'
 sh $control run -- cargo test                 # starts once its estimated memory is free
@@ -234,7 +234,9 @@ sh $control run --compute gpu -- cargo test   # on a compute environment, see be
 ```
 
 - Write to the agents a message concerns, by the ids `who` lists, rather than to
-  `--all`: every message costs each recipient a turn. An agent that just started and has
+  `--all`: every message costs each recipient a turn. An id is a UUID that belongs to the
+  agent's session: it survives restarts, and a new session, such as after `/clear`, has
+  another one. When an id is unknown, look it up again with `who`. An agent that just started and has
   no conversation yet gets messages too.
 - Messages to you arrive with your next tool call. When you sit idle at your prompt, the
   app types a prompt telling you to read them. To wait for a reply, run
