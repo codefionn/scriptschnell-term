@@ -150,15 +150,21 @@ stays hidden there. Windows sandboxes cannot hide it, so there it is read-only.
 ### Sidebar search
 
 The field at the top of the sidebar (`search_worktrees`, Ctrl+Shift+S in the `cmdterm`
-keymap) filters the sidebar as you type: only the projects and worktrees that match
-stay, best match first, with the usual rows and status. It
-reads each worktree's agent session titles, branch, project, folder, path, change request
-and what its agents wait for. Words match when they are equal, share a stem ("fixing"
+keymap) searches the selected tab as you type. Switching tabs keeps the query.
+**Projects** searches each worktree's agent session titles, branch, project, folder,
+path, change request and what its agents wait for. **Agents** ranks individual
+sessions across all groups, even collapsed ones. You can also search by agent name,
+session ID or status. For example, try `codex billing` to find a Codex session
+that worked on billing.
+
+In titles and other text, words match when they are equal, share a stem ("fixing"
 and "fixed"), one starts the other, they mean the same thing in a coding project ("bug"
 and "fix", "login" and "auth", "Suche" and "search"), they are one or two typos apart,
 or the word is a field's initials (`frs` for `feature/rail-search`). Filler words such
 as "the" or "wo" are left out, and half of the remaining words have to match. Up and
-Down move the marked worktree, Enter opens it and clears the field, Escape clears it.
+Down move the highlight. Enter opens the worktree, focuses the running agent's pane
+or resumes a saved session and clears the field. Escape clears the field. Press it
+again to return to the panel.
 
 ### Keyboard
 

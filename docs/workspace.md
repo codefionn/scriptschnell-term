@@ -77,13 +77,17 @@ By default, a worktree is named in the sidebar after its last coding agent sessi
 with the branch name shown underneath. Use "Name worktrees by branch" in the palette (or
 set `"worktree_titles": "branch"` in `settings.json`) to always show the branch instead.
 
-### Searching worktrees
+### Searching worktrees and agents
 
-Press `Ctrl+Shift+S` (or click the field at the top of the sidebar) to filter every
-project's worktrees as you type. Search reads agent session titles, branches, project and
-folder names, paths, change requests and what agents are waiting for. It understands
-stems, typos, initials and coding synonyms, so "auth bug" finds a worktree whose agent
-titled its session "Fix the broken sign-in form".
+Press `Ctrl+Shift+S` or click the field at the top of the sidebar. On **Projects**,
+search filters worktrees across all projects. Switch to **Agents** to see individual
+sessions matching the same words, including sessions in collapsed groups.
+
+Try a task title, an agent name such as `Codex`, a session ID, a project, a branch,
+a change request or a message an agent is waiting on. Search understands stems,
+typos, initials and coding synonyms, so "auth bug" finds "Fix the broken sign-in form".
+Use the arrow keys to pick a result and press `Enter` to focus the agent's pane or
+resume a saved session. `Escape` clears the search and restores the groups you had open.
 
 ## Tabs and split panes
 

@@ -77,7 +77,7 @@ Default `cmdterm` keymap (switch presets or rebind on **Settings > Keyboard**):
 | --- | --- |
 | `Ctrl+Shift+P` | Command palette |
 | `Ctrl+,` | Settings |
-| `Ctrl+Shift+S` | Search worktrees in sidebar |
+| `Ctrl+Shift+S` | Search worktrees or agents in the sidebar |
 | `Ctrl+Shift+T` | New shell in a new tab |
 | `Ctrl+Shift+A` | Start default coding agent in a new tab |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split pane side by side / stacked |

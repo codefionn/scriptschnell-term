@@ -3682,13 +3682,197 @@ fn the_rail_search_finds_older_agent_sessions_by_their_titles() {
             config.note_agent_title(&format!("task {n}"));
         }
     }
-    let hits = crate::search::rail_hits(&ws.borrow(), "billing exporter");
+    let query = crate::search::Query::parse("billing exporter").unwrap();
+    let hits = crate::search::worktree_hits(&ws.borrow(), &query);
     assert_eq!(
         hits.iter()
             .map(|hit| hit.path.as_path())
             .collect::<Vec<_>>(),
         [repo.as_path()]
     );
+}
+
+#[test]
+fn agent_search_ranks_sessions_across_collapsed_groups_and_preserves_the_groups() {
+    use crate::state::AgentSession;
+    use crate::workspace::RailTab;
+    use schnellui::UiKey;
+    use schnellui::a11y::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    {
+        let mut inner = ws.borrow_mut();
+        let (id, path) = inner.active_key().unwrap();
+        let config = inner.state.project_mut(id).unwrap().worktree_mut(&path);
+        for (agent, session, title, done) in [
+            ("codex", "3f2a-11", "Billing exporter", true),
+            ("claude", "3f2a-22", "Exporter for monthly billing", false),
+            ("claude", "3f2a-33", "Fix the sign-in form", false),
+            ("claude", "3f2a-44", "Claude Code", false),
+        ] {
+            let session = AgentSession {
+                agent: agent.into(),
+                session: Some(session.into()),
+                working: false,
+            };
+            config.note_agent_session(&session, Some(title), 1);
+            config.set_agent_done(&session, done);
+        }
+    }
+    ws.set_rail_query("billing exporter".into());
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let tab = app.find_widget(Role::Tab, Some("Agents")).unwrap();
+    ws.take_dirty();
+    assert!(app.dispatch_click(tab));
+    let dirty = ws.take_dirty();
+    assert!(dirty.sidebar && dirty.search && !dirty.full);
+    assert_eq!(ws.borrow().rail_query, "billing exporter");
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let field = app
+        .find_widget(Role::TextInput, Some("Search agents"))
+        .unwrap();
+    app.focus(Some(field));
+    let json = app.a11y_json();
+    assert!(
+        json.find("Billing exporter").unwrap() < json.find("Exporter for monthly billing").unwrap()
+    );
+    assert!(!json.contains("Fix the sign-in form"), "{json}");
+    assert!(app.dispatch_key(UiKey::Down { shift: false }));
+    assert_eq!(ws.borrow().rail_highlight, 1);
+    assert!(app.dispatch_key(UiKey::SelectAll));
+    assert!(app.dispatch_key(UiKey::Char("codex")));
+    assert_eq!(ws.borrow().rail_query, "codex");
+    assert_eq!(ws.borrow().rail_highlight, 0);
+    assert_eq!(ws.borrow().rail_tab, RailTab::Agents);
+    let dirty = ws.take_dirty();
+    assert!(dirty.sidebar_list && !dirty.sidebar && !dirty.search);
+    let list = ws.regions().sidebar_list;
+    for (query, expected) in [
+        ("codex", "Billing exporter"),
+        ("3F2A-22", "Exporter for monthly billing"),
+        ("billnig codex", "Billing exporter"),
+        ("auth bug", "Fix the sign-in form"),
+        ("quartzite", "No matching agent"),
+    ] {
+        ws.set_rail_query(query.to_owned());
+        app.replace_subtree(list, crate::ui::sidebar_list(&ws, VIEWPORT.height))
+            .unwrap();
+        app.frame();
+        let json = app.a11y_json();
+        assert!(json.contains(expected), "{query}: {json}");
+        if query == "codex" {
+            assert!(!json.contains("Exporter for monthly billing"), "{json}");
+            assert!(!json.contains("Claude Code"), "{json}");
+        }
+        assert_eq!(app.focused_widget(), Some(field));
+    }
+    assert!(app.dispatch_key(UiKey::Enter));
+    assert_eq!(ws.borrow().rail_query, "quartzite");
+    assert!(app.dispatch_key(UiKey::Escape));
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let json = app.a11y_json();
+    assert!(
+        json.contains("Done (1)") && !json.contains("Billing exporter"),
+        "{json}"
+    );
+    ws.set_rail_query("billing".into());
+    ws.move_rail_highlight(1);
+    ws.set_rail_tab(RailTab::Projects);
+    assert_eq!(ws.borrow().rail_highlight, 0);
+    assert!(
+        matches!(ws.borrow().rail_hits(), Some(crate::search::RailHits::Worktrees(rows)) if rows.len() == 1)
+    );
+}
+
+#[test]
+fn agent_search_opens_the_matching_pane_with_enter_or_a_click() {
+    use crate::workspace::RailTab;
+    use schnellui::UiKey;
+    use schnellui::a11y::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    for title in ["Parser cleanup", "Parser benchmarks"] {
+        ws.open_terminal(None, Some(title.into()));
+        *ws.active_terminal().unwrap().agent_session.borrow_mut() =
+            Some(crate::state::AgentSession {
+                agent: "codex".into(),
+                session: None,
+                working: false,
+            });
+    }
+    ws.select_tab(0);
+    ws.set_rail_tab(RailTab::Agents);
+    ws.set_rail_query("codex".into());
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    app.focus(app.find_widget(Role::TextInput, Some("Search agents")));
+    assert!(app.dispatch_key(UiKey::Down { shift: false }));
+    assert!(app.dispatch_key(UiKey::Down { shift: false }));
+    assert_eq!(ws.borrow().rail_highlight, 1);
+    assert!(app.dispatch_key(UiKey::Up { shift: false }));
+    assert_eq!(ws.borrow().rail_highlight, 0);
+    assert!(app.dispatch_key(UiKey::Down { shift: false }));
+    assert!(app.dispatch_key(UiKey::Enter));
+    assert_eq!(ws.active_terminal().unwrap().title(), "Parser benchmarks");
+    assert!(ws.borrow().rail_query.is_empty());
+    assert_eq!(ws.borrow().rail_tab, RailTab::Agents);
+
+    ws.set_rail_query("parser".into());
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let row = app
+        .find_widget(Role::Button, Some("Parser cleanup"))
+        .unwrap();
+    assert!(app.dispatch_click(row));
+    assert_eq!(ws.active_terminal().unwrap().title(), "Parser cleanup");
+    assert!(ws.borrow().rail_query.is_empty());
+}
+
+#[test]
+fn agent_search_scrolls_the_keyboard_selection_into_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, _) = palette_fixture(dir.path());
+    {
+        let mut inner = ws.borrow_mut();
+        let (id, path) = inner.active_key().unwrap();
+        let config = inner.state.project_mut(id).unwrap().worktree_mut(&path);
+        for seen in 1..=20 {
+            config.note_agent_session(
+                &crate::state::AgentSession {
+                    agent: "codex".into(),
+                    session: Some(format!("id-{seen}")),
+                    working: false,
+                },
+                Some(&format!("Task {seen}")),
+                seen,
+            );
+        }
+    }
+    ws.set_rail_tab(crate::workspace::RailTab::Agents);
+    ws.set_rail_query("task".into());
+    let mut app = crate::build_app(&ws, VIEWPORT);
+    app.frame();
+    let list = ws.regions().sidebar_list;
+    let offset = |app: &schnellui::App| {
+        app.scene()
+            .scroll_offset(app.scene().resolve_ref(list).unwrap())
+            .y
+    };
+    ws.move_rail_highlight(19);
+    app.replace_subtree(list, crate::ui::sidebar_list(&ws, VIEWPORT.height))
+        .unwrap();
+    app.frame();
+    assert!(offset(&app) > 0.0);
+    ws.set_rail_query("tasks".into());
+    app.replace_subtree(list, crate::ui::sidebar_list(&ws, VIEWPORT.height))
+        .unwrap();
+    app.frame();
+    assert_eq!(offset(&app), 0.0);
 }
 
 #[test]
@@ -6574,11 +6758,11 @@ fn an_ended_agent_session_stays_in_the_agents_tab_and_resumes() {
         earlier(&ws),
         [("Fix the login form".to_owned(), Some("3f2a-11".to_owned()))]
     );
-    // A click resumes it in a new shell.
-    let row = (ws.borrow().agent_rows().into_iter())
-        .find(|r| r.group == crate::forges::AgentGroup::Earlier)
-        .unwrap();
-    ws.resume_agent_session(row.project, &row.path, row.resume.as_ref().unwrap());
+    // Enter on a search result resumes it in a new shell.
+    ws.set_rail_tab(crate::workspace::RailTab::Agents);
+    ws.set_rail_query("3f2a-11".into());
+    ws.open_rail_highlight();
+    assert!(ws.borrow().rail_query.is_empty());
     let mut app = crate::build_app(&ws, VIEWPORT);
     wait_for_text(&ws, &mut app, "cmdterm-test-agent --resume 3f2a-11");
 }

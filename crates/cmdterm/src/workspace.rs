@@ -232,7 +232,7 @@ pub struct LiveAgent {
     pub title: String,
     /// The terminal's tab label.
     pub label: String,
-    /// The agent's session, once the agent named it.
+    /// The agent's name and, once known, its session id.
     pub session: Option<crate::state::AgentSession>,
 }
 
@@ -301,7 +301,7 @@ impl LiveWorktree {
                         message: terminal.session.attention_message(),
                         title: terminal.agent_title(),
                         label: terminal.title(),
-                        session: session.filter(|s| s.session.is_some()),
+                        session,
                     })
                 }
                 _ => None,
@@ -743,6 +743,8 @@ pub enum RailTab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dirty {
     pub sidebar: bool,
+    /// Only the scrolling list, while searching or moving the highlight.
+    pub sidebar_list: bool,
     /// The tab bar and the active panel.
     pub main: bool,
     /// Only the tab bar, e.g. after a program changed its title.
@@ -764,8 +766,7 @@ pub struct Dirty {
     pub notifications: bool,
     /// The setup overlay: opened, closed, or its stage or content changed.
     pub setup: bool,
-    /// The rail's search field: focused, or cleared. The list under it
-    /// follows `sidebar`.
+    /// The rail's search field was focused, cleared or switched to another tab.
     pub search: bool,
     /// Focus goes back to the shown panel, as Escape on the rail, the tab
     /// strip or the status bar asks. The status bar rebuilds to carry it.
@@ -790,6 +791,7 @@ pub struct Dirty {
 impl Dirty {
     pub fn any(self) -> bool {
         self.sidebar
+            || self.sidebar_list
             || self.main
             || self.tabs
             || self.status
@@ -815,7 +817,7 @@ impl Dirty {
 pub struct Regions {
     /// The whole rail. Rebuilt only by a full remount.
     pub sidebar: ComponentRef,
-    /// The rail's scrolling list, rebuilt for `Dirty::sidebar`.
+    /// The rail's scrolling list, rebuilt for `Dirty::sidebar` or `Dirty::sidebar_list`.
     pub sidebar_list: ComponentRef,
     /// The rail's footer with the settings and the bell, also rebuilt for
     /// `Dirty::sidebar`.
@@ -1029,11 +1031,12 @@ pub struct Inner {
     ext_tools_seen: u64,
     /// The extension agents revision last handed to `agents::set_custom`.
     ext_agents_seen: u64,
-    /// The text in the rail's search field. While it has words the rail
-    /// lists the worktrees that match instead of every project.
+    /// The text in the rail's search field, applied to the selected tab.
     pub rail_query: String,
     /// The highlighted result, which Enter opens.
     pub rail_highlight: usize,
+    /// Scroll the next list of agent matches to the keyboard selection.
+    pub rail_reveal: std::cell::Cell<bool>,
     /// Where focus goes after [`Dirty::search`] rebuilds the field: into
     /// it, or back to the panel.
     pub rail_search_focus: bool,
@@ -1262,6 +1265,7 @@ impl Workspace {
             ext_agents_seen: 0,
             rail_query: String::new(),
             rail_highlight: 0,
+            rail_reveal: std::cell::Cell::new(false),
             rail_search_focus: false,
             rail_hidden: false,
             rail_auto_hidden: false,
@@ -1463,6 +1467,7 @@ impl Workspace {
     pub fn mark(&self, dirty: Dirty) {
         let mut inner = self.0.borrow_mut();
         inner.dirty.sidebar |= dirty.sidebar;
+        inner.dirty.sidebar_list |= dirty.sidebar_list;
         inner.dirty.main |= dirty.main;
         inner.dirty.tabs |= dirty.tabs;
         inner.dirty.status |= dirty.status;
@@ -4661,38 +4666,36 @@ impl Workspace {
         if inner.rail_query == query {
             return;
         }
-        // The search finds projects and worktrees, so the Projects tab is
-        // the one shown while it has words: the tabs never say Agents over
-        // a list of worktrees.
-        if !query.trim().is_empty() {
-            inner.rail_tab = RailTab::Projects;
-        }
         inner.rail_query = query;
         inner.rail_highlight = 0;
-        inner.dirty.sidebar = true;
+        inner.rail_reveal.set(true);
+        inner.dirty.sidebar_list = true;
     }
 
     /// Moves the highlighted search result by `delta`, stopping at the ends.
     pub fn move_rail_highlight(&self, delta: isize) {
-        let count = {
-            let inner = self.0.borrow();
-            crate::search::rail_hits(&inner, &inner.rail_query).len()
+        let Some(hits) = self.borrow().rail_hits() else {
+            return;
         };
         let mut inner = self.0.borrow_mut();
-        let last = count.saturating_sub(1);
-        let next = inner.rail_highlight.saturating_add_signed(delta).min(last);
+        let current = hits.clamp(inner.rail_highlight);
+        let next = hits.clamp(current.saturating_add_signed(delta));
         if next != inner.rail_highlight {
             inner.rail_highlight = next;
-            inner.dirty.sidebar = true;
+            inner.rail_reveal.set(true);
+            inner.dirty.sidebar_list = true;
         }
     }
 
-    /// Puts the keyboard focus into the rail's search field.
-    /// Shows `tab` in the rail.
+    /// Applies the current query to the new tab, starting at its best match.
     pub fn set_rail_tab(&self, tab: RailTab) {
         let mut inner = self.0.borrow_mut();
         if inner.rail_tab != tab {
             inner.rail_tab = tab;
+            inner.rail_highlight = 0;
+            inner.rail_reveal.set(true);
+            inner.rail_search_focus = true;
+            inner.dirty.search = true;
             inner.dirty.sidebar = true;
         }
     }
@@ -4708,6 +4711,7 @@ impl Workspace {
         }
     }
 
+    /// Puts the keyboard focus into the rail's search field.
     pub fn focus_rail_search(&self) {
         let mut inner = self.0.borrow_mut();
         inner.rail_search_focus = true;
@@ -4883,7 +4887,7 @@ impl Workspace {
         inner.rail_highlight = 0;
         inner.rail_search_focus = true;
         inner.dirty.search = true;
-        inner.dirty.sidebar = true;
+        inner.dirty.sidebar_list = true;
     }
 
     /// Empties the rail's search field and gives the focus back to the
@@ -4894,19 +4898,45 @@ impl Workspace {
         inner.rail_highlight = 0;
         inner.rail_search_focus = false;
         inner.dirty.search = true;
-        inner.dirty.sidebar = true;
+        inner.dirty.sidebar_list = true;
     }
 
     /// Opens the highlighted search result and clears the search.
     pub fn open_rail_highlight(&self) {
-        let hit = {
-            let inner = self.0.borrow();
-            let hits = crate::search::rail_hits(&inner, &inner.rail_query);
-            let index = inner.rail_highlight.min(hits.len().saturating_sub(1));
-            hits.into_iter().nth(index)
+        use crate::search::RailHits;
+        let Some(hits) = self.borrow().rail_hits() else {
+            return;
         };
-        if let Some(hit) = hit {
-            self.open_search_hit(hit.project, &hit.path);
+        let index = hits.clamp(self.borrow().rail_highlight);
+        match hits {
+            RailHits::Worktrees(rows) => {
+                if let Some(hit) = rows.get(index) {
+                    self.open_search_hit(hit.project, &hit.path);
+                }
+            }
+            RailHits::Agents(rows) => {
+                if let Some(row) = rows.get(index) {
+                    self.open_agent_row(row.project, &row.path, row.resume.as_ref(), row.panel);
+                }
+            }
+        }
+    }
+
+    /// A click and Enter both open the exact pane or session the row names.
+    pub fn open_agent_row(
+        &self,
+        project: u64,
+        path: &Path,
+        resume: Option<&crate::state::AgentSession>,
+        panel: Option<u64>,
+    ) {
+        if !self.borrow().rail_query.is_empty() {
+            self.clear_rail_search();
+        }
+        match (resume, panel) {
+            (Some(agent), _) => self.resume_agent_session(project, path, agent),
+            (None, Some(panel)) => self.focus_agent(project, path, panel),
+            (None, None) => self.activate_worktree(project, path),
         }
     }
 

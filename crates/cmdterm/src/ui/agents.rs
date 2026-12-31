@@ -20,9 +20,7 @@ use schnellui_icons_md::{MdIcon, outlined};
 
 use super::Fill;
 use super::theme::Scheme;
-use crate::ext::BranchState;
 use crate::forges::{AgentGroup, AgentRow};
-use crate::i18n::Strings;
 use crate::term::Attention;
 use crate::workspace::{Inner, RailTab, Workspace};
 
@@ -130,26 +128,23 @@ pub fn agents(mut list: Column, ws: &Workspace, inner: &Inner) -> Column {
     }
     // Most urgent first, earlier sessions last seen first; the sort is
     // stable, so project order stays.
-    rows.sort_by_key(|row| {
-        use std::cmp::Reverse;
-        (row.group, Reverse(row.attention), Reverse(row.seen))
-    });
+    rows.sort_by_key(AgentRow::order);
     list = list.child(section(scheme, tr.agents_finished));
     let finished = rows.iter().filter(|r| r.group == AgentGroup::Finished);
     let mut any = false;
     for row in finished {
         any = true;
-        list = list.child(agent_row(ws, inner, row));
+        list = list.child(agent_row(ws, inner, row, None));
     }
     if !any {
         list = list.child(note(scheme, tr.agents_none_finished.to_owned()));
     }
-    for (index, group, title) in [
-        (0, AgentGroup::Working, tr.agents_working),
-        (3, AgentGroup::Empty, tr.agents_empty),
-        (4, AgentGroup::Done, tr.agents_done),
-        (1, AgentGroup::Merged, tr.agents_merged),
-        (2, AgentGroup::Earlier, tr.agents_earlier),
+    for (index, group) in [
+        (0, AgentGroup::Working),
+        (3, AgentGroup::Empty),
+        (4, AgentGroup::Done),
+        (1, AgentGroup::Merged),
+        (2, AgentGroup::Earlier),
     ] {
         let count = rows.iter().filter(|r| r.group == group).count();
         if count == 0 {
@@ -164,9 +159,9 @@ pub fn agents(mut list: Column, ws: &Workspace, inner: &Inner) -> Column {
             })
             .child(
                 ListRow::new(format!(
-                    "{} {}",
+                    "{} {} ({count})",
                     if expanded { "▾" } else { "▸" },
-                    title(count)
+                    group.label(tr)
                 ))
                 .width(rail_inner())
                 .height(28.0)
@@ -175,26 +170,75 @@ pub fn agents(mut list: Column, ws: &Workspace, inner: &Inner) -> Column {
         );
         if expanded {
             for row in rows.iter().filter(|r| r.group == group) {
-                list = list.child(agent_row(ws, inner, row));
+                list = list.child(agent_row(ws, inner, row, None));
             }
         }
     }
     list
 }
 
+/// One list in rank order, independent of which groups the user opened.
+pub fn results(
+    mut list: Column,
+    ws: &Workspace,
+    inner: &Inner,
+    rows: &[AgentRow],
+    highlight: usize,
+) -> Column {
+    if rows.is_empty() {
+        return list.child(note(inner.scheme, inner.tr.search_no_agent.to_owned()));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let selected = index == highlight;
+        let item = agent_row(ws, inner, row, Some(selected));
+        list = if selected && inner.rail_reveal.take() {
+            list.child(Reveal(item))
+        } else {
+            list.child(item)
+        };
+    }
+    list
+}
+
+/// Scroll to the result after typing or moving the highlight. Background
+/// refreshes leave the user's scroll position alone.
+struct Reveal<V>(V);
+
+impl<V: View> View for Reveal<V> {
+    fn build(
+        self: Box<Self>,
+        ctx: &mut schnellui::widgets::BuildCtx,
+        parent: Option<schnellui::scene::WidgetId>,
+    ) -> schnellui::scene::WidgetId {
+        let id = Box::new(self.0).build(ctx, parent);
+        schnellui::widgets::request_reveal(&ctx.runtime, id);
+        id
+    }
+}
+
 /// One agent: its title, the project and branch under it, and on
 /// the right what the agent waits for or the change request's state. A
 /// button beside it opens the change request's discussion when the forge
 /// can show it.
-fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<> {
+fn agent_row(
+    ws: &Workspace,
+    inner: &Inner,
+    row: &AgentRow,
+    highlight: Option<bool>,
+) -> impl View + use<> {
     let (scheme, tr) = (inner.scheme, inner.tr);
     let (open, discuss) = (ws.clone(), ws.clone());
     let (id, path, resume, panel) = (row.project, row.path.clone(), row.resume.clone(), row.panel);
     let discuss_path = row.path.clone();
-    let place = match &row.branch {
+    let mut place = match &row.branch {
         Some(branch) => format!("{} · {branch}", row.project_name),
         None => row.project_name.clone(),
     };
+    if highlight.is_some()
+        && let Some(name) = row.agent_name().filter(|name| *name != row.title)
+    {
+        place = format!("{name} · {place}");
+    }
     // Only a row for the shown worktree is marked, and of its agents the
     // one in the focused pane.
     let active = !row.earlier
@@ -219,22 +263,27 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
     let mut item = ListRow::new(row.title.clone())
         .width(width)
         .meta_size(12.0)
-        .selected(active)
+        .selected(highlight.unwrap_or(active))
         .selected_background(scheme.selected())
-        .on_click(move || match (&resume, panel) {
-            (Some(agent), _) => open.resume_agent_session(id, &path, agent),
-            (None, Some(panel)) => open.focus_agent(id, &path, panel),
-            (None, None) => open.activate_worktree(id, &path),
-        });
-    // An earlier session has no change request of its own, but its record
-    // knows whether its commits landed.
-    let change = change_label(tr, row).or_else(|| row.merged.then(|| tr.change_merged.to_owned()));
+        .on_click(move || open.open_agent_row(id, &path, resume.as_ref(), panel));
+    if highlight.is_some() {
+        item = item.title_wrap(true).subtitle_wrap(true);
+    }
+    if highlight == Some(true) {
+        item = item.accent_bar(scheme.lanes[0]);
+    }
+    let change = row.change_label(tr);
     if row.attention.wants_user() && !matches!(row.group, AgentGroup::Merged | AgentGroup::Done) {
         let color = scheme.attention_color(row.attention);
         let subtitle = if row.message.is_empty() {
             place
         } else {
-            row.message.split_whitespace().collect::<Vec<_>>().join(" ")
+            let message = row.message.split_whitespace().collect::<Vec<_>>().join(" ");
+            if highlight.is_some() {
+                format!("{place} · {message}")
+            } else {
+                message
+            }
         };
         item = item
             .dot(color)
@@ -247,10 +296,20 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
             });
     } else {
         item = item.subtitle(place);
-        let busy = (row.attention == Attention::Busy).then(|| tr.attention_label(row.attention));
-        let trailing = match (busy, change) {
-            (Some(busy), Some(change)) => format!("{busy} · {change}"),
-            (Some(busy), None) => busy.to_owned(),
+        let status = if row.attention == Attention::Busy {
+            Some(tr.attention_label(row.attention))
+        } else if highlight.is_some() && change.is_none() {
+            Some(match row.group {
+                AgentGroup::Earlier => tr.agent_earlier,
+                AgentGroup::Empty => tr.agent_empty,
+                _ => row.group.label(tr),
+            })
+        } else {
+            None
+        };
+        let trailing = match (status, change) {
+            (Some(status), Some(change)) => format!("{status} · {change}"),
+            (Some(status), None) => status.to_owned(),
             (None, Some(change)) => change,
             (None, None) => String::new(),
         };
@@ -286,7 +345,9 @@ fn agent_row(ws: &Workspace, inner: &Inner, row: &AgentRow) -> impl View + use<>
 fn agent_menu(ws: &Workspace, inner: &Inner, row: &AgentRow) -> Option<ContextMenu> {
     let tr = inner.tr;
     let mut items = Vec::new();
-    if let Some(session) = &row.session {
+    if row.recorded
+        && let Some(session) = &row.session
+    {
         let done = match row.group {
             AgentGroup::Done => Some(false),
             AgentGroup::Working | AgentGroup::Merged => None,
@@ -324,21 +385,6 @@ fn agent_menu(ws: &Workspace, inner: &Inner, row: &AgentRow) -> Option<ContextMe
         menu = menu.item(item);
     }
     Some(menu)
-}
-
-/// `!12 open`, `!12 merged` or `!12 closed`; `None` without a change request.
-fn change_label(tr: &Strings, row: &AgentRow) -> Option<String> {
-    let change = row.change.as_ref()?;
-    let state = match change.state {
-        BranchState::None => return None,
-        BranchState::Open => tr.change_open,
-        BranchState::Merged => tr.change_merged,
-        BranchState::Closed => tr.change_closed,
-    };
-    Some(match change.number {
-        Some(number) => format!("!{number} {state}"),
-        None => state.to_owned(),
-    })
 }
 
 fn section(scheme: &Scheme, title: &'static str) -> impl View + use<> {

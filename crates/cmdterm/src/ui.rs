@@ -44,8 +44,8 @@ pub use panel::{pane_titles, panel};
 #[cfg(test)]
 pub use rail::TOKEN_OVERRIDE;
 pub use rail::{
-    RAIL_SEARCH_INPUT, branch_name, footer as sidebar_footer, list as sidebar_list,
-    search as rail_search, sidebar,
+    AGENT_SEARCH_INPUT, RAIL_SEARCH_INPUT, branch_name, footer as sidebar_footer,
+    list as sidebar_list, search as rail_search, sidebar,
 };
 #[cfg(test)]
 pub use settings::TOAST_TTL;

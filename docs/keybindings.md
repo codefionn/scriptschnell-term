@@ -12,7 +12,7 @@ reach your shell and terminal programs unmodified.
 | --- | --- |
 | `Ctrl+Shift+P` | Open command palette |
 | `Ctrl+,` | Open settings |
-| `Ctrl+Shift+S` | Search worktrees in the sidebar |
+| `Ctrl+Shift+S` | Search worktrees or agents in the sidebar |
 | `Ctrl+Shift+B` | Toggle sidebar visibility |
 | `F6` / `Shift+F6` | Cycle focus between panel, tab strip, status bar and sidebar search (`Escape` returns to the panel) |
 | `Ctrl+Shift+T` | New shell in a new tab |

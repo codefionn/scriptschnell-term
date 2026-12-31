@@ -489,12 +489,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         // The rail's search field stays, so typing in it keeps its focus.
         // A hidden rail has no regions to rebuild.
         let rail_shown = !ws.borrow().rail_hidden;
-        if dirty.sidebar && rail_shown {
+        if (dirty.sidebar || dirty.sidebar_list) && rail_shown {
             replacements.push(SubtreeReplacement::new(
                 regions.sidebar_list,
                 ui::sidebar_list(&ws, viewport.height),
                 "sidebar",
             ));
+        }
+        if dirty.sidebar && rail_shown {
             replacements.push(SubtreeReplacement::new(
                 regions.sidebar_footer,
                 ui::sidebar_footer(&ws),
@@ -890,17 +892,19 @@ fn build_app(ws: &Workspace, viewport: Size) -> App {
             _ => false,
         });
     }
-    let keys = ws.clone();
-    app.register_focused_key_handler(Role::TextInput, Some(ui::RAIL_SEARCH_INPUT), move |key| {
-        match key {
-            UiKey::Enter => keys.open_rail_highlight(),
-            UiKey::Escape => keys.escape_rail_search(),
-            UiKey::Up { .. } => keys.move_rail_highlight(-1),
-            UiKey::Down { .. } => keys.move_rail_highlight(1),
-            _ => return false,
-        }
-        true
-    });
+    for name in [ui::RAIL_SEARCH_INPUT, ui::AGENT_SEARCH_INPUT] {
+        let keys = ws.clone();
+        app.register_focused_key_handler(Role::TextInput, Some(name), move |key| {
+            match key {
+                UiKey::Enter => keys.open_rail_highlight(),
+                UiKey::Escape => keys.escape_rail_search(),
+                UiKey::Up { .. } => keys.move_rail_highlight(-1),
+                UiKey::Down { .. } => keys.move_rail_highlight(1),
+                _ => return false,
+            }
+            true
+        });
+    }
     // The folder explorer's new folder input: Enter creates the folder,
     // Escape puts the input away.
     let keys = ws.clone();

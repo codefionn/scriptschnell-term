@@ -1,4 +1,4 @@
-//! The rail's search: ranks worktrees by how well a query describes them.
+//! The rail's search ranks worktrees or individual agent sessions.
 //!
 //! A worktree is a small document of weighted fields: the title of its last
 //! agent session and the ones before, its branch, its project, its folder,
@@ -18,9 +18,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::forges::AgentRow;
 use crate::state::{Project, WorktreeTitles};
 use crate::vcs::Worktree;
-use crate::workspace::Inner;
+use crate::workspace::{Inner, RailTab};
 
 /// Results the rail lists at most.
 pub const MAX_HITS: usize = 50;
@@ -247,10 +248,22 @@ impl Query {
     /// How well `fields`, as text and weight, match. `None` when fewer than
     /// half of the query's words match any field.
     pub fn score(&self, fields: &[(&str, f32)]) -> Option<f32> {
+        self.score_with_labels(fields, &[])
+    }
+
+    /// Names and group labels take prefixes, but no synonyms or typos.
+    /// Otherwise "Codex" also matches "Claude Code" and "git" matches
+    /// every merged session.
+    fn score_with_labels(&self, fields: &[(&str, f32)], labels: &[(&str, f32)]) -> Option<f32> {
         let fields: Vec<(FieldWords, f32)> = fields
             .iter()
             .filter(|(text, _)| !text.is_empty())
             .map(|(text, weight)| (FieldWords::new(text), *weight))
+            .collect();
+        let labels: Vec<_> = labels
+            .iter()
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, weight)| (fold(text), *weight))
             .collect();
         let mut total = 0.0;
         let mut matched = 0;
@@ -258,6 +271,11 @@ impl Query {
             let best = fields
                 .iter()
                 .map(|(field, weight)| field_match(word, field) * weight)
+                .chain(
+                    labels
+                        .iter()
+                        .map(|(label, weight)| label_match(word, label) * weight),
+                )
                 .fold(0.0, f32::max);
             if best > 0.0 {
                 matched += 1;
@@ -273,13 +291,28 @@ impl Query {
         if self.phrase.chars().count() >= 3 {
             let bonus = fields
                 .iter()
-                .filter(|(field, _)| field.folded.contains(&self.phrase))
+                .map(|(field, weight)| (&field.folded, weight))
+                .chain(labels.iter().map(|(label, weight)| (label, weight)))
+                .filter(|(text, _)| text.contains(&self.phrase))
                 .map(|(_, weight)| *weight)
                 .fold(0.0, f32::max);
             score += bonus;
         }
         Some(score)
     }
+}
+
+fn label_match(word: &QueryWord, label: &str) -> f32 {
+    let mut best = 0.0;
+    for part in label.split(|c: char| !c.is_alphanumeric()) {
+        if part == word.text {
+            return 1.0;
+        }
+        if part.starts_with(&word.text) {
+            best = 0.7;
+        }
+    }
+    best
 }
 
 /// The best match of `word` in `field`, from 0 for none to 1 for equal.
@@ -316,10 +349,10 @@ fn word_match(word: &QueryWord, text: &str, stem: &str) -> f32 {
         let ratio = len as f32 / text_len as f32;
         return if len >= 2 { 0.6 + 0.2 * ratio } else { 0.3 };
     }
-    if !word.groups.is_empty()
-        && groups_of(text, stem)
-            .iter()
-            .any(|g| word.groups.contains(g))
+    if word
+        .groups
+        .iter()
+        .any(|&i| SYNONYMS[i].iter().any(|w| *w == stem || *w == text))
     {
         return 0.65;
     }
@@ -421,7 +454,7 @@ fn stem(word: &str) -> &str {
 fn edit_distance(a: &str, b: &str, limit: usize) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut before: Vec<usize> = Vec::new();
+    let mut before = vec![0; b.len() + 1];
     let mut previous: Vec<usize> = (0..=b.len()).collect();
     let mut current = vec![0; b.len() + 1];
     for i in 1..=a.len() {
@@ -441,9 +474,106 @@ fn edit_distance(a: &str, b: &str, limit: usize) -> usize {
         if row_min > limit {
             return limit + 1;
         }
-        before = std::mem::replace(&mut previous, current.clone());
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
+}
+
+/// The same ordered results drive the sidebar, the arrow keys and Enter.
+pub enum RailHits {
+    Worktrees(Vec<Hit>),
+    Agents(Vec<AgentRow>),
+}
+
+impl RailHits {
+    /// A background update may have shortened the list.
+    pub fn clamp(&self, index: usize) -> usize {
+        let len = match self {
+            Self::Worktrees(rows) => rows.len(),
+            Self::Agents(rows) => rows.len(),
+        };
+        index.min(len.saturating_sub(1))
+    }
+}
+
+impl Inner {
+    pub fn rail_hits(&self) -> Option<RailHits> {
+        let query = Query::parse(&self.rail_query)?;
+        Some(match self.rail_tab {
+            RailTab::Projects => RailHits::Worktrees(worktree_hits(self, &query)),
+            RailTab::Agents => RailHits::Agents(agent_hits(self, &query)),
+        })
+    }
+}
+
+/// Score each session separately, including rows in collapsed groups.
+/// A sibling session's title or message says nothing about this one.
+fn agent_hits(inner: &Inner, query: &Query) -> Vec<AgentRow> {
+    let tr = inner.tr;
+    let mut hits: Vec<_> = inner
+        .agent_rows()
+        .into_iter()
+        .filter_map(|row| {
+            let session = row.session.as_ref();
+            // Match a pasted id or fragment literally. Splitting a UUID at
+            // digits would give unrelated sessions many words in common.
+            if let Some(id) = session.and_then(|s| s.session.as_deref()) {
+                if id.eq_ignore_ascii_case(&query.phrase) {
+                    return Some((f32::INFINITY, row));
+                }
+                let part = query.phrase.as_bytes();
+                if part.len() >= 3
+                    && id
+                        .as_bytes()
+                        .windows(part.len())
+                        .any(|s| s.eq_ignore_ascii_case(part))
+                {
+                    return Some((f32::MAX, row));
+                }
+            }
+            // An untitled session may use the program name as its title.
+            // Keep it subject to the same matching rules as the name.
+            let program = session.map_or("", |s| s.agent.as_str());
+            let name = row.agent_name().unwrap_or_default();
+            let title = if row.title == name || row.title == program {
+                ""
+            } else {
+                &row.title
+            };
+            let change = row.change.as_ref();
+            let label = row.change_label(tr);
+            let score = query.score_with_labels(
+                &[
+                    (title, 4.0),
+                    (&row.message, 2.5),
+                    (row.branch.as_deref().unwrap_or_default(), 2.0),
+                    (&row.project_name, 2.0),
+                    (&row.path.to_string_lossy(), 0.5),
+                    (tr.attention_label(row.attention), 2.0),
+                    (
+                        change.and_then(|c| c.title.as_deref()).unwrap_or_default(),
+                        2.0,
+                    ),
+                ],
+                &[
+                    (program, 3.0),
+                    (name, 3.0),
+                    (row.group.label(tr), 2.0),
+                    (label.as_deref().unwrap_or_default(), 2.0),
+                ],
+            )?;
+            Some((score, row))
+        })
+        .collect();
+    hits.sort_by(|(a, left), (b, right)| {
+        b.total_cmp(a)
+            .then_with(|| left.order().cmp(&right.order()))
+    });
+    hits.into_iter()
+        .take(MAX_HITS)
+        .map(|(_, row)| row)
+        .collect()
 }
 
 /// One worktree the rail's search found.
@@ -458,10 +588,7 @@ pub struct Hit {
 
 /// The worktrees of every project in the rail that match `query`, best
 /// first, at most [`MAX_HITS`].
-pub fn rail_hits(inner: &Inner, query: &str) -> Vec<Hit> {
-    let Some(query) = Query::parse(query) else {
-        return Vec::new();
-    };
+pub fn worktree_hits(inner: &Inner, query: &Query) -> Vec<Hit> {
     let tr = inner.tr;
     let mut hits = Vec::new();
     for project in &inner.state.projects {

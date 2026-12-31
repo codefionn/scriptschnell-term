@@ -8,6 +8,9 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Added
 
+- Search the sidebar's Agents tab by task, agent name, session ID, project, branch or
+  status. Results include collapsed groups. Press Enter to focus a running agent's
+  pane or resume a saved session.
 - **Add one of your machines**, under Compute environments on the Remote machines page and
   on each project's settings page, makes a paired machine, server, SSH host or VM a compute
   environment for agents with one pick, without typing its name and location.

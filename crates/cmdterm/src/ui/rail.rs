@@ -5,8 +5,8 @@
 //!
 //! A worktree row shows the title of the last agent session in its
 //! terminals, with the branch under it, unless the settings name worktrees
-//! by branch. The search field above the list filters it in place: only
-//! the projects and worktrees that match stay, best first (`search.rs`).
+//! by branch. The search field filters the shown tab in place, by
+//! worktree or by individual agent session, best first (`search.rs`).
 //! The field stays mounted while the list under it rebuilds, so typing
 //! keeps its focus.
 //!
@@ -36,7 +36,7 @@ use super::{Fill, InputMode, Named, tail_path, truncate};
 /// Characters of a worktree path shown under its branch name.
 const RAIL_PATH_CHARS: usize = 31;
 use crate::i18n::Strings;
-use crate::workspace::{Inner, Workspace};
+use crate::workspace::{Inner, RailTab, Workspace};
 
 /// Width of the rail's content; the last pixel is the rule on its right edge.
 /// The rail's width inside its right border.
@@ -57,6 +57,7 @@ const FOOTER_HEIGHT: f32 = 41.0;
 /// Accessible name of the rail's search field, which its key handler
 /// finds it by. Stays English.
 pub const RAIL_SEARCH_INPUT: &str = "Search worktrees";
+pub const AGENT_SEARCH_INPUT: &str = "Search agents";
 /// Height of the header with the app's name and the `+`.
 const HEADER_HEIGHT: f32 = 36.0;
 /// Height of the slot the search field sits in.
@@ -97,20 +98,33 @@ pub fn sidebar(ws: &Workspace, height: f32) -> impl View + use<> {
         )
 }
 
+impl RailTab {
+    pub fn search_label(self, tr: &Strings) -> &'static str {
+        match self {
+            Self::Projects => tr.search_worktrees,
+            Self::Agents => tr.search_agents,
+        }
+    }
+}
+
 /// The search field. Typing filters the list under it.
 pub fn search(ws: &Workspace) -> impl View + use<> {
     let typed = ws.clone();
     let inner = ws.borrow();
+    let name = match inner.rail_tab {
+        RailTab::Projects => RAIL_SEARCH_INPUT,
+        RailTab::Agents => AGENT_SEARCH_INPUT,
+    };
     // The hint is dimmer than typed text, as in the palette.
     ThemeProvider::new(
         inner.scheme.field_theme(),
         Named(
-            RAIL_SEARCH_INPUT.into(),
+            name.into(),
             TextInput::new(inner.rail_query.clone())
                 .text_size(13.5)
                 // A plain hint keeps the field one line, as tall as the
                 // palette's.
-                .hint(inner.tr.search_worktrees)
+                .hint(inner.rail_tab.search_label(inner.tr))
                 .height(32.0)
                 .width(rail_inner() - PAD * 2.0)
                 .on_input(move |value| typed.set_rail_query(value.to_owned())),
@@ -118,29 +132,29 @@ pub fn search(ws: &Workspace) -> impl View + use<> {
     )
 }
 
-/// The scrolling list of a rail `height` tall: every project with its
-/// worktrees. While the search field has words, only the projects and
-/// worktrees that match, best first.
+/// The selected tab's scrolling list, filtered while the field has words.
 pub fn list(ws: &Workspace, height: f32) -> impl View + use<> {
+    use crate::search::RailHits;
     let inner = ws.borrow();
     let tr = inner.tr;
-    let hits = crate::search::Query::parse(&inner.rail_query)
-        .map(|_| crate::search::rail_hits(&inner, &inner.rail_query));
-    let matches = hits.as_deref().map(|hits| Matches {
-        hits,
-        highlight: hits
-            .get(inner.rail_highlight.min(hits.len().saturating_sub(1)))
-            .map(|hit| (hit.project, hit.path.as_path())),
-    });
-    let list = if matches.is_none() && inner.rail_tab == crate::workspace::RailTab::Agents {
-        super::agents::agents(Column::new().width(rail_inner()), ws, &inner)
-    } else {
-        projects(
-            Column::new().width(rail_inner()),
-            ws,
-            &inner,
-            matches.as_ref(),
-        )
+    let list = Column::new().width(rail_inner());
+    let hits = inner.rail_hits();
+    let highlight = hits.as_ref().map_or(0, |h| h.clamp(inner.rail_highlight));
+    let list = match hits {
+        Some(RailHits::Agents(rows)) => super::agents::results(list, ws, &inner, &rows, highlight),
+        Some(RailHits::Worktrees(hits)) => {
+            let matches = Matches {
+                hits: &hits,
+                highlight: hits
+                    .get(highlight)
+                    .map(|hit| (hit.project, hit.path.as_path())),
+            };
+            projects(list, ws, &inner, Some(&matches))
+        }
+        None => match inner.rail_tab {
+            RailTab::Agents => super::agents::agents(list, ws, &inner),
+            RailTab::Projects => projects(list, ws, &inner, None),
+        },
     };
     let list_height =
         (height - HEADER_HEIGHT - super::agents::TABS_HEIGHT - SEARCH_HEIGHT - FOOTER_HEIGHT)

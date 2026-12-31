@@ -875,7 +875,7 @@ pub fn entries(inner: &Inner) -> Vec<Entry> {
     out.extend([
         plain(tr.settings, Action::Settings),
         plain(tr.project_settings, Action::ProjectSettings),
-        plain(tr.search_worktrees, Action::SearchWorktrees),
+        plain(inner.rail_tab.search_label(tr), Action::SearchWorktrees),
         plain(tr.focus_tabs, Action::FocusTabs),
         plain(tr.focus_back, Action::FocusBack),
         plain(tr.toggle_sidebar, Action::ToggleSidebar),

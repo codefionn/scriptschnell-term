@@ -95,6 +95,19 @@ pub enum AgentGroup {
     Earlier,
 }
 
+impl AgentGroup {
+    pub fn label(self, tr: &Strings) -> &'static str {
+        match self {
+            Self::Finished => tr.agent_finished,
+            Self::Working => tr.agents_working,
+            Self::Empty => tr.agents_empty,
+            Self::Done => tr.agents_done,
+            Self::Merged => tr.agents_merged,
+            Self::Earlier => tr.agents_earlier,
+        }
+    }
+}
+
 /// One agent of the Agents tab: a live one in a terminal, or an agent
 /// session that ended in a worktree.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,9 +130,10 @@ pub struct AgentRow {
     pub resume: Option<AgentSession>,
     /// The terminal the agent runs in; `None` without a live agent.
     pub panel: Option<u64>,
-    /// The agent session the row stands for, when the worktree keeps a
-    /// record of it, which marking it done changes.
+    /// Also identifies a running agent before it has a saved session.
     pub session: Option<AgentSession>,
+    /// Only a kept session can be marked done.
+    pub recorded: bool,
     /// When an earlier session was seen last, in seconds since the Unix
     /// epoch; 0 for the other rows.
     pub seen: u64,
@@ -132,6 +146,34 @@ pub struct AgentRow {
     /// The forge and account the branch's remote belongs to, with the
     /// remote's host, path and URL.
     remote: Option<RemoteKey>,
+}
+
+impl AgentRow {
+    /// The usual sidebar order also breaks ties between search results.
+    pub fn order(&self) -> impl Ord + use<> {
+        use std::cmp::Reverse;
+        (self.group, Reverse(self.attention), Reverse(self.seen))
+    }
+
+    pub fn agent_name(&self) -> Option<&str> {
+        let name = &self.session.as_ref()?.agent;
+        Some(crate::agents::Agent::find(name).map_or(name.as_str(), |agent| agent.name()))
+    }
+
+    /// The change request badge. Earlier sessions only know if they landed.
+    pub fn change_label(&self, tr: &Strings) -> Option<String> {
+        let change = self.change.as_ref();
+        let state = match change.map(|c| c.state).unwrap_or_default() {
+            BranchState::None if !self.merged => return None,
+            BranchState::None | BranchState::Merged => tr.change_merged,
+            BranchState::Open => tr.change_open,
+            BranchState::Closed => tr.change_closed,
+        };
+        Some(match change.and_then(|c| c.number) {
+            Some(number) => format!("!{number} {state}"),
+            None => state.to_owned(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -790,36 +832,39 @@ impl Inner {
                             discussions,
                             resume: None,
                             panel: None,
-                            session: record.map(AgentRecord::resume),
+                            session: None,
+                            recorded: record.is_some(),
                             seen: 0,
                             earlier: false,
                             merged: record.is_some_and(|r| r.merged),
                             remote: remote.clone(),
                         };
                     let single = agents.len() == 1;
-                    for agent in &agents {
-                        // A lone agent may go by the worktree's saved title;
-                        // several go by their own, else their tab's label.
-                        let title = if !agent.title.is_empty() {
-                            agent.title.clone()
-                        } else if single {
-                            fallback()
-                        } else {
-                            agent.label.clone()
-                        };
-                        let record = agent.session.as_ref().and_then(record_of);
-                        rows.push(AgentRow {
-                            panel: Some(agent.panel),
-                            ..row(title, agent.attention, agent.message.clone(), record)
-                        });
-                    }
                     if agents.is_empty() {
                         // Without a live agent the row stands for the last
                         // ended session, which a click resumes.
                         let last = ended.next();
                         rows.push(AgentRow {
+                            session: last.map(AgentRecord::resume),
                             resume: last.map(AgentRecord::resume).filter(|_| !merged),
                             ..row(fallback(), Attention::None, String::new(), last)
+                        });
+                    }
+                    for agent in agents {
+                        // A lone agent may go by the worktree's saved title;
+                        // several go by their own, else their tab's label.
+                        let title = if !agent.title.is_empty() {
+                            agent.title
+                        } else if single {
+                            fallback()
+                        } else {
+                            agent.label
+                        };
+                        let record = agent.session.as_ref().and_then(record_of);
+                        rows.push(AgentRow {
+                            panel: Some(agent.panel),
+                            session: agent.session,
+                            ..row(title, agent.attention, agent.message, record)
                         });
                     }
                 }
@@ -852,6 +897,7 @@ impl Inner {
                         resume: Some(record.resume()),
                         panel: None,
                         session: Some(record.resume()),
+                        recorded: true,
                         seen: record.seen,
                         earlier: true,
                         merged: record.merged,
