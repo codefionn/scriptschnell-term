@@ -16,6 +16,8 @@ All notable changes to scriptschnell-term are in this file. The format is
   with the other runs on that machine, by estimated memory and cores and with `--mutex`.
   `--cwd` and `--timeout` set the folder there and the longest run, and
   `control unlock NAME --compute ENV` frees a lock there.
+- `control send ID,ID TEXT` writes to several agents by id, so an agent can reach the ones
+  a message concerns without writing to all of them.
 - Screen readers read the text in the app's own text fields by character, word and line,
   follow the caret and the selection there, and can move them.
 - On Linux, text selected in one of the app's text fields becomes the primary selection,
@@ -49,6 +51,13 @@ All notable changes to scriptschnell-term are in this file. The format is
   agents run in sandboxes, also right after a start that brings them back. It ran out of
   open files, not of memory, and now raises its own limit. Programs in terminals keep the
   limit the app was started with.
+- Messages reach agents that have no conversation yet. A new Codex or Antigravity CLI is on
+  the agent list before its first prompt, and new and resumed agents show as idle there.
+- Messages that arrive while an agent starts, shows a dialog or asks you something no longer
+  stay unread in its inbox: the app prompts the agent once it is back at its prompt, also
+  after Claude Code's reminder that it waits for your input.
+- The prompt that tells an agent to read its messages no longer goes into a draft you are
+  still typing.
 - Opening a project on an SSH host that was added with a port, such as `me@box:2222`, no
   longer looks for a folder of that name on this machine.
 

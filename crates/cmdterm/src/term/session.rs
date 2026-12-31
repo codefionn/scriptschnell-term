@@ -565,6 +565,34 @@ impl SessionStatus {
     pub fn agent_session(&self) -> String {
         self.0.attention.agent_session()
     }
+
+    /// The program that reports its state through OSC 7501, such as
+    /// `codex`, which does so before its first turn names a session. Empty
+    /// when none does, and after it exited.
+    pub fn reported_app(&self) -> String {
+        self.0.attention.reported_app()
+    }
+
+    /// As [`TerminalSession::at_empty_prompt`].
+    pub fn at_empty_prompt(&self) -> bool {
+        !self.exited() && self.0.attention.at_empty_prompt()
+    }
+
+    /// Whether the program asks nothing that typed text would answer.
+    pub fn asks_nothing(&self) -> bool {
+        self.0.attention.asks_nothing()
+    }
+
+    /// How long ago somebody typed into the terminal. `None` when nobody
+    /// did.
+    pub fn since_input(&self) -> Option<std::time::Duration> {
+        self.0.attention.since_input()
+    }
+
+    /// As [`TerminalSession::revision`].
+    pub fn revision(&self) -> u64 {
+        self.0.revision.load(Ordering::Acquire)
+    }
 }
 
 /// Types into a session from any thread. It keeps the session's model

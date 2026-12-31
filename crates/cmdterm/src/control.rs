@@ -1646,7 +1646,7 @@ impl Control {
         Response::json(200, &state.bus.describe(peer, true))
     }
 
-    /// `POST /v1/messages`: `{"text": ..., "to": ID}` or `{"text": ...,
+    /// `POST /v1/messages`: `{"text": ..., "to": ID or [IDS]}` or `{"text": ...,
     /// "scope": "worktree"|"project"|"all"}`, with `"untrusted"` for outside
     /// content.
     fn send(&self, token: &str, terminal: &Terminal, body: &[u8]) -> Response {
@@ -1654,15 +1654,26 @@ impl Control {
             Ok(body) => body,
             Err(error) => return Response::error(400, &format!("body is not JSON: {error}")),
         };
+        let ids = body["to"].as_array().map(|ids| {
+            (ids.iter())
+                .map(|id| id.as_str().map(|id| id.trim().to_owned()))
+                .collect::<Option<Vec<_>>>()
+        });
         let scope = match (body["to"].as_str(), body["scope"].as_str()) {
             (Some(id), None) => Ok(bus::Scope::Agent(id.trim().to_owned())),
-            (None, Some(scope)) => bus::Scope::parse(
+            (None, None) if ids.is_some() => match ids.flatten() {
+                Some(ids) if !ids.is_empty() => Ok(bus::Scope::Agents(ids)),
+                _ => Err("\"to\" is an agent's id or a list of them".to_owned()),
+            },
+            (None, Some(scope)) if ids.is_none() => bus::Scope::parse(
                 scope,
                 body["worktree"].as_str(),
                 body["project"].as_str(),
                 terminal,
             ),
-            _ => Err("name either \"to\" (an agent's id) or \"scope\"".to_owned()),
+            _ => {
+                Err("name either \"to\" (an agent's id or a list of them) or \"scope\"".to_owned())
+            }
         };
         let scope = match scope {
             Ok(scope) => scope,
@@ -1670,21 +1681,31 @@ impl Control {
         };
         let text = body["text"].as_str().unwrap_or_default().to_owned();
         let untrusted = body["untrusted"].as_str().map(str::to_owned);
-        let (sent, idle) = {
-            let mut state = self.lock();
-            let sent = state.bus.send(token, &scope, text, untrusted);
-            let idle = (sent.as_ref()).map_or_else(|_| Vec::new(), |to| state.bus.idle_inputs(to));
-            (sent, idle)
-        };
-        if !idle.is_empty() {
-            prompt_idle(idle);
-        }
+        let sent = self.lock().bus.send(token, &scope, text, untrusted);
+        self.prompt_waiting();
         match sent {
             Ok(to) => {
                 self.bus_changed.notify_all();
                 Response::json(200, &json!({ "to": to }))
             }
             Err((code, message)) => Response::error(code, &message),
+        }
+    }
+
+    /// Types [`bus::PROMPT`] for every agent at its prompt that was not told
+    /// about a message yet. Runs when one is sent, and every second for the
+    /// agents that worked, asked something or just started then.
+    fn prompt_waiting(&self) {
+        let mut state = self.lock();
+        if !state.bus.untold() {
+            return;
+        }
+        // Takes agents that ended off the list, so nothing goes to a shell.
+        state.bus.adopt();
+        let idle = state.bus.due_prompts(Instant::now());
+        drop(state);
+        if !idle.is_empty() {
+            prompt_idle(idle);
         }
     }
 
@@ -1714,6 +1735,7 @@ impl Control {
             if state.bus.waiting(token) == 0 {
                 return Response::text(200, String::new());
             }
+            state.bus.told(token);
             // The reason shows as a hook error, so it carries no message text.
             let decision = if shape == "agy" { "continue" } else { "block" };
             return Response::json(

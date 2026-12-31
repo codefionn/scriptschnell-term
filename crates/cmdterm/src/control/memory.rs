@@ -74,6 +74,7 @@ pub(super) fn spawn(control: Weak<Control>) {
                     return;
                 };
                 control.sample_runs();
+                control.prompt_waiting();
                 tick += 1;
                 if !tick.is_multiple_of((crate::memory::SAMPLE_EVERY.as_secs() as u32).max(1)) {
                     continue;

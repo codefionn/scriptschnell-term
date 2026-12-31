@@ -1814,22 +1814,28 @@ and tells the agent its id. Cursor runs Claude Code's hooks too and joins as `cu
 When that join never arrives, say because the hook timed out, the app joins the agent
 itself: any terminal whose hooks named an agent session in `cmdterm_session` is put on
 the list with the next request any terminal makes to the socket. Mistral Vibe's
-integration names its session this way, so Vibe joins too. A session that left the list
+integration names its session this way, so Vibe joins too. Codex and Antigravity CLI name no session
+before their first prompt; the app lists a new one from the state it reports itself (OSC
+7501), without an id of its own at first. A session that left the list
 stays off until another one starts. Other agents (pi, opencode, a shell script) join with
 `control join --agent NAME --id ID --note TEXT`. `control who` lists the agents of every
 project with their harness, note, project, worktree, machine, whether they are busy, idle
 or wait for you (from the same hook state the rail shows), when they last used the socket
 and which locks they hold.
 
-`control send ID TEXT` writes to one agent, by either id; `--worktree`, `--project` or
-`--all` in place of the id write to every agent of this worktree, this project or the app.
+`control send ID TEXT` writes to one agent, by either id, and `control send ID,ID TEXT` to
+several; when one of them is unknown, nobody gets the message. `--worktree`, `--project` or
+`--all` in place of the ids write to every agent of this worktree, this project or the app.
 `--untrusted-file PATH` relays outside content, such as an issue or a web page, which the
 recipient sees inside an `<untrusted-...>` block with a random suffix. The hooks deliver
 messages as context of the agent's next prompt or tool call, and the Stop hook keeps the
 turn going while messages wait. An agent that waits at its prompt, idle after a turn or
 just started, runs no hooks, so the app types a short prompt into its terminal that tells
 it to read the inbox; it does so at most once every 5 seconds per agent, and never while
-the agent asks you something or waits for a permission. `control inbox` and `control wait --timeout SECONDS`
+the agent asks you something, shows a dialog or waits for a permission. It then types the
+prompt once the agent is back at its prompt. Where you typed since the agent's last turn,
+it waits until nothing happened in the terminal for a minute, so it does not send your
+draft while you write it. `control inbox` and `control wait --timeout SECONDS`
 read them without hooks. An inbox keeps the last 256 messages and goes away with the
 terminal or `control leave`.
 
@@ -1911,7 +1917,7 @@ $SCRIPTSCHNELL_TERM_TOKEN`. Paths under `/v1`:
 | `GET /agents/self` | This terminal's entry |
 | `PUT /agents/self` | Body `{"agent": "claude", "id": "SESSION", "note": "..."}`, each optional: join the list or change what it shows. An extension agent without `messages` in its `supports` is refused. `?format=id` returns only the given id |
 | `DELETE /agents/self` | Leave the list; the inbox goes with it. `?session=ID`, as the session end hooks send it, leaves only when the agent joined with that id or none, so the end of an old session cannot take a newer one off the list |
-| `POST /messages` | Body `{"to": ID, "text": "..."}` or `{"scope": "worktree", "text": "..."}` (`project`, `all`; `worktree` or `project` may name another one), with `"untrusted": "..."` for relayed content. Returns `{"to": [ids]}`, 404 for an unknown agent, 409 for one that has not joined |
+| `POST /messages` | Body `{"to": ID, "text": "..."}`, with a list of up to 64 ids as `to` for several agents, or `{"scope": "worktree", "text": "..."}` (`project`, `all`; `worktree` or `project` may name another one), with `"untrusted": "..."` for relayed content. Returns `{"to": [ids]}`, 404 for an unknown agent, 409 for one that has not joined; then nobody gets it |
 | `GET /messages` | The inbox, marked read. `?peek=1` leaves it, `wait=SECONDS` (up to 7200) waits for the first message, `format=text`, `hook&event=EVENT` (hook JSON with the messages as `additionalContext`; `shape=flat` puts it at the top level, `shape=text` sends plain text) or `stop` (a Stop hook's block while messages wait). 410 when this terminal's agent has not joined |
 | `GET /locks` | Every lock with its machine, capacity, holders and those waiting, each with its `estimate` and the memory its processes hold (`used`) where known; `?format=text` for lines |
 | `POST /runs/done` | Body `{"shell": PID, "status": N, "cpu": SECONDS}`: the held run of this terminal whose `control run` shell is `PID` ended. The app records it for the estimates unless the command did not start (126, 127); a status from 128 up counts only its memory. Returns `{"recorded": true}` |

@@ -6,11 +6,16 @@
 //! its worktree's directory name, such as `app-3`. An agent joins by naming
 //! its harness, an auxiliary id of its own (a session id that survives its
 //! restarts) and a note on what it works on; from then on it has an inbox.
-//! A message goes to one agent, by either id, or to every agent of a
-//! worktree, of a project or of the app. Hooks deliver the inbox
+//! A message goes to the agents it names, by either id, or to every agent of
+//! a worktree, of a project or of the app. Hooks deliver the inbox
 //! (`agents.rs`), or the agent reads it. Hooks only run while an agent
 //! works, so for an agent that sits at its prompt the app types a prompt
-//! that makes it read the inbox ([`Bus::idle_inputs`]).
+//! that makes it read the inbox ([`Bus::due_prompts`]): when the message
+//! arrives, or once the agent is back at its prompt.
+//!
+//! Codex and Antigravity CLI run no hook before their first turn. The app
+//! lists them from their OSC 7501 reports instead ([`Bus::adopt`]), so a new
+//! one without a conversation gets messages too.
 //!
 //! Locks are counted per machine and name: up to `capacity` holders at once,
 //! the others wait in order. A request may also reserve memory, which counts
@@ -40,6 +45,13 @@ const MAX_ID: usize = 128;
 /// An agent at its prompt is prompted once in this time, so a burst of
 /// messages types one prompt.
 const PROMPT_GAP: Duration = Duration::from_secs(5);
+/// An agent that just joined still draws its screen and may drop input.
+const SETTLE: Duration = Duration::from_secs(3);
+/// Where somebody typed at the prompt since the last turn, which may be a
+/// draft, the app types only after this long without input or output.
+const DRAFT_QUIET: Duration = Duration::from_secs(60);
+/// Most agents one message may name.
+const MAX_TO: usize = 64;
 /// What the app types into an idle agent's terminal when a message arrives.
 pub(super) const PROMPT: &str = "Messages from other agents in scriptschnell-term wait for you. If they are not in your context yet, read them with `sh ~/.local/share/cmdterm/control inbox`, then act on them.";
 
@@ -73,6 +85,28 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    /// Whether `id` is its given or its own id.
+    fn goes_by(&self, id: &str) -> bool {
+        self.id == id || (self.member.as_ref()).is_some_and(|m| !m.aux.is_empty() && m.aux == id)
+    }
+
+    /// The agent session its hooks named, else the agent that reports its
+    /// state through OSC 7501 and takes messages, by its name alone. Empty
+    /// without either.
+    fn session(&self) -> String {
+        let Some(status) = self.status.as_ref().filter(|status| !status.exited()) else {
+            return String::new();
+        };
+        let session = status.agent_session();
+        if !session.is_empty() {
+            return session;
+        }
+        crate::agents::Agent::reporting_as(&status.reported_app())
+            .filter(|agent| agent.supports(crate::agents::Capability::Messages))
+            .map(|agent| agent.session_name().to_owned())
+            .unwrap_or_default()
+    }
+
     /// How a tool call names the agent: its id, with its harness once it
     /// joined, such as `app-3 (claude)`.
     pub fn label(&self) -> String {
@@ -93,6 +127,23 @@ struct Member {
     inbox: VecDeque<Message>,
     /// When the app last typed [`PROMPT`] into its terminal.
     prompted: Option<Instant>,
+    /// A message arrived that no [`PROMPT`] told about yet.
+    untold: bool,
+    /// The screen's revision while a message waits, and since when it is
+    /// that one.
+    screen: Option<(u64, Instant)>,
+    /// It is on the list because of its OSC 7501 reports alone, and leaves
+    /// it when they end.
+    reported: bool,
+}
+
+impl Member {
+    fn deliver(&mut self, message: Message) {
+        if self.inbox.len() >= MAX_INBOX {
+            self.inbox.pop_front();
+        }
+        self.inbox.push_back(message);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +153,7 @@ pub(super) struct Message {
     pub agent: String,
     pub project: String,
     pub worktree: PathBuf,
-    /// Whom it went to: an id, `worktree`, `project` or `all`.
+    /// Whom it went to: ids, `worktree`, `project` or `all`.
     pub to: String,
     pub text: String,
     /// Outside content the sender relays without vouching for it.
@@ -115,6 +166,8 @@ pub(super) struct Message {
 pub(super) enum Scope {
     /// The agent with this given or auxiliary id.
     Agent(String),
+    /// The agents with these ids.
+    Agents(Vec<String>),
     Worktree(PathBuf),
     /// By id in `state.json`, else by name.
     Project(Option<u64>, String),
@@ -153,6 +206,7 @@ impl Scope {
     fn label(&self) -> String {
         match self {
             Self::Agent(id) => id.clone(),
+            Self::Agents(ids) => ids.join(", "),
             Self::Worktree(_) => "worktree".into(),
             Self::Project(..) => "project".into(),
             Self::All => "all".into(),
@@ -162,13 +216,8 @@ impl Scope {
     fn reaches(&self, peer: &Peer) -> bool {
         let terminal = &peer.terminal;
         match self {
-            Self::Agent(id) => {
-                peer.id == *id
-                    || peer
-                        .member
-                        .as_ref()
-                        .is_some_and(|m| !m.aux.is_empty() && m.aux == *id)
-            }
+            Self::Agent(id) => peer.goes_by(id),
+            Self::Agents(ids) => ids.iter().any(|id| peer.goes_by(id)),
             Self::Worktree(path) => terminal.worktree == *path,
             Self::Project(Some(id), _) => terminal.project_id == Some(*id),
             Self::Project(None, name) => !name.is_empty() && terminal.project == *name,
@@ -398,10 +447,7 @@ impl Bus {
             if !reaches(&peer.terminal) {
                 continue;
             }
-            if member.inbox.len() >= MAX_INBOX {
-                member.inbox.pop_front();
-            }
-            member.inbox.push_back(Message {
+            member.deliver(Message {
                 from: APP_SENDER.to_owned(),
                 from_aux: String::new(),
                 agent: String::new(),
@@ -483,7 +529,11 @@ impl Bus {
             joined: Instant::now(),
             inbox: VecDeque::new(),
             prompted: None,
+            untold: false,
+            screen: None,
+            reported: false,
         });
+        member.reported = false;
         if let Some(agent) = agent {
             member.agent = agent;
         }
@@ -513,11 +563,11 @@ impl Bus {
             return false;
         }
         let joined_as = (peer.member.as_ref()).map_or("", |m| m.aux.as_str());
-        let current = (peer.status.as_ref()).map(SessionStatus::agent_session);
+        let current = peer.session();
         peer.left = Some(match session {
             Some(id) => id.to_owned(),
             None if !joined_as.is_empty() => joined_as.to_owned(),
-            None => session_key(current.as_deref().unwrap_or_default()).to_owned(),
+            None => session_key(&current).to_owned(),
         });
         peer.member.take().is_some()
     }
@@ -528,25 +578,36 @@ impl Bus {
     /// has no hook that joins, such as Mistral Vibe. A session that left
     /// stays off until another one starts. Agents an extension registered
     /// without `messages` are refused as in [`Bus::join`].
+    ///
+    /// An agent that named no session yet but reports its state through OSC
+    /// 7501, as a new Codex does before its first turn, joins without an id
+    /// of its own until its reports end or its hooks join it.
     pub fn adopt(&mut self) {
-        self.adopt_sessions(|peer| {
-            (peer.status.as_ref())
-                .filter(|status| !status.exited())
-                .map(SessionStatus::agent_session)
-                .unwrap_or_default()
-        });
+        self.adopt_sessions(Peer::session);
     }
 
     fn adopt_sessions(&mut self, session_of: impl Fn(&Peer) -> String) {
-        let orphans: Vec<(String, String)> = (self.peers.iter())
-            .filter(|(_, peer)| peer.member.is_none())
-            .filter_map(|(token, peer)| {
-                let session = session_of(peer);
-                let new =
-                    !session.is_empty() && peer.left.as_deref() != Some(session_key(&session));
-                new.then(|| (token.clone(), session))
-            })
-            .collect();
+        let mut orphans: Vec<(String, String)> = Vec::new();
+        for (token, peer) in &mut self.peers {
+            let reported = peer.member.as_ref().map(|member| member.reported);
+            if reported == Some(false) {
+                continue;
+            }
+            let session = session_of(peer);
+            if session.is_empty() {
+                // Its reports ended, so the agent did.
+                peer.member = None;
+                continue;
+            }
+            // One known by its reports waits for its hooks to name a session.
+            let new = match reported {
+                Some(_) => session.contains(':'),
+                None => peer.left.as_deref() != Some(session_key(&session)),
+            };
+            if new {
+                orphans.push((token.clone(), session));
+            }
+        }
         for (token, session) in orphans {
             let (agent, aux) = session.split_once(':').unwrap_or((&session, ""));
             let join = |aux: Option<&str>| Join {
@@ -558,6 +619,13 @@ impl Bus {
             // session's old one does; then it joins with the given id only.
             if self.join(&token, join(Some(aux))).is_err() {
                 let _ = self.join(&token, join(None));
+            }
+            if let Some(peer) = self.peers.get_mut(&token) {
+                let named =
+                    (peer.status.as_ref()).is_some_and(|status| !status.agent_session().is_empty());
+                if let Some(member) = &mut peer.member {
+                    member.reported = aux.is_empty() && !named;
+                }
             }
         }
     }
@@ -582,6 +650,10 @@ impl Bus {
     pub fn describe(&self, peer: &Peer, you: bool) -> Value {
         let state = attention(peer);
         let exited = peer.status.as_ref().is_some_and(SessionStatus::exited);
+        // A new or resumed agent reports nothing until its first turn.
+        let fresh = state == Attention::None
+            && peer.member.is_some()
+            && (peer.status.as_ref()).is_some_and(SessionStatus::at_empty_prompt);
         let message = (peer.status.as_ref())
             .map(SessionStatus::attention_message)
             .unwrap_or_default();
@@ -606,7 +678,11 @@ impl Bus {
             "note": member.map(|m| m.note.as_str()).unwrap_or_default(),
             "joined": member.is_some(),
             "you": you,
-            "state": if exited { "exited" } else { state_name(state) },
+            "state": match state {
+                _ if exited => "exited",
+                _ if fresh => state_name(Attention::Done),
+                state => state_name(state),
+            },
             "active": !exited && state == Attention::Busy,
             "message": message,
             "project": peer.terminal.project,
@@ -622,7 +698,8 @@ impl Bus {
     }
 
     /// Puts a message from `token` into the inbox of every agent `scope`
-    /// reaches except the sender's. Returns their ids.
+    /// reaches except the sender's. Returns their ids. When `scope` names
+    /// agents and one of them cannot get it, nobody does.
     pub fn send(
         &mut self,
         token: &str,
@@ -658,12 +735,20 @@ impl Bus {
             untrusted,
             sent: Instant::now(),
         };
-        if let Scope::Agent(id) = scope {
+        let named = match scope {
+            Scope::Agent(id) => std::slice::from_ref(id),
+            Scope::Agents(ids) => ids.as_slice(),
+            _ => &[],
+        };
+        if named.len() > MAX_TO {
+            return Err((400, format!("a message names at most {MAX_TO} agents")));
+        }
+        for id in named {
             let mut others = (self.peers.iter())
-                .filter(|(other, p)| *other != token && scope.reaches(p))
+                .filter(|(other, p)| *other != token && p.goes_by(id))
                 .map(|(_, p)| p);
             match others.next() {
-                None if scope.reaches(sender) => {
+                None if sender.goes_by(id) => {
                     return Err((400, format!("{id} is you")));
                 }
                 None => return Err((404, format!("no agent {id}; control who lists them"))),
@@ -679,10 +764,8 @@ impl Bus {
                 continue;
             }
             if let Some(member) = &mut peer.member {
-                if member.inbox.len() >= MAX_INBOX {
-                    member.inbox.pop_front();
-                }
-                member.inbox.push_back(message.clone());
+                member.deliver(message.clone());
+                member.untold = true;
                 to.push(peer.id.clone());
             }
         }
@@ -690,26 +773,55 @@ impl Bus {
         Ok(to)
     }
 
-    /// The sessions to type [`PROMPT`] into after a message went to `ids`:
-    /// those of agents that wait at their prompt, idle after a turn or new,
-    /// where no hook would deliver it. Agents that work, ask the user or
-    /// wait for a permission get it from their hooks.
-    pub fn idle_inputs(&mut self, ids: &[String]) -> Vec<SessionInput> {
-        let now = Instant::now();
+    /// Whether a message waits that its agent was not told about.
+    pub fn untold(&self) -> bool {
+        (self.peers.values())
+            .filter_map(|peer| peer.member.as_ref())
+            .any(|member| member.untold && !member.inbox.is_empty())
+    }
+
+    /// The agent of `token` hears about its messages from its Stop hook,
+    /// so no [`PROMPT`] has to.
+    pub fn told(&mut self, token: &str) {
+        if let Some(member) = (self.peers.get_mut(token)).and_then(|p| p.member.as_mut()) {
+            member.untold = false;
+        }
+    }
+
+    /// The sessions to type [`PROMPT`] into now: those of agents with new
+    /// messages that wait at their prompt, idle after a turn or new, where
+    /// no hook would deliver them. Agents that work, ask the user or wait
+    /// for a permission get them from their hooks, or from here once they
+    /// are back at the prompt. Each message is told about once.
+    pub fn due_prompts(&mut self, now: Instant) -> Vec<SessionInput> {
         let mut inputs = Vec::new();
         for peer in self.peers.values_mut() {
-            if !ids.contains(&peer.id) {
-                continue;
-            }
             let (Some(member), Some(status), Some(input)) =
                 (&mut peer.member, &peer.status, &peer.input)
             else {
                 continue;
             };
-            let at_prompt =
-                !status.exited() && matches!(status.attention(), Attention::None | Attention::Done);
-            if at_prompt && prompt_due(member.prompted, now) {
+            if !member.untold || member.inbox.is_empty() || status.exited() {
+                member.screen = None;
+                continue;
+            }
+            let revision = status.revision();
+            let since = match member.screen {
+                Some((seen, since)) if seen == revision => since,
+                _ => member.screen.insert((revision, now)).1,
+            };
+            let quiet = Quiet {
+                screen: now.saturating_duration_since(since),
+                input: status.since_input(),
+            };
+            if status.asks_nothing()
+                && (status.at_empty_prompt() || quiet.no_draft())
+                && now.saturating_duration_since(member.joined) >= SETTLE
+                && prompt_due(member.prompted, now)
+            {
                 member.prompted = Some(now);
+                member.untold = false;
+                member.screen = None;
                 inputs.push(input.clone());
             }
         }
@@ -1105,6 +1217,21 @@ impl Running {
     }
 }
 
+/// How long nothing happened in a terminal.
+struct Quiet {
+    screen: Duration,
+    input: Option<Duration>,
+}
+
+impl Quiet {
+    /// Whether what somebody typed since the last turn is no draft they
+    /// still write, nor the answer to a question the agent now works on,
+    /// which keeps its screen moving.
+    fn no_draft(&self) -> bool {
+        self.screen >= DRAFT_QUIET && self.input.is_none_or(|input| input >= DRAFT_QUIET)
+    }
+}
+
 fn prompt_due(prompted: Option<Instant>, now: Instant) -> bool {
     prompted.is_none_or(|at| now.saturating_duration_since(at) >= PROMPT_GAP)
 }
@@ -1473,7 +1600,133 @@ mod tests {
         assert!(prompt_due(Some(now), now + PROMPT_GAP));
         // Without a session there is nothing to type into.
         let mut bus = bus();
-        assert!(bus.idle_inputs(&["app-2".to_owned()]).is_empty());
+        reached(&mut bus, Scope::All);
+        assert!(bus.untold());
+        assert!(bus.due_prompts(now + SETTLE).is_empty());
+    }
+
+    #[test]
+    fn a_message_reaches_the_agents_it_names_or_nobody() {
+        let mut bus = bus();
+        let named = |ids: &[&str]| Scope::Agents(ids.iter().map(|id| (*id).to_owned()).collect());
+        bus.join(
+            "d",
+            Join {
+                aux: Some("reviewer".into()),
+                ..Join::default()
+            },
+        )
+        .unwrap();
+        // Named by both of its ids, an agent gets it once.
+        let to = named(&["app-2", "reviewer", "other-4"]);
+        assert_eq!(reached(&mut bus, to), ["app-2", "other-4"]);
+        assert_eq!(bus.waiting("c"), 0);
+        let taken = bus.take("d", false).unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].to, "app-2, reviewer, other-4");
+
+        let mut fails = |ids: &[&str]| {
+            let error = bus.send("a", &named(ids), "x".into(), None).unwrap_err();
+            assert_eq!(bus.waiting("b"), 1);
+            error.0
+        };
+        assert_eq!(fails(&["app-2", "nobody"]), 404);
+        assert_eq!(fails(&["app-2", "app-1"]), 400);
+        assert_eq!(fails(&vec!["app-2"; MAX_TO + 1]), 400);
+    }
+
+    #[cfg(unix)]
+    fn session(script: &str) -> crate::term::TerminalSession {
+        let command = cmdterm_env::Environment::Local
+            .command("sh")
+            .args(["-c", script])
+            .to_pty();
+        let size = crate::term::TermSize {
+            cols: 80,
+            rows: 5,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let colors = crate::term::TermColors::default();
+        crate::term::TerminalSession::spawn(1, command, size, colors, std::sync::Arc::new(|| {}))
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A new Codex has no session until its first prompt. Its reports put
+    /// it on the list, so it can be written to, and take it off again.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_without_a_conversation_gets_messages() {
+        let session = session(
+            "printf '\\033]7501;state=idle:app=codex\\033\\\\'; read -r l; \
+             printf '\\033]7501;state=clear\\033\\\\'; sleep 30",
+        );
+        let mut bus = bus();
+        bus.add("e", terminal(Some(1), "/src/app"));
+        bus.attach("e", session.status(), session.input());
+        wait_until(|| {
+            bus.adopt();
+            bus.joined("e")
+        });
+        let entry = bus.describe(bus.peer("e").unwrap(), false);
+        assert_eq!(entry["agent"], "codex");
+        assert_eq!(entry["state"], "idle");
+        assert_eq!(reached(&mut bus, Scope::Agent("app-5".into())), ["app-5"]);
+        // It may still draw its screen right after it joined.
+        let now = Instant::now();
+        assert!(bus.due_prompts(now).is_empty());
+        assert_eq!(bus.due_prompts(now + SETTLE).len(), 1);
+        assert!(!bus.untold());
+        assert!(bus.due_prompts(now + SETTLE + PROMPT_GAP).is_empty());
+
+        session.write_bytes(b"\n").unwrap();
+        wait_until(|| {
+            bus.adopt();
+            !bus.joined("e")
+        });
+    }
+
+    /// A message that arrives while a dialog is open is told about once the
+    /// agent is back at its prompt.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_is_prompted_once_its_dialog_closed() {
+        let session = session("printf '\\033]9;dialog open\\007'; sleep 30");
+        let mut bus = bus();
+        bus.attach("b", session.status(), session.input());
+        wait_until(|| session.attention() == Attention::Input);
+        reached(&mut bus, Scope::Agent("app-2".into()));
+        let now = Instant::now() + SETTLE;
+        assert!(bus.due_prompts(now).is_empty());
+        assert!(bus.untold());
+        // The user's answer could also be a draft, so it takes a while.
+        session.note_input();
+        assert!(bus.due_prompts(now).is_empty());
+        assert!(
+            !(Quiet {
+                screen: DRAFT_QUIET,
+                input: Some(Duration::ZERO)
+            })
+            .no_draft()
+        );
+        assert!(
+            (Quiet {
+                screen: DRAFT_QUIET,
+                input: Some(DRAFT_QUIET)
+            })
+            .no_draft()
+        );
+        session.input().set_user_var(crate::term::AGENT_VAR, "done");
+        assert_eq!(bus.due_prompts(now).len(), 1);
     }
 
     #[test]

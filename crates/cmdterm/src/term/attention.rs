@@ -35,7 +35,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cmdterm_vt::{Event, OscEnd, Progress};
 
@@ -57,6 +57,10 @@ const SUBAGENT_ID_MAX: usize = 128;
 /// A bell this soon after the user's last input is the shell complaining
 /// about a key, not a program asking for attention.
 const BELL_AFTER_INPUT_MS: u64 = 1000;
+
+/// What agents say in a notification when they only wait for the next
+/// prompt, as Claude Code does a minute after its turn.
+const IDLE_NOTICE: &str = "waiting for your input";
 
 /// What a terminal's program wants. Ordered by urgency, so the most urgent
 /// session of a worktree is the maximum.
@@ -145,6 +149,9 @@ pub(crate) struct AttentionCell {
     /// The last session [`SESSION_VAR`] named that was not empty. The title
     /// belongs to it, so a different one clears the title.
     titled_session: Mutex<String>,
+    /// The program that reports its state through OSC 7501, as its `app`
+    /// field names it. Empty once it cleared its state, as on exit.
+    reported_app: Mutex<String>,
     /// The subagents from [`SUBAGENT_VAR`]. Locked before `message`.
     subagents: Mutex<Subagents>,
 }
@@ -165,6 +172,7 @@ impl AttentionCell {
             agent_session: Mutex::new(String::new()),
             agent_session_revision: AtomicU64::new(0),
             titled_session: Mutex::new(String::new()),
+            reported_app: Mutex::new(String::new()),
             subagents: Mutex::new(Subagents::default()),
         }
     }
@@ -251,6 +259,55 @@ impl AttentionCell {
             Attention::None => !self.typed.load(Ordering::Acquire),
             Attention::Busy | Attention::Input | Attention::Permission => false,
         }
+    }
+
+    /// Whether the program asks nothing that typed text would answer: it
+    /// reports no state or a finished turn, or it only said that it waits
+    /// for the next prompt. A bell or notification after that is no
+    /// question, but one such as "dialog open" is.
+    pub(crate) fn asks_nothing(&self) -> bool {
+        match self.get() {
+            Attention::None | Attention::Done => true,
+            Attention::Input if self.at_empty_prompt() => {
+                let done = self.agent_state() == Attention::Done;
+                self.message.lock().is_ok_and(|message| {
+                    (done && message.is_empty())
+                        || message.to_ascii_lowercase().contains(IDLE_NOTICE)
+                })
+            }
+            Attention::Input | Attention::Busy | Attention::Permission => false,
+        }
+    }
+
+    /// How long ago the user, or the app for them, typed last. `None` when
+    /// nobody did.
+    pub(crate) fn since_input(&self) -> Option<Duration> {
+        let last = self.last_input.load(Ordering::Acquire);
+        let now = self.epoch.elapsed().as_millis() as u64 + 1;
+        (last != 0).then(|| Duration::from_millis(now.saturating_sub(last)))
+    }
+
+    /// The program that reports its state through OSC 7501, such as
+    /// `codex`. Empty when none does.
+    pub(crate) fn reported_app(&self) -> String {
+        self.reported_app
+            .lock()
+            .map(|app| app.clone())
+            .unwrap_or_default()
+    }
+
+    /// Notes the program behind an OSC 7501 report, empty when it cleared
+    /// its state. Returns whether it is another one than before.
+    fn note_app(&self, app: &[u8]) -> bool {
+        let Ok(mut current) = self.reported_app.lock() else {
+            return false;
+        };
+        if current.as_bytes() == app {
+            return false;
+        }
+        current.clear();
+        current.push_str(&String::from_utf8_lossy(app));
+        true
     }
 
     /// The hooks reported `state` with `message`. The end of a turn while
@@ -535,6 +592,7 @@ impl AttentionCell {
         let mut kind: &[u8] = b"";
         let mut msg: &[u8] = b"";
         let mut id: &[u8] = b"";
+        let mut app: &[u8] = b"";
         for field in body.split(|&b| b == b':') {
             let Some(eq) = field.iter().position(|&b| b == b'=') else {
                 continue;
@@ -545,8 +603,24 @@ impl AttentionCell {
                 b"kind" => kind = value,
                 b"msg" => msg = value,
                 b"id" => id = value,
+                b"app" => app = value,
                 _ => {}
             }
+        }
+        let known = matches!(
+            state,
+            Some(b"working" | b"done" | b"error" | b"idle" | b"blocked")
+        );
+        let started = known && !app.is_empty() && self.note_app(app);
+        if state == Some(b"clear") {
+            self.note_app(b"");
+        }
+        // The program came to its prompt: what was typed before, such as
+        // the command that started it, is no draft there.
+        if state == Some(b"idle")
+            && (started || !matches!(self.agent_state(), Attention::None | Attention::Done))
+        {
+            self.typed.store(false, Ordering::Release);
         }
         let attention = match state {
             Some(b"working") => Attention::Busy,
@@ -1127,6 +1201,70 @@ mod tests {
         assert!(cell.at_empty_prompt());
         cell.note_input();
         assert!(!cell.at_empty_prompt());
+    }
+
+    /// Codex and Antigravity CLI name no session before their first turn,
+    /// but report that they are idle once they take a prompt.
+    #[test]
+    fn an_idle_report_names_a_program_at_an_empty_prompt() {
+        let cell = AttentionCell::new();
+        cell.note_input();
+        assert_eq!(cell.reported_app(), "");
+        cell.apply_status_report(b"state=idle:app=codex");
+        assert_eq!(cell.reported_app(), "codex");
+        assert!(cell.at_empty_prompt() && cell.asks_nothing());
+        // A repeated report does not hide a draft.
+        cell.note_input();
+        cell.apply_status_report(b"state=idle:app=codex");
+        assert!(!cell.at_empty_prompt());
+        assert!(cell.since_input().is_some());
+        cell.apply_status_report(b"state=clear");
+        assert_eq!(cell.reported_app(), "");
+
+        // One that works on its start first.
+        let cell = AttentionCell::new();
+        cell.note_input();
+        cell.apply_status_report(b"state=working:app=antigravity");
+        assert!(!cell.at_empty_prompt() && !cell.asks_nothing());
+        cell.apply_status_report(b"state=idle:app=antigravity");
+        assert!(cell.at_empty_prompt() && cell.asks_nothing());
+    }
+
+    #[test]
+    fn a_reminder_after_the_turn_asks_nothing_but_a_dialog_does() {
+        let toast = |body: &str| Event::Toast {
+            title: None,
+            body: body.into(),
+        };
+        let cell = AttentionCell::new();
+        cell.apply(var(SESSION_VAR, "claude:3f2a-11"));
+        // A dialog over the prompt of a resumed session.
+        cell.apply(toast("dialog open"));
+        assert_eq!(cell.get(), Attention::Input);
+        assert!(!cell.asks_nothing());
+        cell.note_input();
+        assert!(cell.asks_nothing());
+        cell.apply(var(AGENT_VAR, "busy"));
+        assert!(!cell.asks_nothing());
+        cell.apply(var(AGENT_VAR, "done"));
+        cell.apply(toast("Claude is waiting for your input"));
+        assert_eq!(cell.get(), Attention::Input);
+        assert!(cell.asks_nothing());
+        // The agent's own question stays one.
+        cell.apply(var(AGENT_VAR, "input:Question"));
+        assert!(!cell.asks_nothing());
+
+        // A bell after the turn is that reminder, one before it may be a
+        // dialog's.
+        let cell = AttentionCell::new();
+        cell.apply(var(SESSION_VAR, "claude:3f2a-11"));
+        cell.apply(Event::Bell);
+        assert_eq!(cell.get(), Attention::Input);
+        assert!(!cell.asks_nothing());
+        cell.apply(var(AGENT_VAR, "done"));
+        cell.apply(Event::Bell);
+        assert_eq!(cell.get(), Attention::Input);
+        assert!(cell.asks_nothing());
     }
 
     #[test]

@@ -225,6 +225,7 @@ id, and the app joins any agent whose hooks named its session; others join with 
 sh $control who --project          # who works where, busy or idle, notes, locks
 sh $control note 'migrating the parser to winnow'
 sh $control send app-3 'done with target/, it is yours'
+sh $control send app-3,app-5 'the API of parser.rs changed'   # only these two
 sh $control send --worktree 'rebasing in 5 minutes'   # also --project, --all
 sh $control send reviewer --untrusted-file issue.txt 'issue 412 as filed, triage it'
 sh $control run -- cargo test                 # starts once its estimated memory is free
@@ -232,6 +233,9 @@ sh $control run --mutex cargo -- cargo test   # also take turns on the lock carg
 sh $control run --compute gpu -- cargo test   # on a compute environment, see below
 ```
 
+- Write to the agents a message concerns, by the ids `who` lists, rather than to
+  `--all`: every message costs each recipient a turn. An agent that just started and has
+  no conversation yet gets messages too.
 - Messages to you arrive with your next tool call. When you sit idle at your prompt, the
   app types a prompt telling you to read them. To wait for a reply, run
   `sh $control wait --timeout 3600` in the background.
