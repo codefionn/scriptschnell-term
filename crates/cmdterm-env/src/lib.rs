@@ -42,6 +42,8 @@ mod io_uring;
 #[cfg(target_os = "linux")]
 mod keyring;
 mod landlock;
+#[cfg(unix)]
+mod open_files;
 pub mod os_proxy;
 pub mod os_secrets;
 mod ports;
@@ -82,6 +84,8 @@ pub use io_uring::io_uring_restrictions;
 #[cfg(target_os = "linux")]
 pub use keyring::{Action as KeyringAction, KeyringBus};
 pub use landlock::{BUILT_IN_BRIDGE_FLAG, SCOPE_EXE_VAR, landlock_scopes, scope_exe};
+#[cfg(unix)]
+pub use open_files::raise_open_file_limit;
 pub use ports::{ListeningPort, PortHub};
 pub use proxy::proxy_bridge_command;
 #[cfg(unix)]
@@ -873,11 +877,14 @@ const LAUNCH_VARS: [&str; 3] = [
     "NOTIFY_SOCKET",
 ];
 
-/// A process of this machine that opens no console window of its own,
-/// see [`console::no_window`].
+/// A process of this machine that opens no console window of its own, see
+/// [`console::no_window`], and has the limit on open files this one was
+/// started with.
 fn new_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     console::no_window(&mut command);
+    #[cfg(unix)]
+    open_files::restore_in(&mut command);
     command
 }
 

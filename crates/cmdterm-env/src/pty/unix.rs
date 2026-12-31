@@ -1,8 +1,9 @@
 //! The Unix PTY: `posix_openpt` for the master and a `pre_exec` hook that makes
 //! the slave the child's controlling terminal.
 //!
-//! The hook calls `setsid` and `TIOCSCTTY` and nothing else. Both are
-//! async-signal-safe and neither allocates. `std::process::Command` already
+//! The hook calls `setsid` and `TIOCSCTTY` and nothing else, and the one of
+//! `open_files` before it sets a resource limit. All are async-signal-safe and
+//! none allocates. `std::process::Command` already
 //! resets the signal mask and SIGPIPE before it runs the hook, and exec resets
 //! handlers. A child still inherits ignored signals and open descriptors above 2
 //! that are not close-on-exec. This process opens its own descriptors
@@ -125,6 +126,7 @@ impl Pty {
         cmd.stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
+        crate::open_files::restore_in(&mut cmd);
         // SAFETY: the hook runs between fork and exec, so it may only call
         // async-signal-safe functions and must not allocate. `setsid` and the
         // `TIOCSCTTY` ioctl on descriptor 0 (the slave, which `Command` has

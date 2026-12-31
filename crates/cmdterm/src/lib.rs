@@ -221,6 +221,15 @@ fn appimage_helpers(dirs: &cmdterm_env::AppDirs) -> Option<std::path::PathBuf> {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    // Before any thread or process starts. Terminals and the connections of
+    // sandboxes can need more than the usual 1024 open files.
+    #[cfg(unix)]
+    if let Err(error) = cmdterm_env::raise_open_file_limit() {
+        logs::warn(
+            "app",
+            format!("cannot raise the limit on open files: {error}"),
+        );
+    }
     let dirs = cmdterm_env::AppDirs::resolve(cli.config_dir.as_deref());
     // One app per directories; a later start hands its locations over. A
     // screenshot draws one frame and ends, so it runs beside the app.

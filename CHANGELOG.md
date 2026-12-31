@@ -45,6 +45,10 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- The app no longer crashes with "wgpu error: Out of Memory" when many terminals and
+  agents run in sandboxes, also right after a start that brings them back. It ran out of
+  open files, not of memory, and now raises its own limit. Programs in terminals keep the
+  limit the app was started with.
 - Opening a project on an SSH host that was added with a port, such as `me@box:2222`, no
   longer looks for a folder of that name on this machine.
 
