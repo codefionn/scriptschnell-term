@@ -47,6 +47,7 @@ mod open_files;
 pub mod os_proxy;
 pub mod os_secrets;
 mod ports;
+mod project_vars;
 mod proxy;
 pub mod pty;
 mod sandbox;
@@ -87,14 +88,15 @@ pub use landlock::{BUILT_IN_BRIDGE_FLAG, SCOPE_EXE_VAR, landlock_scopes, scope_e
 #[cfg(unix)]
 pub use open_files::raise_open_file_limit;
 pub use ports::{ListeningPort, PortHub};
+pub use project_vars::{PROJECT_VARS_VAR, ProjectVars};
 pub use proxy::proxy_bridge_command;
 #[cfg(unix)]
 pub use proxy::proxy_bridge_main;
 pub use proxy::{
     AGENT_SETTINGS_GUARD, Approval, Approvals, Blocking, Blocklist, GIT_SIGN_GUARD, GuardKind,
     GuardMode, GuardRule, KEYRING_GUARD, LinkOpener, OPEN_HOST, OPEN_URL_GUARD, ProxyRules,
-    SIGN_PROXY_VAR, SSH_AGENT_GUARD, SandboxProxy, SecretRule, builtin_guards, fake_secret,
-    host_allowed, named_fake_secret, set_built_in_proxy_bridge, set_proxy_bridge,
+    SIGN_PROXY_VAR, SIGN_SOCKET, SSH_AGENT_GUARD, SandboxProxy, SecretRule, builtin_guards,
+    fake_secret, host_allowed, named_fake_secret, set_built_in_proxy_bridge, set_proxy_bridge,
     valid_host_pattern, valid_request_pattern,
 };
 pub use proxy::{
@@ -979,12 +981,45 @@ impl EnvCommand {
         limit: usize,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<BoundedOutput> {
+        self.bounded(None, timeout, limit, stop)
+    }
+
+    /// [`Self::output_bounded_unless`] with `input` on the command's stdin.
+    pub fn output_bounded_with_input(
+        &self,
+        input: Vec<u8>,
+        timeout: Duration,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<BoundedOutput> {
+        self.bounded(Some(input), timeout, limit, stop)
+    }
+
+    fn bounded(
+        &self,
+        input: Option<Vec<u8>>,
+        timeout: Duration,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<BoundedOutput> {
+        let stdin = if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         let mut child = self
             .to_std()
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // From a thread, which ends with the command at the latest.
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&input);
+            });
+        }
         let deadline = Instant::now() + timeout;
         let read = |pipe: Option<Box<dyn io::Read + Send>>| {
             std::thread::spawn(move || {
@@ -1370,6 +1405,13 @@ fn ssh_base_args(target: &SshTarget) -> Vec<String> {
     // channels, even when a background poll comes before the terminal.
     // OpenSSH takes the first value, so a target can still opt out.
     args.extend(["-o".to_owned(), "Compression=yes".to_owned()]);
+    // Without these a connection that died unnoticed, as while a laptop
+    // slept or moved to another network, keeps its master: every command
+    // and new terminal then waits on it until TCP gives up after a quarter
+    // of an hour. Now the master ends after a minute without an answer, and
+    // the next command connects again.
+    args.extend(["-o".to_owned(), "ServerAliveInterval=15".to_owned()]);
+    args.extend(["-o".to_owned(), "ServerAliveCountMax=4".to_owned()]);
     args
 }
 
@@ -1784,17 +1826,16 @@ mod tests {
     }
 
     #[test]
-    fn ssh_requests_compression_even_when_a_poll_starts_the_master() {
+    fn ssh_masters_compress_and_notice_dead_connections_whoever_starts_them() {
         let env = Environment::ssh("box");
         let command = env.command("git").arg("status");
         let shell = env.shell(None);
         let pty = command.to_pty();
         let poll: Vec<OsString> = command.to_std().get_args().map(Into::into).collect();
         for args in [shell.get_argv(), pty.get_argv(), &poll] {
-            assert!(
-                args.windows(2)
-                    .any(|p| p[0] == "-o" && p[1] == "Compression=yes")
-            );
+            for option in ["Compression=yes", "ServerAliveInterval=15"] {
+                assert!(args.windows(2).any(|p| p[0] == "-o" && p[1] == option));
+            }
         }
         let mut target = SshTarget::new("box");
         target.options = vec!["-o".into(), "Compression=no".into()];
@@ -1821,12 +1862,16 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            args[args.len() - 10..],
+            args[args.len() - 14..],
             [
                 "-p",
                 "2222",
                 "-o",
                 "Compression=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
                 "-o",
                 "BatchMode=yes",
                 "-T",

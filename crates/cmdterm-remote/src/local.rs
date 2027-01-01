@@ -203,7 +203,7 @@ pub fn run_vmd(paths: &Paths) -> io::Result<()> {
     crate::create_runtime_dir()?;
     let socket = vmd_socket(paths);
     let lock = std::fs::File::create(socket.with_extension("lock"))?;
-    if !crate::client::lock_or_find(&lock, &socket)? {
+    if let crate::client::Helper::Listens = crate::client::lock_or_find(&lock, &socket)? {
         println!("ready");
         return Ok(());
     }

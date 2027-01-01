@@ -638,8 +638,8 @@ every project, a project can choose for itself on its Project page (`runtime` in
   signs with your keys here. An ssh key file in the server's home directory is looked
   for at the same place in your home. While the app is not connected, git waits for it
   up to `sign_wait_secs` in the server's `server.json` (ten minutes by default), and
-  the app signs once it connects again. Terminals on such a server outside sandboxes
-  sign here as well while `remote.forward_signing` is on (see Remote machines).
+  the app signs once it connects again. Terminals on such a server outside sandboxes, and
+  those in the sandboxes of a project a desktop shares, sign here as well while `remote.forward_signing` is on (see Remote machines).
 - `sandbox.intercept_tls`: the proxy also decrypts HTTPS, with a CA that sandboxes trust.
   On by default. Sandboxes trust the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
   `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`,
@@ -829,12 +829,44 @@ keeps the last ones as `machine`.
 
 Sandboxed terminals of such a project run in the sandbox the desktop's app gives its own
 terminals. Agents there use the desktop's login, settings and credential files, and its
-extensions, guards (`sandbox.guards`, `sandbox.change_requests`), remembered answers and
-signing keys apply, whatever this machine's say. The questions of these sandboxes show on
+extensions, guards (`sandbox.guards`, `sandbox.change_requests`) and remembered answers
+apply, whatever this machine's say. Only commits and tags are signed here, see below. The
+questions of these sandboxes show on
 both machines, and the first answer counts. A link opens in the browser of the machine
 where you allow it. When the desktop allows links without asking, they open there. The
 desktop's app has to run, and both machines need a version that knows this. Older desktops
 and desktops on Windows leave the sandbox to the server, as described below.
+
+Such a desktop keeps the project's other settings too:
+
+- Compute environments: agents in the project's terminals use the desktop's, the
+  project's and those of its `compute` setting. The desktop connects to them with its own
+  keys and network, so a location means what it means there. The ones of this machine do
+  not apply, and **Add one of your machines** is missing on the project's page.
+- Environment variables: terminals get the ones set on the desktop, sandboxed or not. The
+  Project page here shows their names and can set and remove them; the values stay on
+  the desktop.
+- The Allowed and Blocked pages show and change the desktop's entries.
+- Worktrees start where the desktop runs them (`runtime`). A choice made here stays until
+  the desktop changes its own.
+
+Your keys still come from this machine. Terminals of such a project that you open here,
+in the desktop's sandbox or outside it, sign commits and tags with this machine's keys
+while `remote.forward_signing` is on, after asking here under `cmdterm.git-sign`. Off, or
+with an older version on the desktop, they use the desktop's keys and its guard. With
+several of your devices connected, each is asked and the first answer counts. git takes
+`user.signingKey` from its configuration on the desktop, so that key has to be on this
+machine too; an ssh key file is looked for at the same place in your home here. Terminals
+outside sandboxes and containers also reach your SSH agent while
+`remote.forward_ssh_agent` is on; sandboxes get no SSH agent. Both are settings of this
+machine.
+
+A change made on the Project page here goes to the desktop. What was set here before,
+or under an older version, gives way: compute environments that the desktop does not know
+are named in the log, and variables wait in `state.json` or the keyring until the desktop no
+longer shares the project. Whether agents may open worktrees without asking and which
+settings they may change stays with each machine, since both concern its own app.
+`state.json` keeps the names and runtimes as `owner_vars` and `owner_runtimes`.
 
 ### Sandboxes on other machines
 
@@ -860,7 +892,7 @@ below.
   `{"box:7722": ["npm", "cargo"]}`. A machine without an entry gets none.
 - `remote.forward_signing`: default `true`. Terminals on a scriptschnell-term server,
   on its own host or in its VMs (`cmdterm://host/path?vm=name`), outside sandboxes
-  and containers, sign commits and tags on this machine, with your GPG or SSH keys,
+  and containers, and those in the sandboxes of projects a desktop shares, sign commits and tags on this machine, with your GPG or SSH keys,
   after asking under `cmdterm.git-sign`, as sandboxes there do. git there gets
   `gpg.program` and `gpg.ssh.program` set to the proxy bridge through
   `GIT_CONFIG_COUNT`, and `CMDTERM_SIGN_PROXY` names a proxy of your key's own on the
@@ -938,7 +970,9 @@ NetBird and Nebula peers by address. Nebula's firewall must let port 22 (SSH) or
   adds its own (`compute` in `state.json`). A project's entry with the same name takes
   the place of the setting's in that project. On both pages **Add one of your machines**
   lists the machines the app knows (paired machines and servers, SSH hosts, the hosts of
-  `~/.ssh/config` and VMs) and adds the picked one with its home as the folder.
+  `~/.ssh/config` and VMs) and adds the picked one with its home as the folder. A project
+  that another desktop shares uses that desktop's environments instead, see
+  `remote.fused` above.
 - `compute[].name`: what agents call it: 1 to 64 letters, digits, `-`, `_` and `.`,
   starting with a letter or digit.
 - `compute[].location`: where it is, written as a project location: `host:~/dir` or
@@ -1535,6 +1569,12 @@ when a background command opens the shared connection first. This takes
 precedence over `~/.ssh/config`. An explicit `-o Compression=no` in the
 SSH target's `options` takes precedence over the app's default. An existing
 shared connection keeps its compression setting until it closes.
+
+It also passes `-o ServerAliveInterval=15` and `-o ServerAliveCountMax=4`, so a
+connection that died while this machine slept or changed networks ends after about a
+minute and the next command opens a new one. Both take precedence over
+`~/.ssh/config` too, and the target's `options` over them. Terminals on a plain SSH host
+end with their connection; those on a remote machine go on.
 
 ## Environment variables
 

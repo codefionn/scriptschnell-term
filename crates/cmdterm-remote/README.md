@@ -322,6 +322,16 @@ after 15 seconds of silence, so a dead network ends the connection within
 about half a minute. A new attach takes the session from the old one, so a
 client that reconnects before the server noticed does not wait.
 
+The clocks behind those keepalives stand still while a computer sleeps. So when
+the wall clock jumps by 10 seconds or more, the client takes that for a wake and
+asks the server for a sign of life at once, which ends a dead connection within
+about 10 seconds. A wake also ends the wait between two attempts, and so does
+another command that is connected already. Terminals of one server share one
+connection: one of them dials, and when that fails the others take its error
+instead of each trying in turn. A machine with several addresses is tried at the
+next one after 400 ms without an answer, and an address where another machine
+answers now, as on a new network, is passed over.
+
 The program does not wait for a client that is gone. One that shows output
 too slowly holds the program up, as a local terminal would, but after 5
 seconds in which it takes nothing the program goes on. A client that reads
@@ -516,6 +526,12 @@ client key's own on loopback. That proxy allows no host and hands signatures to 
 key's clients as a sandbox's proxy does. Servers from before pass the variable on and
 change nothing.
 
+A command in a sandbox of the serving app (`cmdterm-remote:sandbox-run`, see
+[Shared projects](#shared-projects)) gets the same proxy with `"sign": true` in its JSON
+argument. The sandbox's loopback may be its own, so `CMDTERM_SIGN_PROXY` then is
+`unix:PATH`, a socket per project that the sandbox may reach. It never falls back to the
+server's keys: when only clients that do not sign are connected, git fails.
+
 ### SSH agent
 
 `CMDTERM_REMOTE_FORWARD=agent` (or `sign,agent`) gives a terminal on the host
@@ -604,18 +620,34 @@ A desktop's app also sends `machine` with each project: those of its own setting
 how projects run there (`default_runtime`, `jj`, `container_engine`, and the sandbox's
 `network`, `restrict_network`, `allowed_hosts`, `writable`, `hidden`, `pass_env` and
 `memory_percent`). Clients use them for the project in place of their own and cannot
-change them. Paths in the desktop's home start with `~/`. Compute environments and variables
-stay on the device, because a server must not decide those for the people who connect to
-it.
+change them. Paths in the desktop's home start with `~/`.
+
+With `own_settings` in `machine`, the desktop keeps everything else of its projects too.
+`config` then also has `compute`, the project's compute environments, and `answers`, the
+guarded requests allowed or blocked for good. `vars` lists the names of the project's
+variables, never their values, and `runtimes` where the desktop runs each worktree. None of
+it applies on the device. Without the app, and from older desktops, all of this stays on
+the device.
+
+- A command with the variable `CMDTERM_PROJECT_VARS`, `{"project": ROOT, "worktree": PATH}`
+  as JSON, gets the variables of that project in its place. The command's own win, and it
+  never sees that variable.
+- `cmdterm-remote:project-call` hands the JSON on its input to the app and prints the
+  app's answer: `{"project": ROOT, "action": ACTION}` (`Call` in `src/projects.rs`).
+  `set_var` and `remove_var` change a variable. `compute` carries a `/v1/compute` request of
+  a terminal on the device and `place` asks what a compute environment has. The desktop
+  connects to the environment itself, and a copy between it and the terminal does not
+  pass through the device. Closing the channel stops a command.
 
 With `own_sandboxes` in `machine`, the desktop's app starts the project's sandboxes itself.
 A client then opens `cmdterm-remote:sandbox-run` with a JSON argument, the command and its
-arguments: `{"project": ROOT, "worktree": PATH, "sockets": [PATH]}`, where `sockets` are
-forwarded sockets the command may reach. The server asks the app for the sandbox a
+arguments: `{"project": ROOT, "worktree": PATH, "sockets": [PATH], "sign": true}`, where
+`sockets` are forwarded sockets the command may reach and `sign` has commits signed on the
+client (see [Signing](#signing)). The server asks the app for the sandbox a
 terminal of its own would get in that worktree (`ProjectHost::sandbox`) and starts the
 command in it, in a session when the client names one. The real credential files, the
-extensions, the guards and the keys are those of the desktop, and the vault has no part in
-it. The app's questions about the project also go out on
+extensions and the guards are those of the desktop, and so are the signing keys without
+`sign`, as from older clients. The vault has no part in it. The app's questions about the project also go out on
 `cmdterm-remote:sandbox-events`, and the first answer counts; `"done": true` in an answer
 says the client already opened the link in question. A server without the app refuses the
 program, and an older one does not find it, so nothing runs outside a sandbox.

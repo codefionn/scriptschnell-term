@@ -13,9 +13,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cmdterm_env::{Environment, HostedSandbox};
+use cmdterm_env::{Environment, HostedSandbox, ProjectVars};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::{Channel, Outbox};
@@ -23,6 +25,10 @@ use crate::proto::Msg;
 
 /// The program name that asks for the list.
 pub const PROGRAM: &str = "cmdterm-remote:projects";
+
+/// The program name that hands a [`Call`], JSON on its input, to the app that
+/// serves, and prints the [`Answer`] as JSON.
+pub const CALL_PROGRAM: &str = "cmdterm-remote:project-call";
 
 /// One repository on the serving machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +46,21 @@ pub struct SharedProject {
     /// it on every device. `None` from a server without an app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineSettings>,
+    /// The names of the project's environment variables, from a desktop with
+    /// [`MachineSettings::own_settings`]. Their values stay there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<String>,
+    /// Where the desktop runs each worktree it opened: `host`,
+    /// `devcontainer` or `sandbox`. A device starts with the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<(PathBuf, String)>,
 }
 
 /// The settings of a desktop that apply to the projects it shares, in place
 /// of those of the device that shows them. Named as in `settings.json`.
 ///
-/// As with [`ProjectConfig`], what a device allows agents to do without
-/// asking (its guards) is not among them.
+/// What the device itself allows agents to do without asking (the modes of
+/// its guards) is not among them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MachineSettings {
@@ -60,6 +74,11 @@ pub struct MachineSettings {
     /// The desktop's app runs commands of other devices in the sandboxes it
     /// gives its own terminals ([`ProjectHost::sandbox`]).
     pub own_sandboxes: bool,
+    /// The desktop keeps everything else of the project too: its compute
+    /// environments, which it connects to itself, its variables and the
+    /// guarded requests it allows or blocks for good. Its app answers
+    /// [`CALL_PROGRAM`].
+    pub own_settings: bool,
 }
 
 /// The sandbox settings of a [`MachineSettings`]. Paths are on that machine:
@@ -84,6 +103,7 @@ impl Default for MachineSettings {
             container_engine: None,
             sandbox: MachineSandbox::default(),
             own_sandboxes: false,
+            own_settings: false,
         }
     }
 }
@@ -143,9 +163,10 @@ fn known_runtime(name: &str) -> bool {
 /// The settings of a project that belong to the machine it is on, so every
 /// device of its owner works with the same ones. Named as in `state.json`.
 ///
-/// What a device allows agents to do without asking, its compute
-/// environments and the values of variables are not among them: a server
-/// must not decide those for the devices that connect to it.
+/// The values of variables are not among them. Compute environments and the
+/// guarded requests allowed or blocked for good are, from a desktop with
+/// [`MachineSettings::own_settings`]: they apply on that desktop, which
+/// connects to the environments and runs the sandboxes, never on the device.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectConfig {
@@ -166,6 +187,35 @@ pub struct ProjectConfig {
     /// Whether its sandboxes may start containers and VMs. `None` is yes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nested: Option<bool>,
+    /// `None` from a side that does not keep them on the project's machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Vec<SharedCompute>>,
+    /// `None` as for `compute`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Answers>,
+}
+
+/// A compute environment of a project, as the desktop that shares the
+/// project reaches it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedCompute {
+    pub name: String,
+    /// A project location, read on that desktop.
+    pub location: String,
+    /// As `state.json` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+}
+
+/// The guarded requests of a project's sandboxes that pass or are refused
+/// without a question, as pairs of a guard and a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Answers {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<(String, String)>,
 }
 
 /// Most folders a list of a [`ProjectConfig`] may have.
@@ -184,6 +234,25 @@ impl ProjectConfig {
         for list in [&self.writable, &self.readable] {
             if list.len() > MAX_FOLDERS || !list.iter().all(|folder| line(folder)) {
                 return Err("a folder of the sandbox is not valid".into());
+            }
+        }
+        for entry in self.compute.iter().flatten() {
+            let shell = entry.shell.as_deref();
+            if !line(&entry.name)
+                || !line(&entry.location)
+                || !shell.is_none_or(|shell| matches!(shell, "bash" | "pwsh" | "powershell"))
+            {
+                return Err("a compute environment is not valid".into());
+            }
+        }
+        if self.compute.as_ref().is_some_and(|c| c.len() > MAX_FOLDERS) {
+            return Err("there are too many compute environments".into());
+        }
+        if let Some(Answers { allowed, blocked }) = &self.answers {
+            for list in [allowed, blocked] {
+                if list.len() > MAX_ENTRIES || !list.iter().all(|(g, h)| line(g) && line(h)) {
+                    return Err("an allowed or blocked request is not valid".into());
+                }
             }
         }
         Ok(())
@@ -207,6 +276,9 @@ impl ProjectConfig {
             writable: folders("writable"),
             readable: folders("readable"),
             nested: (sandbox.and_then(|s| s.get("nested")?.as_bool())).filter(|nested| !nested),
+            // Only an app can do something with these, see `ProjectHost`.
+            compute: None,
+            answers: None,
         }
     }
 }
@@ -239,6 +311,8 @@ pub fn list(state: &Path) -> Vec<SharedProject> {
                 vcs: project.get("vcs")?.as_str()?.to_owned(),
                 config: Some(ProjectConfig::of_state(project)),
                 machine: None,
+                vars: Vec::new(),
+                runtimes: Vec::new(),
             })
         })
         .collect()
@@ -262,6 +336,78 @@ pub trait ProjectHost: Send + Sync {
         let _ = ask;
         Err("this server starts no sandboxes of its own".into())
     }
+    /// The variables the app gives a terminal of its own in the worktree
+    /// `ask` names. Called on a thread of its own.
+    fn vars(&self, ask: &ProjectVars) -> Result<Vec<(String, String)>, String> {
+        let _ = ask;
+        Ok(Vec::new())
+    }
+    /// Does what `call` asks for. May take as long as the command it runs;
+    /// called on a thread of its own. `gone` is set once the client left.
+    fn call(&self, call: Call, gone: &AtomicBool) -> Result<Answer, String> {
+        let _ = (call, gone);
+        Err("this server keeps no project settings of an app".into())
+    }
+}
+
+/// What a device asks the app of a project's desktop to do, see
+/// [`CALL_PROGRAM`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    /// The project's root on that desktop.
+    pub project: PathBuf,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    SetVar {
+        name: String,
+        value: String,
+    },
+    RemoveVar {
+        name: String,
+    },
+    /// The machine of the compute environment `name` and what it has.
+    Place {
+        name: String,
+    },
+    /// A `/v1/compute` request of a terminal on the device.
+    Compute {
+        worktree: PathBuf,
+        side: Side,
+        method: String,
+        /// With its query.
+        path: String,
+        body: String,
+    },
+}
+
+/// Where on the project's desktop a terminal of a device runs, for its side
+/// of a copy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Host,
+    /// The sandbox [`ProjectHost::sandbox`] gives.
+    Sandbox,
+    /// A devcontainer there, seen from the desktop.
+    Container(Environment),
+}
+
+/// The HTTP answer to an [`Action::Compute`], and for the others its status
+/// and a JSON body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub status: u16,
+    /// The body is plain text, not JSON.
+    #[serde(default)]
+    pub text: bool,
+    pub body: String,
+    /// The exit status of a command whose output is the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<String>,
 }
 
 /// A sandbox of the serving app for one command, see
@@ -390,6 +536,8 @@ pub fn check(name: &str, root: &str, vcs: &str) -> Result<SharedProject, String>
         vcs: vcs.to_owned(),
         config: Some(ProjectConfig::default()),
         machine: None,
+        vars: Vec::new(),
+        runtimes: Vec::new(),
     })
 }
 
@@ -418,6 +566,96 @@ pub fn configure(
         &["configure", &root.to_string_lossy(), &config],
         timeout,
     )
+}
+
+/// Longest input of a [`CALL_PROGRAM`] channel, and longest answer a client
+/// takes.
+const CALL_LIMIT: usize = 16 << 20;
+
+/// The bytes of an answer per message.
+const CALL_CHUNK: usize = 256 << 10;
+
+/// Hands `call` to the app on the remote machine `env`. Gives up after
+/// `timeout` or once `stop` returns true, which ends the call there too.
+pub fn call(
+    env: &Environment,
+    call: &Call,
+    timeout: Duration,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Answer> {
+    let input = serde_json::to_vec(call).map_err(io::Error::other)?;
+    let output =
+        (env.command(CALL_PROGRAM)).output_bounded_with_input(input, timeout, CALL_LIMIT, stop)?;
+    if output.timed_out {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
+    }
+    if output.code != Some(0) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(crate::sanitize_terminal_text(
+            stderr.trim(),
+        )));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Channel `id` of a [`CALL_PROGRAM`] open, answered by `host`.
+pub(crate) fn open_call(id: u32, host: Arc<dyn ProjectHost>, out: Outbox) -> Box<dyn Channel> {
+    Box::new(Calling {
+        id,
+        input: Vec::new(),
+        start: Some((host, out)),
+        gone: Arc::default(),
+    })
+}
+
+/// Reads a [`Call`] until its input ends, then runs it on a thread.
+struct Calling {
+    id: u32,
+    input: Vec<u8>,
+    start: Option<(Arc<dyn ProjectHost>, Outbox)>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Channel for Calling {
+    fn input(&mut self, data: Vec<u8>) {
+        // One that is too long is cut, and no valid call then.
+        let room = CALL_LIMIT.saturating_sub(self.input.len());
+        self.input.extend_from_slice(&data[..data.len().min(room)]);
+    }
+
+    fn close_input(&mut self) {
+        let Some((host, out)) = self.start.take() else {
+            return;
+        };
+        let (id, gone) = (self.id, Arc::clone(&self.gone));
+        let input = std::mem::take(&mut self.input);
+        std::thread::spawn(move || {
+            let answer = serde_json::from_slice(&input)
+                .map_err(|error| format!("no call: {error}"))
+                .and_then(|call| host.call(call, &gone))
+                .and_then(|answer| serde_json::to_vec(&answer).map_err(|e| e.to_string()));
+            let code = match answer {
+                Ok(json) => {
+                    for chunk in json.chunks(CALL_CHUNK) {
+                        let _ = out.send(Msg::Data(id, chunk.to_vec()));
+                    }
+                    0
+                }
+                Err(error) => {
+                    let _ = out.send(Msg::Stderr(id, format!("{error}\n").into_bytes()));
+                    1
+                }
+            };
+            let _ = out.send(Msg::Exit(id, code));
+        });
+    }
+
+    fn resize(&mut self, _cols: u16, _rows: u16) {}
+
+    fn kill(&mut self) {
+        self.gone.store(true, Ordering::Release);
+    }
 }
 
 fn run(env: &Environment, args: &[&str], timeout: Duration) -> io::Result<()> {

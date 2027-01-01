@@ -324,6 +324,10 @@ pub struct HostedSandbox {
     /// client's control socket. Filled in when a command starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sockets: Vec<PathBuf>,
+    /// Commits and tags are signed on the client, with its keys. Servers
+    /// from before sign with the keys of their machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign: bool,
 }
 
 fn yes() -> bool {
@@ -3051,6 +3055,7 @@ mod tests {
                 project: "/srv/p".into(),
                 worktree: "/srv/p-fix".into(),
                 sockets: Vec::new(),
+                sign: false,
             }),
         )));
         let Environment::Sandbox(target) = &env else {

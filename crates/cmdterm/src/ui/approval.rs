@@ -106,7 +106,10 @@ impl Workspace {
             if !change(project) {
                 return;
             }
-            inner.runtimes.share_always_allowed(project);
+            // Those of a project another desktop owns apply there.
+            if !project.owned() {
+                inner.runtimes.share_always_allowed(project);
+            }
             inner.dirty.settings = true;
         }
         self.save();

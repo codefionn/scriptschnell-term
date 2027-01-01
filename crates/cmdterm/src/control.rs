@@ -107,7 +107,7 @@ mod settings;
 mod windows;
 
 pub use changes::{ChangeEntry, TOOLS as BUILTIN_TOOLS};
-pub use compute::ComputeConfig;
+pub use compute::{ComputeConfig, Computes, Owner};
 
 /// How long `apply` waits for the user before it gives up.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -482,15 +482,8 @@ struct State {
     tool_answers: Vec<(u64, crate::ext::ToolResult)>,
     /// The change requests of worktrees and the ones agents watch.
     changes: changes::Changes,
-    /// The compute environments agents may use.
-    compute: ComputeConfig,
     /// Where each terminal runs, by token, for its side of a copy.
     envs: HashMap<String, cmdterm_env::Environment>,
-    /// How each compute environment runs commands, by location and shell
-    /// setting, once found.
-    shells: HashMap<String, compute::Shell>,
-    /// The memory and cores of each, by the same key, once found.
-    rooms: HashMap<String, compute::Room>,
 }
 
 /// A call of an extension's tool, for the UI thread to run.
@@ -513,6 +506,8 @@ pub struct Control {
     socket: PathBuf,
     extensions_dir: PathBuf,
     state: Mutex<State>,
+    /// The compute environments agents may use.
+    computes: Computes,
     answered: Condvar,
     /// Notified when a message arrives, an agent leaves or a lock frees.
     bus_changed: Condvar,
@@ -540,6 +535,7 @@ impl Control {
             socket,
             extensions_dir,
             state: Mutex::default(),
+            computes: Computes::default(),
             answered: Condvar::new(),
             bus_changed: Condvar::new(),
             changes_changed: Condvar::new(),
@@ -813,12 +809,19 @@ impl Control {
             Err(message) => return Response::error(400, &message),
         };
         let shared = (terminal.project_id).is_some_and(|id| self.lock().shared.contains_key(&id));
-        // All of the sandbox is the desktop's where its app starts it.
-        let hosted = (terminal.project_id).is_some_and(|id| {
-            (self.lock().shared.get(&id))
-                .is_some_and(|report| report["own_sandboxes"] == json!(true))
-        });
-        let theirs = |key: &&str| of_machine(key) || (hosted && key.starts_with("sandbox."));
+        // All of the sandbox is the desktop's where its app starts it, and
+        // so are the compute environments where it connects to them.
+        let says = |what: &str| {
+            (terminal.project_id).is_some_and(|id| {
+                (self.lock().shared.get(&id)).is_some_and(|report| report[what] == json!(true))
+            })
+        };
+        let (hosted, owned) = (says("own_sandboxes"), says("own_settings"));
+        let theirs = |key: &&str| {
+            of_machine(key)
+                || (hosted && key.starts_with("sandbox."))
+                || (owned && *key == "compute")
+        };
         if shared && let Some(key) = ops.iter().map(SettingOp::path).find(theirs) {
             return Response::error(
                 409,

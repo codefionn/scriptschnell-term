@@ -27,20 +27,26 @@
 //! engine and what sandboxes may reach. They apply to its projects here in
 //! place of this machine's ([`Project::machine`]) and are only changed there.
 //!
+//! Such a desktop owns its projects ([`Project::owned`]): it also connects to
+//! their compute environments, and keeps their variables and the requests
+//! allowed or blocked for good. This machine shows them and sends changes
+//! there, but uses none of them itself, and its own from before give way.
+//!
 //! [`Project::fused`]: crate::state::Project::fused
 //! [`Project::machine`]: crate::state::Project::machine
+//! [`Project::owned`]: crate::state::Project::owned
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use cmdterm_env::{Environment, RemoteTarget};
-use cmdterm_remote::projects::{self, MachineSettings, ProjectConfig, SharedProject};
+use cmdterm_remote::projects::{self, Action, Call, MachineSettings, ProjectConfig, SharedProject};
 use schnellui::RedrawSignal;
 
 use crate::ext::Event;
 use crate::machines::Shared;
-use crate::state::{FusedMachine, PanelSpec, Project};
+use crate::state::{FusedMachine, PanelSpec, Project, Runtime};
 use crate::vcs::VcsKind;
 use crate::workspace::{Workspace, project_storage_id};
 
@@ -80,6 +86,8 @@ pub struct Fusion {
     kick: Option<mpsc::Sender<()>>,
     /// Project settings on their way to their machine, by project.
     sent: std::collections::HashMap<u64, ProjectConfig>,
+    /// What machines did not take, for the UI thread to say.
+    problems: Arc<Mutex<Vec<String>>>,
 }
 
 /// What to do about the settings of a project after its machine answered.
@@ -358,7 +366,7 @@ impl Workspace {
                         gone.push(project.id);
                     }
                     // Nobody asks the machine for them any more.
-                    project.machine = None;
+                    project.set_machine(None);
                 }
                 gone
             }
@@ -407,6 +415,12 @@ impl Workspace {
     /// closed: their programs run on that machine, and forgetting the
     /// project would end them.
     pub(crate) fn apply_fusion(&self) {
+        let problems = std::mem::take(
+            &mut *(self.borrow().fusion.problems.lock()).unwrap_or_else(|e| e.into_inner()),
+        );
+        for problem in problems {
+            self.toast_failed(problem);
+        }
         let listings = self.borrow().fusion.found.get();
         self.apply_configs(&listings);
         let mut added = Vec::new();
@@ -460,7 +474,8 @@ impl Workspace {
                     );
                     if let Some(new) = inner.state.project_mut(id) {
                         new.fused = true;
-                        new.machine = checked_machine(&listing.address, project).cloned();
+                        new.set_machine(checked_machine(&listing.address, project).cloned());
+                        take_owned(new, project, |_| false);
                         if let Some(config) = &project.config
                             && config.check().is_ok()
                         {
@@ -537,18 +552,40 @@ impl Workspace {
                     let machine = checked_machine(&listing.address, listed);
                     if project.machine.as_ref() != machine {
                         let jj = project.uses_jj(inner.settings.jj);
-                        project.machine = machine.cloned();
+                        project.set_machine(machine.cloned());
                         machines = true;
                         if project.uses_jj(inner.settings.jj) != jj {
                             reread.push(project.id);
                         }
                     }
+                    let live = inner.live.get(&project.id);
+                    machines |= take_owned(project, listed, |path| {
+                        live.is_some_and(|worktrees| worktrees.contains_key(path))
+                    });
                     let Some(there) =
                         (listed.config.as_ref()).filter(|config| config.check().is_ok())
                     else {
                         continue;
                     };
                     inner.fusion.sent.remove(&project.id);
+                    let first =
+                        (project.shared_config.as_ref()).is_none_or(|c| c.compute.is_none());
+                    if project.owned() && there.compute.is_some() && first {
+                        machines = true;
+                        for entry in project.adopt(there) {
+                            crate::logs::info(
+                                "remote",
+                                format!(
+                                    "{} keeps the compute environments of {} now; the one here, \
+                                     {} at {}, no longer applies",
+                                    listing.address,
+                                    project.root.display(),
+                                    entry.name,
+                                    entry.location
+                                ),
+                            );
+                        }
+                    }
                     let here = project.config();
                     match compare(&here, project.shared_config.as_ref(), there) {
                         Sync::Agree => {
@@ -606,11 +643,57 @@ impl Workspace {
                 }
             }
             inner.dirty.settings |= inner.settings_ui.open;
+            if project.env.is_local() {
+                inner.runtimes.share_always_allowed(project);
+            }
+            inner.publish_compute();
             jj
         };
         if jj {
             self.reread_project(id);
         }
+    }
+
+    /// Changes variable `name` of project `id` on the desktop that owns the
+    /// project, with `action`. Returns whether one does. Its name is added
+    /// here or, without `set`, removed at once; the desktop's next answer
+    /// settles it.
+    pub(crate) fn change_owner_var(
+        &self,
+        id: u64,
+        name: &str,
+        set: bool,
+        action: impl FnOnce() -> Action,
+    ) -> bool {
+        {
+            let mut inner = self.borrow_mut();
+            let inner = &mut *inner;
+            let tr = inner.tr;
+            let Some(project) = inner.state.project_mut(id).filter(|p| p.owned()) else {
+                return false;
+            };
+            project.owner_vars.retain(|known| known != name);
+            if set {
+                project.owner_vars.push(name.to_owned());
+            }
+            let env = project.env.clone();
+            let call = Call {
+                project: project.root.clone(),
+                action: action(),
+            };
+            let text = if set {
+                (tr.toast_project_env_owner)(name, env.label())
+            } else {
+                (tr.toast_project_env_removed)(name)
+            };
+            let kick = inner.fusion.kick.clone();
+            let problems = inner.fusion.problems.clone();
+            inner.toast(false, text);
+            inner.dirty.settings = true;
+            send_call(env, call, problems, kick, tr.project_env_owner_failed);
+        }
+        self.save();
+        true
     }
 
     /// Sends the settings of remote projects that changed here to their
@@ -677,6 +760,71 @@ fn send_config(
     );
 }
 
+/// Hands `call` to the app on its machine on a thread, then asks the machines
+/// again through `kick`, whose answer brings `problems` to the UI thread.
+fn send_call(
+    env: Environment,
+    call: Call,
+    problems: Arc<Mutex<Vec<String>>>,
+    kick: Option<mpsc::Sender<()>>,
+    failed: fn(&str, &str) -> String,
+) {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let answer = projects::call(&env, &call, ASK_TIMEOUT, &|| false);
+        if let Err(error) = answer {
+            let text = failed(env.label(), &error.to_string());
+            crate::logs::error("remote", &text);
+            problems
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(text);
+        }
+        if let Some(kick) = kick {
+            let _ = kick.send(());
+        }
+    });
+}
+
+/// Takes over the names of the variables and the runtimes of worktrees that
+/// the desktop which owns `project` listed with it. A worktree that is `live`
+/// or has terminals there keeps its runtime until they are closed. Returns
+/// whether anything changed.
+fn take_owned(
+    project: &mut Project,
+    listed: &SharedProject,
+    live: impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    if !project.owned() {
+        return false;
+    }
+    let mut changed = project.owner_vars != listed.vars;
+    project.owner_vars.clone_from(&listed.vars);
+    for (path, name) in &listed.runtimes {
+        let Some(runtime) = Runtime::from_id(name) else {
+            continue;
+        };
+        let here = project.worktrees.iter_mut().find(|w| w.path == *path);
+        if project.owner_runtimes.contains(&(path.clone(), runtime))
+            || live(path)
+            || here.as_ref().is_some_and(|w| worktree_has_sessions(w))
+        {
+            continue;
+        }
+        if let Some(here) = here {
+            here.runtime = runtime;
+        }
+        project.owner_runtimes.retain(|(known, _)| known != path);
+        project.owner_runtimes.push((path.clone(), runtime));
+        changed = true;
+    }
+    let before = project.owner_runtimes.len();
+    (project.owner_runtimes).retain(|(path, _)| listed.runtimes.iter().any(|(p, _)| p == path));
+    changed || project.owner_runtimes.len() != before
+}
+
 /// The settings the machine at `address` sent with `project`. Ones that are
 /// not valid count as none.
 fn checked_machine<'a>(address: &str, project: &'a SharedProject) -> Option<&'a MachineSettings> {
@@ -695,11 +843,11 @@ fn checked_machine<'a>(address: &str, project: &'a SharedProject) -> Option<&'a 
 
 /// Whether terminals of `project` run in sessions on its machine.
 fn has_sessions(project: &Project) -> bool {
-    (project
-        .worktrees
-        .iter()
-        .flat_map(|worktree| &worktree.panels))
-    .any(|panel| {
+    project.worktrees.iter().any(worktree_has_sessions)
+}
+
+fn worktree_has_sessions(worktree: &crate::state::WorktreeConfig) -> bool {
+    worktree.panels.iter().any(|panel| {
         matches!(
             panel,
             PanelSpec::Terminal {
@@ -731,6 +879,8 @@ mod tests {
             vcs: "git".into(),
             config: None,
             machine: None,
+            vars: Vec::new(),
+            runtimes: Vec::new(),
         }
     }
 
@@ -992,6 +1142,145 @@ mod tests {
             request(&project())
                 .allowed_hosts
                 .contains(&"here.example".to_owned())
+        );
+    }
+
+    /// A desktop that keeps the settings of its projects keeps all of them:
+    /// this machine shows them, sends changes and applies none itself.
+    #[test]
+    fn a_shared_project_belongs_to_its_machine() {
+        use crate::state::{ComputeEnv, GuardEntry, Runtime};
+        use cmdterm_remote::projects::{Answers, SharedCompute};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::new(
+            StateStore::new(root.join("state.json")),
+            SettingsStore::new(root.join("settings.json")),
+            &root.join("extensions"),
+        );
+        ws.borrow_mut().settings.remote.fused.push(FusedMachine {
+            address: ADDRESS.into(),
+            hidden: Vec::new(),
+        });
+        let project = || ws.borrow().state.projects[0].clone();
+        let (app, wt) = (Path::new("/srv/app"), Path::new("/srv/wt"));
+        let entry = |name: &str| ComputeEnv {
+            name: name.into(),
+            location: format!("{name}:~"),
+            shell: None,
+        };
+        let listed = |compute: &[&str], runtime: &str| SharedProject {
+            config: Some(ProjectConfig {
+                compute: Some(
+                    (compute.iter())
+                        .map(|name| SharedCompute {
+                            name: (*name).into(),
+                            location: format!("{name}:~"),
+                            shell: None,
+                        })
+                        .collect(),
+                ),
+                answers: Some(Answers {
+                    allowed: vec![("cmdterm.git-push".into(), "there.example".into())],
+                    blocked: Vec::new(),
+                }),
+                ..ProjectConfig::default()
+            }),
+            machine: Some(MachineSettings {
+                own_sandboxes: true,
+                own_settings: true,
+                ..MachineSettings::default()
+            }),
+            vars: vec!["TOKEN".into()],
+            runtimes: vec![(app.into(), runtime.into()), (wt.into(), "host".into())],
+            ..shared("app", "/srv/app")
+        };
+
+        // What was set here before gives way, also what the machine's older
+        // version had agreed to.
+        answer(&ws, vec![shared("app", "/srv/app")]);
+        let id = project().id;
+        {
+            let mut inner = ws.borrow_mut();
+            let project = inner.state.project_mut(id).unwrap();
+            project.shared_config = Some(ProjectConfig::default());
+            project.compute = vec![entry("mine")];
+            project.always_allowed = vec![GuardEntry {
+                guard: "cmdterm.git-push".into(),
+                host: "here.example".into(),
+            }];
+            project.env_vars = vec![crate::state::ProjectEnvVar {
+                name: "MINE".into(),
+                value: Some("1".into()),
+            }];
+            project.worktree_mut(app).runtime = Runtime::Sandbox;
+        }
+        assert!(!project().owned());
+        assert_eq!(project().config(), ProjectConfig::default());
+        answer(&ws, vec![listed(&["gpu"], "host")]);
+        assert!(project().owned());
+        assert_eq!(project().compute, [entry("gpu")]);
+        assert_eq!(project().always_allowed[0].host, "there.example");
+        assert!(ws.borrow().fusion.sent.is_empty());
+        assert!(ws.compute_choices(Some(id)).is_empty());
+
+        // Worktrees run where they run there.
+        assert_eq!(project().worktree(app).unwrap().runtime, Runtime::Host);
+        assert_eq!(project().owner_runtime(wt), Some(Runtime::Host));
+        // A choice made here stays until the machine changes its own.
+        let choose = |runtime| {
+            let mut inner = ws.borrow_mut();
+            inner.state.projects[0].worktree_mut(app).runtime = runtime;
+        };
+        choose(Runtime::Devcontainer);
+        answer(&ws, vec![listed(&["gpu"], "host")]);
+        let runtime = || project().worktree(app).unwrap().runtime;
+        assert_eq!(runtime(), Runtime::Devcontainer);
+        answer(&ws, vec![listed(&["gpu"], "sandbox")]);
+        assert_eq!(runtime(), Runtime::Sandbox);
+
+        // Terminals ask that machine for the variables. A change goes there.
+        let asked = || {
+            let mut vars = ws.borrow().worktree_env_vars(id, app);
+            let ask = cmdterm_env::ProjectVars::take(&mut vars).unwrap().unwrap();
+            assert!(vars.is_empty(), "{vars:?}");
+            ask.names
+        };
+        assert_eq!(asked(), ["TOKEN"]);
+        ws.set_project_env_var(id, "NEW", "secret");
+        ws.remove_project_env_var(id, "TOKEN");
+        assert_eq!(asked(), ["NEW"]);
+        ws.borrow_mut().state.active_project = Some(id);
+        ws.open_project_settings();
+        let page = crate::build_app(&ws, crate::tests::VIEWPORT).a11y_json();
+        for text in [
+            "\"NEW\"",
+            "127.0.0.1:1 keeps this list",
+            "Kept on 127.0.0.1:1",
+        ] {
+            assert!(page.contains(text), "{text} missing");
+        }
+        assert!(!page.contains("\"MINE\""));
+        assert_eq!(project().env_vars.len(), 1);
+        let saved = std::fs::read_to_string(root.join("state.json")).unwrap();
+        assert!(!saved.contains("secret"));
+
+        // So does a change of the compute environments.
+        ws.remove_compute_env(Some(id), "gpu");
+        let sent = ws.borrow().fusion.sent.get(&id).cloned().unwrap();
+        assert_eq!(sent.compute, Some(Vec::new()));
+        answer(&ws, vec![listed(&["gpu"], "sandbox")]);
+        assert!(project().compute.is_empty());
+        answer(&ws, vec![listed(&["ci"], "sandbox")]);
+        assert_eq!(project().compute, [entry("ci")]);
+
+        // Without that machine's settings nothing of it applies here.
+        answer(&ws, vec![shared("app", "/srv/app")]);
+        assert!(!project().owned());
+        assert!(project().compute.is_empty() && project().always_allowed.is_empty());
+        assert_eq!(
+            ws.borrow().worktree_env_vars(id, app),
+            [("MINE".to_owned(), "1".to_owned())]
         );
     }
 

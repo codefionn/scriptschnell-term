@@ -5241,7 +5241,7 @@ mod tests {
         control.publish_compute(crate::control::ComputeConfig {
             global: vec![env("box", &remote), env("other", &here)],
             projects: std::collections::HashMap::from([(2, vec![env("mine", &here)])]),
-            ssh_program: None,
+            ..Default::default()
         });
         let token = control.register(crate::control::Terminal {
             project_id: Some(1),

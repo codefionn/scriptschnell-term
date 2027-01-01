@@ -92,7 +92,7 @@ pub use server::{
     LinkOpener, LoginSink, LoginToken, NetworkProxy, Refusal, RefusalLog, login_fake_name,
     sign_here,
 };
-pub use sign::{GIT_SIGN_GUARD, RemoteSigner, SIGN_PROXY_VAR, SignJob, SignOutput};
+pub use sign::{GIT_SIGN_GUARD, RemoteSigner, SIGN_PROXY_VAR, SIGN_SOCKET, SignJob, SignOutput};
 
 /// The host name programs in a sandbox ask the proxy to open a link at, as
 /// `GET http://open.scriptschnell-term.invalid/open?url=LINK` over plain

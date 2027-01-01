@@ -21,14 +21,17 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use cmdterm_env::{Environment, HostedSandbox, RemoteTarget};
+use cmdterm_env::{Environment, HostedSandbox, ProjectVars, RemoteTarget};
 use cmdterm_remote::book::{Book, Kind, Machine};
 use cmdterm_remote::enroll::Change;
-use cmdterm_remote::projects::{self, HostedRun, ProjectConfig, ProjectHost, SharedProject};
+use cmdterm_remote::projects::{
+    self, Action, Answer, Call, HostedRun, ProjectConfig, ProjectHost, SharedProject, Side,
+};
 use schnellui::RedrawSignal;
 
+use crate::control::{ComputeConfig, Computes};
 use crate::runtime::TermEnv;
-use crate::state::SettingsStore;
+use crate::state::{AppState, Project, SettingsStore, StateStore};
 use crate::vcs::VcsKind;
 use crate::workspace::Workspace;
 
@@ -52,6 +55,11 @@ enum Request {
     Remove(PathBuf),
     Configure(PathBuf, ProjectConfig),
     Sandbox(Box<SandboxAsk>),
+    /// Sets the named variable of the project, or without a value removes
+    /// it. Answers once that is saved.
+    SetVar(PathBuf, String, Option<String>, Sender<()>),
+    /// The variables of a terminal.
+    Vars(ProjectVars, Sender<Vec<(String, String)>>),
 }
 
 /// A command another device starts in one of this app's sandboxes.
@@ -73,16 +81,26 @@ pub struct ServedProjects {
     joined: AtomicBool,
     state: PathBuf,
     settings: PathBuf,
+    ssh_program: Option<String>,
+    /// The compute environments of shared projects, which this machine
+    /// connects to for the terminals of other devices.
+    computes: Computes,
     wake: Arc<OnceLock<RedrawSignal>>,
 }
 
 impl ServedProjects {
     /// Shares the projects of `state`, a `state.json`, with the settings of
     /// `settings`, a `settings.json`.
-    pub fn new(state: PathBuf, settings: PathBuf, wake: Arc<OnceLock<RedrawSignal>>) -> Arc<Self> {
+    pub fn new(
+        state: PathBuf,
+        settings: PathBuf,
+        ssh_program: Option<String>,
+        wake: Arc<OnceLock<RedrawSignal>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state,
             settings,
+            ssh_program,
             wake,
             ..Self::default()
         })
@@ -109,8 +127,28 @@ impl ServedProjects {
     }
 }
 
+/// The project of `state` at `root` on this machine.
+fn local_project<'a>(state: &'a AppState, root: &std::path::Path) -> Option<&'a Project> {
+    (state.projects.iter())
+        .find(|p| !p.is_global() && p.env == Environment::Local && p.root == root)
+}
+
 /// [`ServedProjects`] as the server sees it.
 pub struct AppProjects(pub Arc<ServedProjects>);
+
+impl AppProjects {
+    /// Adds to `project` what only this app keeps of it.
+    fn add_own_settings(state: &AppState, project: &mut SharedProject) {
+        let Some(own) = local_project(state, &project.root) else {
+            return;
+        };
+        project.config = Some(own.owner_config());
+        project.vars = own.env_vars.iter().map(|var| var.name.clone()).collect();
+        project.runtimes = (own.worktrees.iter())
+            .map(|worktree| (worktree.path.clone(), worktree.runtime.id().to_owned()))
+            .collect();
+    }
+}
 
 impl ProjectHost for AppProjects {
     fn list(&self) -> Vec<SharedProject> {
@@ -133,7 +171,12 @@ impl ProjectHost for AppProjects {
                 let mut machine = settings.shared(home.as_deref());
                 // Other systems reach a Windows sandbox's shell differently.
                 machine.own_sandboxes = cfg!(not(windows));
+                let state = StateStore::new(&self.0.state).load();
+                machine.own_settings = machine.own_sandboxes && state.is_ok();
                 for project in &mut list {
+                    if let (true, Ok(state)) = (machine.own_settings, &state) {
+                        Self::add_own_settings(state, project);
+                    }
                     project.machine = Some(machine.clone());
                 }
             }
@@ -181,6 +224,80 @@ impl ProjectHost for AppProjects {
             answer => answer,
         }
         .unwrap_or_else(|_| Err("the app on this machine did not start the sandbox".into()))
+    }
+
+    fn vars(&self, ask: &ProjectVars) -> Result<Vec<(String, String)>, String> {
+        let (reply, answer) = mpsc::channel();
+        self.0.push(Request::Vars(ask.clone(), reply));
+        (answer.recv_timeout(TAKE_TIMEOUT))
+            .map_err(|_| "the app on this machine did not say the project's variables".into())
+    }
+
+    fn call(&self, call: Call, gone: &AtomicBool) -> Result<Answer, String> {
+        let served = &self.0;
+        // Read fresh: both files are saved with every change.
+        let state = (StateStore::new(&served.state).load()).map_err(|e| e.to_string())?;
+        let root = call.project;
+        let project = local_project(&state, &root)
+            .ok_or_else(|| format!("{} is not shared here", root.display()))?;
+        let set_var = |name: String, value: Option<String>| {
+            let (reply, answer) = mpsc::channel();
+            served.push(Request::SetVar(root.clone(), name, value, reply));
+            (answer.recv_timeout(TAKE_TIMEOUT))
+                .map_err(|_| "the app on this machine did not change the variable".to_owned())?;
+            Ok(Answer {
+                status: 200,
+                body: "{}".into(),
+                ..Answer::default()
+            })
+        };
+        let computes = || -> Result<&Computes, String> {
+            let settings = (SettingsStore::new(&served.settings).load())
+                .map_err(|e| format!("the settings cannot be read: {e}"))?;
+            served.computes.publish(ComputeConfig {
+                global: settings.compute,
+                projects: (state.projects.iter())
+                    .map(|project| (project.id, project.compute.clone()))
+                    .collect(),
+                ssh_program: served.ssh_program.clone(),
+                ..ComputeConfig::default()
+            });
+            Ok(&served.computes)
+        };
+        match call.action {
+            Action::SetVar { name, value } => {
+                if !crate::project_env::valid_var_name(&name) || value.contains('\0') {
+                    return Err("the variable is not valid".into());
+                }
+                set_var(name, Some(value))
+            }
+            Action::RemoveVar { name } => set_var(name, None),
+            Action::Place { name } => Ok(computes()?.place_answer(project.id, &name)),
+            Action::Compute {
+                worktree,
+                side,
+                method,
+                path,
+                body,
+            } => {
+                let own = || match &side {
+                    Side::Host => Ok((Environment::Local, None)),
+                    Side::Sandbox => {
+                        let run = self.sandbox(&HostedSandbox {
+                            project: root.clone(),
+                            worktree: worktree.clone(),
+                            sockets: Vec::new(),
+                            sign: false,
+                        })?;
+                        Ok((run.env, run.keep))
+                    }
+                    Side::Container(env @ Environment::Container(_)) => Ok((env.clone(), None)),
+                    Side::Container(_) => Err("no container".to_owned()),
+                };
+                let id = project.id;
+                Ok(computes()?.answer(id, &worktree, &own, &method, &path, body, gone))
+            }
+        }
     }
 }
 
@@ -305,6 +422,21 @@ impl Workspace {
                     }
                 }
                 Request::Sandbox(ask) => self.start_hosted(&served, *ask),
+                Request::SetVar(root, name, value, reply) => {
+                    if let Some(id) = self.shared_project(&root) {
+                        match value {
+                            Some(value) => self.set_project_env_var(id, &name, &value),
+                            None => self.remove_project_env_var(id, &name),
+                        }
+                    }
+                    let _ = reply.send(());
+                }
+                Request::Vars(ask, reply) => {
+                    let id = self.shared_project(&ask.project);
+                    let vars = id.map(|id| self.borrow().worktree_env_vars(id, &ask.worktree));
+                    // Whoever asked may have given up.
+                    let _ = reply.send(vars.unwrap_or_default());
+                }
             }
         }
         if changed {
@@ -374,9 +506,7 @@ impl Workspace {
 
     /// The local project at `root`.
     fn shared_project(&self, root: &std::path::Path) -> Option<u64> {
-        (self.borrow().state.projects.iter())
-            .find(|p| !p.is_global() && p.env == Environment::Local && p.root == root)
-            .map(|p| p.id)
+        local_project(&self.borrow().state, root).map(|p| p.id)
     }
 
     /// Shows the projects of every machine in the book that the user wants
@@ -488,6 +618,8 @@ impl Workspace {
             vcs: vcs_name(vcs).to_owned(),
             config: None,
             machine: None,
+            vars: Vec::new(),
+            runtimes: Vec::new(),
         };
         std::thread::spawn(move || {
             if let Err(error) = projects::add(&env, &project, REGISTER_TIMEOUT) {

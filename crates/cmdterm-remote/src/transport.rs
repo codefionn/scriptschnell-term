@@ -10,7 +10,7 @@
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -29,6 +29,50 @@ pub fn keep_alive(stream: &std::net::TcpStream) {
     let _ = sockopt::set_tcp_keepcnt(stream, 3);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _ = sockopt::set_tcp_user_timeout(stream, 30_000);
+}
+
+/// Finds out within about ten seconds whether the peer is still there, for a
+/// machine that just woke up. The timers of [`keep_alive`] stand still while
+/// it sleeps, so they alone would take their whole half minute after that.
+/// Call [`keep_alive`] again once [`PROBE`] is over.
+pub fn probe(stream: &std::net::TcpStream) {
+    use rustix::net::sockopt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sockopt::set_tcp_user_timeout(stream, 10_000);
+    let _ = sockopt::set_tcp_keepcnt(stream, 5);
+    let _ = sockopt::set_tcp_keepintvl(stream, Duration::from_secs(2));
+    let _ = sockopt::set_tcp_keepidle(stream, Duration::from_secs(1));
+}
+
+/// How long [`probe`]'s settings stay.
+pub const PROBE: Duration = Duration::from_secs(30);
+
+/// Notices that the machine slept: between two looks that should be about a
+/// second apart, the wall clock went much further. A clock that was set
+/// looks the same, so what follows from it must do no harm then.
+pub struct Wakes {
+    seen: SystemTime,
+}
+
+/// The gap between two looks that counts as sleep.
+const SLEPT: Duration = Duration::from_secs(10);
+
+impl Default for Wakes {
+    fn default() -> Self {
+        Self {
+            seen: SystemTime::now(),
+        }
+    }
+}
+
+impl Wakes {
+    /// Whether the machine slept since the last look.
+    pub fn woke(&mut self) -> bool {
+        let now = SystemTime::now();
+        let gap = now.duration_since(self.seen).unwrap_or_default();
+        self.seen = now;
+        gap >= SLEPT
+    }
 }
 
 /// Runs `expire` unless the returned guard is dropped within `limit`.
@@ -204,6 +248,11 @@ impl<S> SealedReader<S> {
     pub fn new(stream: S, key: SealKey) -> Self {
         Self { stream, key }
     }
+
+    /// The stream the frames come from.
+    pub fn stream(&self) -> &S {
+        &self.stream
+    }
 }
 
 impl<S: Read + Send> FrameRead for SealedReader<S> {
@@ -340,6 +389,18 @@ mod tests {
         let mut reader = Plain(io::Cursor::new(bytes));
         let error = reader.read_frame(&mut Vec::new()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_jump_of_the_wall_clock_is_a_wake() {
+        let mut wakes = Wakes::default();
+        assert!(!wakes.woke());
+        wakes.seen -= Duration::from_secs(60);
+        assert!(wakes.woke());
+        assert!(!wakes.woke(), "once per sleep");
+        // Set back: no sleep.
+        wakes.seen += Duration::from_secs(60);
+        assert!(!wakes.woke());
     }
 
     #[test]

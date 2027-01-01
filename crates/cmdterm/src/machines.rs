@@ -948,8 +948,13 @@ impl Workspace {
         // and add its projects.
         server.set_personal(true);
         let settings = self.borrow().settings_store.path().to_path_buf();
-        let projects =
-            crate::served::ServedProjects::new(paths.app_state(), settings, self.redraw_handle());
+        let ssh_program = self.borrow().ssh_program().map(str::to_owned);
+        let projects = crate::served::ServedProjects::new(
+            paths.app_state(),
+            settings,
+            ssh_program,
+            self.redraw_handle(),
+        );
         server.set_project_host(Arc::new(crate::served::AppProjects(projects.clone())));
         let hook = projects.clone();
         server.set_on_change(Arc::new(move |change| hook.changed(change)));
@@ -2424,9 +2429,13 @@ impl Workspace {
             let form = &inner.settings_ui.machines.form;
             let name = form.compute_name.trim().to_owned();
             let location = form.compute_location.trim().to_owned();
+            // The desktop that owns the project may have an extension for a
+            // scheme that is unknown here.
+            let owned = (project.and_then(|id| inner.state.project(id))).is_some_and(|p| p.owned());
+            let theirs = owned && location.contains("://") && !location.contains(char::is_control);
             let problem = if !crate::state::valid_compute_name(&name) {
                 Some(tr.compute_invalid_name)
-            } else if crate::workspace::parse_location(&location).is_none() {
+            } else if !theirs && crate::workspace::parse_location(&location).is_none() {
                 Some(tr.compute_invalid_location)
             } else {
                 None
@@ -2478,8 +2487,15 @@ impl Workspace {
 
     /// The machines the user has that are no compute environment of project
     /// `project` or the settings yet: VMs, the Remote machines page's and
-    /// the hosts of `~/.ssh/config`. Cold: reads small files.
+    /// the hosts of `~/.ssh/config`. None for a project another desktop
+    /// owns: that one connects, and it need not know this one's machines.
+    /// Cold: reads small files.
     pub fn compute_choices(&self, project: Option<u64>) -> Vec<EnvChoice> {
+        let owned =
+            project.is_some_and(|id| (self.borrow().state.project(id)).is_some_and(|p| p.owned()));
+        if owned {
+            return Vec::new();
+        }
         let mut choices = self.env_choices();
         for host in user_ssh_hosts() {
             let choice = EnvChoice::Ssh(host);

@@ -1774,9 +1774,11 @@ impl Workspace {
             let fresh = project.worktree(path).is_none();
             let chosen = project.runtime;
             let default = project.default_runtime(inner.settings.default_runtime);
+            let theirs = project.owner_runtime(path);
             let config = project.worktree_mut(path);
             if fresh {
-                config.runtime = new_worktree_runtime(chosen, default, &env, path);
+                config.runtime =
+                    theirs.unwrap_or_else(|| new_worktree_runtime(chosen, default, &env, path));
             }
             let config = config.clone();
             inner.state.active_project = Some(id);
@@ -4515,7 +4517,15 @@ impl Workspace {
     /// Sets environment variable `name` to `value` on project `id`. Stores
     /// `value` in the operating system's secret storage when available, else
     /// in `state.json`.
+    /// For a project another desktop owns, that desktop keeps it.
     pub fn set_project_env_var(&self, id: u64, name: &str, value: &str) {
+        let action = || cmdterm_remote::projects::Action::SetVar {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+        if self.change_owner_var(id, name, true, action) {
+            return;
+        }
         let mut inner = self.0.borrow_mut();
         let Some(project) = inner.state.project(id).cloned() else {
             return;
@@ -4548,6 +4558,12 @@ impl Workspace {
     /// Removes environment variable `name` from project `id` and its keyring
     /// entry.
     pub fn remove_project_env_var(&self, id: u64, name: &str) {
+        let action = || cmdterm_remote::projects::Action::RemoveVar {
+            name: name.to_owned(),
+        };
+        if self.change_owner_var(id, name, false, action) {
+            return;
+        }
         let mut inner = self.0.borrow_mut();
         let Some(project) = inner.state.project(id).cloned() else {
             return;
@@ -5965,6 +5981,9 @@ impl Inner {
             report.remove("from_extensions");
             report.remove("guards");
             report.insert("own_sandboxes".into(), true.into());
+            if project.is_some_and(crate::state::Project::owned) {
+                report.insert("own_settings".into(), true.into());
+            }
             report.insert(
                 "note".into(),
                 "the app on this project's machine starts the sandbox, the same as for its own \
@@ -5982,12 +6001,23 @@ impl Inner {
             return;
         };
         let projects = (self.state.projects.iter())
-            .filter(|project| !project.compute.is_empty())
+            .filter(|project| !project.compute.is_empty() && !project.owned())
             .map(|project| (project.id, project.compute.clone()))
+            .collect();
+        let owners = (self.state.projects.iter())
+            .filter(|project| project.owned())
+            .map(|project| {
+                let owner = crate::control::Owner {
+                    env: project.env.clone(),
+                    root: project.root.clone(),
+                };
+                (project.id, owner)
+            })
             .collect();
         control.publish_compute(crate::control::ComputeConfig {
             global: self.settings.compute.clone(),
             projects,
+            owners,
             ssh_program: self.ssh_program().map(str::to_owned),
         });
     }
@@ -6216,7 +6246,17 @@ impl Inner {
         let Some(project) = self.state.project(id) else {
             return Vec::new();
         };
-        let project_vars = self.project_env.resolve_project(project);
+        let project_vars = if project.owned() {
+            // The desktop it is on puts its variables in there.
+            let vars = cmdterm_env::ProjectVars {
+                project: project.root.clone(),
+                worktree: path.to_path_buf(),
+                names: project.owner_vars.clone(),
+            };
+            vec![vars.to_var()]
+        } else {
+            self.project_env.resolve_project(project)
+        };
         let worktree_vars = project
             .worktree(path)
             .map_or(&[][..], |config| &config.env_vars);

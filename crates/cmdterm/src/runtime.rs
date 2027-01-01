@@ -729,12 +729,14 @@ pub fn agent_tmp_dir(app: &cmdterm_env::AppDirs, project: &Project) -> Option<Pa
 }
 
 /// The sandbox the app on the machine of `project` gives its own terminals
-/// in worktree `path`, see [`Project::owner_sandboxes`].
-fn owner_sandbox(project: &Project, path: &Path) -> Environment {
+/// in worktree `path`, see [`Project::owner_sandboxes`]. With `sign`,
+/// commits there are signed with this machine's keys.
+fn owner_sandbox(project: &Project, path: &Path, sign: bool) -> Environment {
     let policy = SandboxPolicy::hosted(cmdterm_env::HostedSandbox {
         project: project.root.clone(),
         worktree: path.to_path_buf(),
         sockets: Vec::new(),
+        sign,
     });
     Environment::Sandbox(Box::new(SandboxTarget::new(project.env.clone(), policy)))
 }
@@ -1783,7 +1785,8 @@ impl Inner {
             Runtime::Host => TermEnv::Ready(project.env.clone()),
             Runtime::Sandbox if project.owner_sandboxes() => {
                 self.runtimes.ensure_relay(&project.env);
-                TermEnv::Ready(owner_sandbox(project, path))
+                let sign = self.settings.remote.forward_signing;
+                TermEnv::Ready(owner_sandbox(project, path, sign))
             }
             Runtime::Sandbox if self.wants_sidecar(project) => self.sidecar_env(id, path, true),
             Runtime::Sandbox => match self.remote_sandbox(id, path, true) {
@@ -1852,7 +1855,10 @@ impl Inner {
         let project = self.state.project(id)?;
         match self.runtime_of(id, path) {
             Runtime::Host => Some(project.env.clone()),
-            Runtime::Sandbox if project.owner_sandboxes() => Some(owner_sandbox(project, path)),
+            Runtime::Sandbox if project.owner_sandboxes() => {
+                let sign = self.settings.remote.forward_signing;
+                Some(owner_sandbox(project, path, sign))
+            }
             Runtime::Sandbox if self.wants_sidecar(project) => {
                 match self.runtimes.sidecars.get(&id)? {
                     SidecarPhase::Ready { sidecar, shares } if has_path(shares, path) => {

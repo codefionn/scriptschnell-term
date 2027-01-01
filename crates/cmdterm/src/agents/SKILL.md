@@ -257,7 +257,8 @@ sh $control run --compute gpu -- cargo test   # on a compute environment, see be
 
 The user can set up other machines for agents: in the settings for every project and on
 a project's page for that one. `sh $control compute` lists the ones you may use, with
-their kind and folder. When a task needs one (a GPU, another OS, a bigger machine),
+their kind and folder. In a project another desktop shares they are that desktop's, which
+connects to them itself. When a task needs one (a GPU, another OS, a bigger machine),
 use it this way:
 
 ```sh

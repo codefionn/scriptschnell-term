@@ -55,8 +55,12 @@ pub(crate) const METHOD: &str = "SIGN";
 /// credentials. Terminals on a scriptschnell-term server that sign on the
 /// client get it in place of proxy variables, which would send all their
 /// traffic through the proxy. Without it the bridge takes the proxy of the
-/// proxy variables.
+/// proxy variables. In a sandbox, whose loopback is its own, it names the
+/// proxy's Unix socket instead, after [`SIGN_SOCKET`].
 pub const SIGN_PROXY_VAR: &str = "CMDTERM_SIGN_PROXY";
+
+/// What comes before the path of a Unix socket in [`SIGN_PROXY_VAR`].
+pub const SIGN_SOCKET: &str = "unix:";
 
 /// The guard that signing passes, see the module docs. It has no hosts and
 /// no requests: the proxy asks with the key in place of a host.

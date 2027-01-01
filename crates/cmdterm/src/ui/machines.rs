@@ -352,10 +352,15 @@ fn compute_section(
 ) -> Column {
     let tr = ws.tr();
     let (name, location, error) = form;
-    let explained = if project.is_some() {
-        tr.compute_note_project
-    } else {
-        tr.compute_note_global
+    let owner = project.and_then(|id| {
+        let inner = ws.borrow();
+        let project = inner.state.project(id).filter(|p| p.owned())?;
+        Some(project.env.label().to_owned())
+    });
+    let explained = match (owner, project) {
+        (Some(machine), _) => (tr.compute_note_owner)(&machine),
+        (None, Some(_)) => tr.compute_note_project.to_owned(),
+        (None, None) => tr.compute_note_global.to_owned(),
     };
     column = column
         .child(section_title(tr.compute_title))
@@ -369,12 +374,7 @@ fn compute_section(
         let subtitle = match entry.shell {
             None => entry.location.clone(),
             Some(shell) => {
-                let shell = match shell {
-                    crate::state::ComputeShell::Bash => "bash",
-                    crate::state::ComputeShell::Pwsh => "pwsh",
-                    crate::state::ComputeShell::Powershell => "powershell",
-                };
-                format!("{} ({shell})", entry.location)
+                format!("{} ({})", entry.location, shell.id())
             }
         };
         column = column.child(item(
@@ -3060,7 +3060,10 @@ pub fn project_answers_section(
                 tr.project_allowed_note
             },
         ));
-    if !project.env.is_local() {
+    if project.owned() {
+        let text = (tr.project_answers_owner_note)(project.env.label());
+        column = column.child(note(scheme, text));
+    } else if !project.env.is_local() {
         column = column.child(note(scheme, tr.project_answers_remote_note));
     }
     if !blocked {
@@ -3337,17 +3340,29 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     let path_error = inner.settings_ui.machines.form.project_path_error.clone();
     let network = project.sandbox_settings(&inner.settings.sandbox).network;
     let keyring_available = inner.project_env.available();
-    let has_locked_env = inner.project_env.has_locked_vars(&project);
-    let env_rows: Vec<(String, crate::project_env::VarStorage)> = project
-        .env_vars
-        .iter()
-        .map(|var| {
-            (
-                var.name.clone(),
-                inner.project_env.var_storage(&project, var),
-            )
-        })
-        .collect();
+    let owned = project.owned();
+    let has_locked_env = !owned && inner.project_env.has_locked_vars(&project);
+    let subtitle = |storage| match storage {
+        crate::project_env::VarStorage::Keyring => tr.project_env_storage_keyring,
+        crate::project_env::VarStorage::Loading => tr.project_env_storage_loading,
+        crate::project_env::VarStorage::Locked => tr.project_env_storage_locked,
+        crate::project_env::VarStorage::Plain if project.temporary => {
+            tr.project_env_storage_session
+        }
+        crate::project_env::VarStorage::Plain => tr.project_env_storage_plain,
+    };
+    let env_rows: Vec<(String, &str)> = if owned {
+        (project.owner_vars.iter())
+            .map(|name| (name.clone(), tr.project_env_storage_owner))
+            .collect()
+    } else {
+        (project.env_vars.iter())
+            .map(|var| {
+                let storage = inner.project_env.var_storage(&project, var);
+                (var.name.clone(), subtitle(storage))
+            })
+            .collect()
+    };
     let base = match &inner.settings_ui.machines.form.project_base {
         Some((id, typed)) if *id == project.id => typed.clone(),
         _ => project.base.clone().unwrap_or_default(),
@@ -3475,17 +3490,19 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
             );
         }
     }
-    let env_note = if project.temporary {
-        tr.project_env_note_temporary
+    let env_note = if owned {
+        (tr.project_env_owner_note)(project.env.label())
+    } else if project.temporary {
+        tr.project_env_note_temporary.to_owned()
     } else if keyring_available {
-        tr.project_env_note_keyring
+        tr.project_env_note_keyring.to_owned()
     } else {
-        tr.project_env_note_plain
+        tr.project_env_note_plain.to_owned()
     };
     column = column
         .child(section_title(tr.project_env))
         .child(note(scheme, env_note));
-    if !project.env.is_local() {
+    if !project.env.is_local() && !owned {
         column = column.child(note(scheme, tr.project_env_remote_note));
     }
     if has_locked_env && keyring_available {
@@ -3498,22 +3515,13 @@ pub fn project_section(ws: &Workspace, scheme: &Scheme) -> impl View + use<> {
     if env_rows.is_empty() {
         column = column.child(label(scheme, tr.no_project_folders));
     } else {
-        for (name, storage) in &env_rows {
-            let subtitle = match storage {
-                crate::project_env::VarStorage::Keyring => tr.project_env_storage_keyring,
-                crate::project_env::VarStorage::Loading => tr.project_env_storage_loading,
-                crate::project_env::VarStorage::Locked => tr.project_env_storage_locked,
-                crate::project_env::VarStorage::Plain if project.temporary => {
-                    tr.project_env_storage_session
-                }
-                crate::project_env::VarStorage::Plain => tr.project_env_storage_plain,
-            };
+        for (name, subtitle) in &env_rows {
             let remove = ws.clone();
             let target = name.clone();
             column = column.child(item(
                 scheme,
                 name.clone(),
-                subtitle.to_owned(),
+                (*subtitle).to_owned(),
                 vec![Box::new(remove_icon((tr.remove_named)(name)).on_click(
                     move || remove.remove_project_env_var(id, &target),
                 ))],

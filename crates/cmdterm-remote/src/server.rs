@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cmdterm_env::{PROJECT_VARS_VAR, ProjectVars};
 use serde::Deserialize;
 
 use crate::exec::{self, Channel, Outbox};
@@ -820,6 +821,11 @@ impl Backend for ConnectionBackend<'_> {
         if !spec.shell && spec.program == projects::PROGRAM && spec.vm.is_empty() {
             return self.projects(id, &spec.args, out);
         }
+        if special && spec.program == projects::CALL_PROGRAM {
+            self.may_run("")?;
+            let host = self.app().ok_or("this server has no app")?;
+            return Ok(projects::open_call(id, host, out));
+        }
         if !spec.shell && spec.program == crate::jump::PROGRAM && spec.vm.is_empty() {
             self.may_run("")?;
             if !self.server.config.allow_jump {
@@ -980,6 +986,12 @@ impl ConnectionBackend<'_> {
         Ok(())
     }
 
+    /// The app that serves, for a key that is its owner's.
+    fn app(&self) -> Option<Arc<dyn projects::ProjectHost>> {
+        (self.server.project_host.lock().unwrap().clone())
+            .filter(|_| self.enroll.personal || self.account.is_none())
+    }
+
     /// Runs the command of a [`cmdterm_env::HOSTED_SANDBOX_PROGRAM`] open
     /// in the sandbox the serving app gives its own terminals.
     fn start_hosted(
@@ -988,9 +1000,7 @@ impl ConnectionBackend<'_> {
         spec: &OpenSpec,
         out: Outbox,
     ) -> Result<Box<dyn Channel>, String> {
-        let host = (self.server.project_host.lock().unwrap().clone())
-            .filter(|_| self.enroll.personal || self.account.is_none())
-            .ok_or("this server starts no sandboxes of its own")?;
+        let host = (self.app()).ok_or("this server starts no sandboxes of its own")?;
         let [ask, program, args @ ..] = spec.args.as_slice() else {
             return Err("usage: SANDBOX COMMAND [ARG]...".into());
         };
@@ -1004,15 +1014,27 @@ impl ConnectionBackend<'_> {
         let sandboxes = Arc::clone(&self.server.sandboxes);
         let owner = self.owner();
         Ok(exec::defer(id, spec.pty.is_some(), out, move |out| {
+            fill_vars(Some(&*host), &mut spec)?;
             let run = host.sandbox(&ask)?;
+            let project = ask.project.to_string_lossy().into_owned();
+            let mut sockets = ask.sockets;
+            if ask.sign {
+                match sandboxes.sandbox_sign(&owner, &project) {
+                    Ok(socket) => {
+                        let proxy = format!("{}{}", cmdterm_env::SIGN_SOCKET, socket.display());
+                        spec.vars.push((cmdterm_env::SIGN_PROXY_VAR.into(), proxy));
+                        sockets.push(socket);
+                    }
+                    Err(error) => log(&format!("signing for sandboxes: {error}")),
+                }
+            }
             if let Some((questions, scope)) = run.questions {
-                let project = ask.project.to_string_lossy().into_owned();
                 sandboxes.share_questions(&owner, &questions, scope, project);
             }
             if spec.cwd.is_empty() {
                 spec.cwd = ask.worktree.to_string_lossy().into_owned();
             }
-            exec::open_in(id, &spec, out, &run.env, &ask.sockets, run.keep)
+            exec::open_in(id, &spec, out, &run.env, &sockets, run.keep)
         }))
     }
 
@@ -1039,9 +1061,31 @@ impl ConnectionBackend<'_> {
                     });
                 Ok(VmChannel::open(vms.clone(), owner, id, spec, out, booted))
             }
+            // The app that keeps the project's variables may take a while.
+            _ if spec.vars.iter().any(|(key, _)| key == PROJECT_VARS_VAR) => {
+                let (host, mut spec) = (self.app(), spec.clone());
+                Ok(exec::defer(id, spec.pty.is_some(), out, move |out| {
+                    fill_vars(host.as_deref(), &mut spec)?;
+                    exec::open_local(id, &spec, out)
+                }))
+            }
             _ => exec::open_local(id, spec, out),
         }
     }
+}
+
+/// Puts the variables of the project that `spec` names in
+/// [`PROJECT_VARS_VAR`] in its place, before its own, which win.
+fn fill_vars(host: Option<&dyn projects::ProjectHost>, spec: &mut OpenSpec) -> Result<(), String> {
+    let Some(ask) = ProjectVars::take(&mut spec.vars) else {
+        return Ok(());
+    };
+    let vars = match host {
+        Some(host) => host.vars(&ask?)?,
+        None => Vec::new(),
+    };
+    spec.vars.splice(0..0, vars);
+    Ok(())
 }
 
 /// Shuts `stream` down when the handshake is not done in time.

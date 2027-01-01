@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -207,6 +208,36 @@ fn failed(format: Option<Format>) -> i32 {
     super::failed_code(format)
 }
 
+/// A connection to the proxy.
+trait Connection: Read + Write {}
+impl<T: Read + Write> Connection for T {}
+
+/// Connects to the proxy that [`super::SIGN_PROXY_VAR`] or the proxy
+/// variables in `get` name. Returns the connection with the credentials
+/// it needs; a Unix socket needs none.
+fn connect(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(Box<dyn Connection>, Option<String>), String> {
+    let own = get(super::SIGN_PROXY_VAR);
+    if let Some(socket) = own
+        .as_deref()
+        .and_then(|v| v.strip_prefix(super::SIGN_SOCKET))
+    {
+        let stream =
+            UnixStream::connect(socket).map_err(|e| format!("the proxy at {socket}: {e}"))?;
+        return Ok((Box::new(stream), None));
+    }
+    let endpoint = match own {
+        Some(url) => proxy_from_env(|key| (key == "HTTP_PROXY").then(|| url.clone())),
+        None => proxy_from_env(get),
+    };
+    let (host, port, auth) =
+        endpoint.ok_or("no proxy in HTTP_PROXY, so git cannot sign or verify")?;
+    let stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("the proxy at {host}:{port}: {e}"))?;
+    Ok((Box::new(stream), auth))
+}
+
 /// The bridge's signing mode, which git runs as `gpg` and `ssh-keygen` in
 /// a sandbox (see the module docs). Exits with the program's code.
 pub fn git_sign_main(args: impl IntoIterator<Item = OsString>) -> i32 {
@@ -223,15 +254,6 @@ pub fn git_sign_main(args: impl IntoIterator<Item = OsString>) -> i32 {
         }
     };
     let code = failed(Some(call.request.format));
-    let own = std::env::var(super::SIGN_PROXY_VAR).ok();
-    let endpoint = match own {
-        Some(url) => proxy_from_env(|key| (key == "HTTP_PROXY").then(|| url.clone())),
-        None => proxy_from_env(|key| std::env::var(key).ok()),
-    };
-    let Some((host, port, auth)) = endpoint else {
-        eprintln!("cmdterm sandbox: signing: no proxy in HTTP_PROXY, so git cannot sign or verify");
-        return code;
-    };
     let frames = match input_frames(&call, io::stdin().lock()) {
         Ok(frames) => frames,
         Err(error) => {
@@ -239,10 +261,10 @@ pub fn git_sign_main(args: impl IntoIterator<Item = OsString>) -> i32 {
             return code;
         }
     };
-    let stream = match TcpStream::connect((host.as_str(), port)) {
-        Ok(stream) => stream,
+    let (stream, auth) = match connect(|key| std::env::var(key).ok()) {
+        Ok(connected) => connected,
         Err(error) => {
-            eprintln!("cmdterm sandbox: signing: the proxy at {host}:{port}: {error}");
+            eprintln!("cmdterm sandbox: signing: {error}");
             return code;
         }
     };
@@ -272,7 +294,7 @@ pub fn git_sign_main(args: impl IntoIterator<Item = OsString>) -> i32 {
 /// Sends `head` and `frames`, then writes what the proxy sends to
 /// `stdout` and `stderr` and returns the exit code.
 pub(in crate::proxy) fn exchange(
-    mut stream: TcpStream,
+    mut stream: impl Read + Write,
     head: &str,
     frames: &[(u8, Vec<u8>)],
     mut stdout: impl Write,
@@ -450,6 +472,29 @@ mod tests {
         ] {
             assert!(parse_args(&strings(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_proxy_of_its_own_wins_over_the_proxy_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let connected = |own: Option<String>| {
+            connect(|key| match key {
+                super::super::SIGN_PROXY_VAR => own.clone(),
+                "HTTP_PROXY" => Some(format!("http://u:p@127.0.0.1:{port}")),
+                _ => None,
+            })
+            .map(|(_, auth)| auth)
+        };
+        let named = |path: &Path| Some(format!("{}{}", super::super::SIGN_SOCKET, path.display()));
+        assert_eq!(connected(named(&socket)), Ok(None));
+        assert!(connected(named(&dir.path().join("gone"))).is_err());
+        assert!(connected(None).unwrap().is_some());
+        let url = Some(format!("http://127.0.0.1:{port}"));
+        assert_eq!(connected(url), Ok(None));
     }
 
     #[test]

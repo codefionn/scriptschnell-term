@@ -295,6 +295,38 @@ fn commands_started_together_share_the_first_master() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+/// Out of reach of the server, the masters of many terminals do not try one
+/// after the other: those that waited take the answer of the one that tried.
+#[test]
+fn masters_that_waited_share_the_failure() {
+    let setup = setup(ServerConfig::default(), "");
+    // Takes connections and never answers the handshake.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    let started = Instant::now();
+    let children: Vec<_> = (0..4)
+        .map(|_| {
+            Command::new(BIN)
+                .arg("--config-dir")
+                .arg(&setup.client.config_dir)
+                .args(["exec", "--target", &address, "--", "true"])
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(255), "{}", text(&out.stderr));
+    }
+    // One handshake times out after 10 seconds.
+    assert!(
+        started.elapsed() < Duration::from_secs(18),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn untrusted_and_unauthorized_logins_fail_with_guidance() {
     let s = setup(ServerConfig::default(), "");
@@ -547,6 +579,14 @@ fn sessions_survive_lost_connections_and_clients() {
     stdin.write_all(b"two\n").unwrap();
     out.wait_for("got-two");
     assert_eq!(out.text().matches("got-one").count(), 1, "{}", out.text());
+
+    // Lost again, it says so again.
+    net.cut();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while err.text().matches("reconnecting").count() < 2 {
+        assert!(Instant::now() < deadline, "{}", err.text());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     drop(first);
 
     let mut second = Reaped(
@@ -1007,6 +1047,118 @@ impl cmdterm_remote::projects::ProjectHost for OwnSandbox {
             questions: None,
         })
     }
+    fn vars(&self, ask: &cmdterm_env::ProjectVars) -> Result<Vec<(String, String)>, String> {
+        let here = ask.worktree.file_name().unwrap().to_string_lossy();
+        Ok(vec![
+            ("WHERE".into(), here.into_owned()),
+            ("WHO".into(), "project".into()),
+        ])
+    }
+    fn call(
+        &self,
+        call: cmdterm_remote::projects::Call,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<cmdterm_remote::projects::Answer, String> {
+        match call.action {
+            cmdterm_remote::projects::Action::SetVar { name, value } => {
+                Ok(cmdterm_remote::projects::Answer {
+                    status: 200,
+                    // More than one message carries.
+                    body: format!("{name}={}", value.repeat(1 << 20)),
+                    ..Default::default()
+                })
+            }
+            _ => Err("not that".into()),
+        }
+    }
+}
+
+/// The app that serves puts its project's variables into commands that ask
+/// for them, in its sandbox or not, and answers calls. The command's own
+/// variables win, and it never sees the one that asked.
+#[test]
+fn the_serving_app_gives_variables_and_answers_calls() {
+    use cmdterm_remote::projects::{Action, Call};
+    let s = setup(ServerConfig::default(), "");
+    let root = cmdterm_env::canonicalize(&s.root).unwrap();
+    let (key, value) = cmdterm_env::ProjectVars {
+        project: root.clone(),
+        worktree: root.join("wt"),
+        names: Vec::new(),
+    }
+    .to_var();
+    let ask = format!("{key}={value}");
+    let script = "echo \"$WHERE $WHO [$CMDTERM_PROJECT_VARS]\"";
+    let hosted = serde_json::to_string(&cmdterm_env::HostedSandbox {
+        project: root.clone(),
+        worktree: root.clone(),
+        sockets: Vec::new(),
+        sign: true,
+    })
+    .unwrap();
+    let plain = ["sh", "-c", script];
+    let sandboxed = [
+        cmdterm_env::HOSTED_SANDBOX_PROGRAM,
+        &hosted,
+        "sh",
+        "-c",
+        script,
+    ];
+    let run = |vars: &[&str], command: &[&str]| {
+        let mut options = vec!["--direct"];
+        options.extend(vars.iter().flat_map(|var| ["--env", *var]));
+        let out = s.exec(&options, command);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let call = Call {
+        project: root.clone(),
+        action: Action::SetVar {
+            name: "A".into(),
+            value: "xy".into(),
+        },
+    };
+    let calls = || {
+        use std::io::Write;
+        let mut child = Command::new(BIN)
+            .arg("--config-dir")
+            .arg(&s.client.config_dir)
+            .args(["exec", "--target", &s.address, "--direct", "--"])
+            .arg(cmdterm_remote::projects::CALL_PROGRAM)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::to_vec(&call).unwrap();
+        // A server without an app answers before it read this.
+        let _ = child.stdin.take().unwrap().write_all(&input);
+        child.wait_with_output().unwrap()
+    };
+
+    // Without an app there are none, and nobody takes the call.
+    assert_eq!(run(&[&ask], &plain), "  []\n");
+    let refused = calls();
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(text(&refused.stderr).contains("no app"));
+
+    s.server.set_project_host(std::sync::Arc::new(OwnSandbox {
+        ended: std::sync::Mutex::new(None),
+    }));
+    assert_eq!(run(&[&ask], &plain), "wt project []\n");
+    assert_eq!(run(&[&ask, "WHO=me"], &plain), "wt me []\n");
+    assert_eq!(run(&[&ask, "WHO=me"], &sandboxed), "wt me []\n");
+    assert_eq!(run(&["WHO=me"], &plain), " me []\n");
+    // The client's signing proxy, which only commands that ask for it get.
+    let signs = "test -S \"${CMDTERM_SIGN_PROXY#unix:}\" && echo signs || echo no";
+    let sandboxed = [&sandboxed[..4], &[signs]].concat();
+    assert_eq!(run(&[], &sandboxed), "signs\n");
+    assert_eq!(run(&[], &["sh", "-c", signs]), "no\n");
+
+    let out = calls();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let answer: cmdterm_remote::projects::Answer = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((answer.status, answer.body.len()), (200, 2 + (2 << 20)));
 }
 
 /// The app that serves says which sandbox a command of another device runs
@@ -1019,6 +1171,7 @@ fn commands_run_in_the_sandbox_the_serving_app_names() {
             project: s.root.clone(),
             worktree: worktree.into(),
             sockets: Vec::new(),
+            sign: false,
         })
         .unwrap()
     };

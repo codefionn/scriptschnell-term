@@ -861,6 +861,10 @@ pub struct Strings {
     pub toast_project_env_session: fn(&str) -> String,
     pub toast_project_env_fallback: fn(&str, &str) -> String,
     pub toast_project_env_removed: fn(&str) -> String,
+    /// A variable's name and the machine that keeps it.
+    pub toast_project_env_owner: fn(&str, &str) -> String,
+    /// The machine and its error.
+    pub project_env_owner_failed: fn(&str, &str) -> String,
     pub project_env_loaded_notice: fn(&str) -> String,
     /// The Accounts page of the settings.
     pub section_accounts: &'static str,
@@ -1596,6 +1600,7 @@ pub struct Strings {
     pub project_allowed_note: &'static str,
     pub project_blocked_note: &'static str,
     pub project_answers_remote_note: &'static str,
+    pub project_answers_owner_note: fn(&str) -> String,
     pub project_answer_to_blocked: &'static str,
     pub project_answer_to_allowed: &'static str,
     pub project_answer_add_heading: &'static str,
@@ -1619,6 +1624,7 @@ pub struct Strings {
     pub project_env_note_plain: &'static str,
     pub project_env_note_temporary: &'static str,
     pub project_env_remote_note: &'static str,
+    pub project_env_owner_note: fn(&str) -> String,
     pub project_env_name: &'static str,
     pub project_env_value: &'static str,
     pub project_env_add: &'static str,
@@ -1630,6 +1636,7 @@ pub struct Strings {
     pub compute_title: &'static str,
     pub compute_note_global: &'static str,
     pub compute_note_project: &'static str,
+    pub compute_note_owner: fn(&str) -> String,
     pub compute_name: &'static str,
     pub compute_location: &'static str,
     pub compute_add: &'static str,
@@ -1645,6 +1652,7 @@ pub struct Strings {
     pub project_env_storage_loading: &'static str,
     pub project_env_storage_locked: &'static str,
     pub project_env_storage_plain: &'static str,
+    pub project_env_storage_owner: &'static str,
     pub project_env_storage_session: &'static str,
     pub project_folders: &'static str,
     pub project_folders_note: &'static str,
@@ -2681,6 +2689,10 @@ pub static EN: Strings = Strings {
         format!("Saved {name} in state.json (keyring unavailable: {error})")
     },
     toast_project_env_removed: |name| format!("Removed {name}"),
+    toast_project_env_owner: |name, machine| format!("{machine} keeps {name}"),
+    project_env_owner_failed: |machine, error| {
+        format!("{machine} did not take the variable: {error}")
+    },
     project_env_loaded_notice: |project| {
         format!(
             "Loaded environment variables for {project} from the keyring. Restart terminals to apply."
@@ -3026,7 +3038,7 @@ pub static EN: Strings = Strings {
     no_known_machines: "No trusted machines yet",
     keys_on_machines: "Your keys on those machines",
     forward_signing: "Sign commits on this machine",
-    forward_signing_note: "Terminals on those machines and in their VMs sign commits and tags with your keys here, after asking. Off: they sign with the machine's own keys. Applies to terminals started afterwards.",
+    forward_signing_note: "Terminals on those machines, in their VMs and in the sandboxes of projects they share sign commits and tags with your keys here, after asking. Off: they sign with the machine's own keys. Applies to terminals started afterwards.",
     forward_ssh_agent: "Use your SSH agent there",
     forward_ssh_agent_note: "Terminals on those machines and in their VMs get an agent that asks here before each login or signature with your keys. The keys never leave this machine. Applies to terminals started afterwards.",
     machine_address: "Machine address, host or host:port",
@@ -3486,6 +3498,11 @@ pub static EN: Strings = Strings {
     project_allowed_note: "Requests from this project's sandboxes that pass without a question. \"Always allow in this project\" in the approval dialog adds them here.",
     project_blocked_note: "Requests from this project's sandboxes that are refused without a question. \"Always block in this project\" in the approval dialog adds them here.",
     project_answers_remote_note: "Only sandboxes of projects on this machine use these entries.",
+    project_answers_owner_note: |machine| {
+        format!(
+            "These entries are {machine}'s, which runs this project's sandboxes. Changes made here apply there."
+        )
+    },
     project_answer_to_blocked: "Block instead",
     project_answer_to_allowed: "Allow instead",
     project_answer_add_heading: "Add an entry",
@@ -3506,6 +3523,11 @@ pub static EN: Strings = Strings {
     project_env_note_plain: "Set for newly started terminals in this project, including sandboxed terminals. No system keyring is available here, so values are stored in state.json (readable only by your user).",
     project_env_note_temporary: "Set for newly started terminals in this temporary session. Values stay in memory until the app closes.",
     project_env_remote_note: "This project is on another machine. Terminals there receive variables on the remote command line, which other users of that machine can inspect.",
+    project_env_owner_note: |machine| {
+        format!(
+            "Kept on {machine} and set for newly started terminals in this project, there and here. This machine only sees the names."
+        )
+    },
     project_env_name: "Variable name",
     project_env_value: "Value",
     project_env_add: "Save",
@@ -3515,6 +3537,11 @@ pub static EN: Strings = Strings {
     compute_title: "Compute environments",
     compute_note_global: "Machines agents in every project may use with control compute: list files, copy files and folders to and from their terminal, and run commands (bash, or PowerShell on Windows). An agent's side of a copy stays inside its sandbox. Agents can run anything there, so add only machines you would hand them.",
     compute_note_project: "Machines this project's agents may use with control compute, on top of the ones on the Remote machines page. One with the same name as one there takes its place in this project.",
+    compute_note_owner: |machine| {
+        format!(
+            "Machines this project's agents may use with control compute. {machine} keeps this list and connects to them itself, so a location means what it means there. The ones on its own Remote machines page apply too, not the ones of this machine."
+        )
+    },
     compute_name: "Environment name",
     compute_location: "Location, such as gpu-box:~/work or ssh://user@host/srv/build",
     compute_add: "Add",
@@ -3528,6 +3555,7 @@ pub static EN: Strings = Strings {
     project_env_storage_loading: "Loading from system keyring…",
     project_env_storage_locked: "Unavailable in keyring; reload to unlock",
     project_env_storage_plain: "Saved in state.json",
+    project_env_storage_owner: "Kept on the project's machine",
     project_env_storage_session: "In memory for this session",
     project_folders: "Sandbox folders",
     project_folders_note: "Additional folders on this project's machine accessible to sandboxed terminals. A read-only folder inside a hidden path will still be visible. Folders containing a hidden path or app files are skipped. Changes apply to newly started terminals.",
@@ -4374,6 +4402,10 @@ pub static DE: Strings = Strings {
         format!("{name} in state.json gespeichert (Schlüsselbund nicht verfügbar: {error})")
     },
     toast_project_env_removed: |name| format!("{name} entfernt"),
+    toast_project_env_owner: |name, machine| format!("{machine} bewahrt {name} auf"),
+    project_env_owner_failed: |machine, error| {
+        format!("{machine} hat die Variable nicht übernommen: {error}")
+    },
     project_env_loaded_notice: |project| {
         format!(
             "Umgebungsvariablen für {project} aus dem Schlüsselbund geladen. Starte Terminals neu, um sie zu übernehmen."
@@ -4733,7 +4765,7 @@ pub static DE: Strings = Strings {
     no_known_machines: "Noch keine vertrauten Rechner",
     keys_on_machines: "Deine Schlüssel auf diesen Rechnern",
     forward_signing: "Commits auf diesem Rechner signieren",
-    forward_signing_note: "Terminals auf diesen Rechnern und in ihren VMs signieren Commits und Tags mit deinen Schlüsseln hier, nachdem gefragt wurde. Aus: Sie signieren mit den Schlüsseln des Rechners. Gilt für danach gestartete Terminals.",
+    forward_signing_note: "Terminals auf diesen Rechnern, in ihren VMs und in den Sandboxes geteilter Projekte signieren Commits und Tags mit deinen Schlüsseln hier, nachdem gefragt wurde. Aus: Sie signieren mit den Schlüsseln des Rechners. Gilt für danach gestartete Terminals.",
     forward_ssh_agent: "Deinen SSH-Agenten dort nutzen",
     forward_ssh_agent_note: "Terminals auf diesen Rechnern und in ihren VMs bekommen einen Agenten, der hier vor jeder Anmeldung oder Signatur mit deinen Schlüsseln fragt. Die Schlüssel verlassen diesen Rechner nie. Gilt für danach gestartete Terminals.",
     machine_address: "Adresse des Rechners, Host oder Host:Port",
@@ -5208,6 +5240,11 @@ pub static DE: Strings = Strings {
     project_allowed_note: "Anfragen aus den Sandboxes dieses Projekts, die ohne Nachfrage durchgehen. \"In diesem Projekt immer erlauben\" im Freigabedialog fügt sie hier hinzu.",
     project_blocked_note: "Anfragen aus den Sandboxes dieses Projekts, die ohne Nachfrage abgelehnt werden. \"In diesem Projekt immer blockieren\" im Freigabedialog fügt sie hier hinzu.",
     project_answers_remote_note: "Nur Sandboxes von Projekten auf diesem Rechner verwenden diese Einträge.",
+    project_answers_owner_note: |machine| {
+        format!(
+            "Diese Einträge gehören {machine}, wo die Sandboxes dieses Projekts laufen. Änderungen von hier gelten dort."
+        )
+    },
     project_answer_to_blocked: "Stattdessen blockieren",
     project_answer_to_allowed: "Stattdessen erlauben",
     project_answer_add_heading: "Eintrag hinzufügen",
@@ -5228,6 +5265,11 @@ pub static DE: Strings = Strings {
     project_env_note_plain: "Gilt für neu gestartete Terminals in diesem Projekt, auch in Sandboxes. Kein System-Schlüsselbund verfügbar, daher werden Werte in state.json gespeichert (nur für deinen Benutzer lesbar).",
     project_env_note_temporary: "Gilt für neu gestartete Terminals in dieser temporären Sitzung. Werte bleiben nur bis zum Beenden im Speicher.",
     project_env_remote_note: "Dieses Projekt liegt auf einem anderen Rechner. Terminals dort erhalten Variablen über die Kommandozeile, die andere Benutzer jenes Rechners einsehen können.",
+    project_env_owner_note: |machine| {
+        format!(
+            "Liegen auf {machine} und gelten für neu gestartete Terminals in diesem Projekt, dort wie hier. Dieser Rechner sieht nur die Namen."
+        )
+    },
     project_env_name: "Variablenname",
     project_env_value: "Wert",
     project_env_add: "Speichern",
@@ -5237,6 +5279,11 @@ pub static DE: Strings = Strings {
     compute_title: "Rechenumgebungen",
     compute_note_global: "Rechner, die Agenten aller Projekte mit control compute nutzen dürfen: Dateien auflisten, Dateien und Ordner zwischen ihrem Terminal und dem Rechner kopieren und Befehle ausführen (bash, unter Windows PowerShell). Die Seite des Agenten bleibt bei einer Kopie in seiner Sandbox. Agenten können dort alles ausführen, also füge nur Rechner hinzu, die du ihnen überlassen würdest.",
     compute_note_project: "Rechner, die die Agenten dieses Projekts mit control compute nutzen dürfen, zusätzlich zu denen auf der Seite Entfernte Rechner. Hat einer denselben Namen wie einer dort, gilt in diesem Projekt dieser.",
+    compute_note_owner: |machine| {
+        format!(
+            "Rechner, die die Agenten dieses Projekts mit control compute nutzen dürfen. {machine} führt diese Liste und verbindet sich selbst mit ihnen, ein Ort bedeutet also, was er dort bedeutet. Dazu kommen die auf dessen Seite Entfernte Rechner, nicht die dieses Rechners."
+        )
+    },
     compute_name: "Umgebungsname",
     compute_location: "Ort, etwa gpu-box:~/work oder ssh://user@host/srv/build",
     compute_add: "Hinzufügen",
@@ -5250,6 +5297,7 @@ pub static DE: Strings = Strings {
     project_env_storage_loading: "Wird aus dem Schlüsselbund geladen…",
     project_env_storage_locked: "Im Schlüsselbund nicht verfügbar; zum Entsperren neu laden",
     project_env_storage_plain: "In state.json gespeichert",
+    project_env_storage_owner: "Liegt auf dem Rechner des Projekts",
     project_env_storage_session: "Für diese Sitzung im Speicher",
     project_folders: "Sandbox-Ordner",
     project_folders_note: "Zusätzliche Ordner auf dem Rechner des Projekts für Terminals in der Sandbox. Ein schreibgeschützter Ordner innerhalb eines verborgenen Pfads bleibt dennoch sichtbar. Ordner, die einen verborgenen Pfad oder App-Dateien enthalten, werden übersprungen. Änderungen gelten für neu gestartete Terminals.",

@@ -31,15 +31,18 @@ use sha3::{Digest, Sha3_256};
 
 use crate::Paths;
 use crate::handshake::{self, Session};
-use crate::keys::{self, HostTrust, PublicKey};
-use crate::mux::spawn_writer;
+use crate::keys::{self, HostTrust, Identity, PublicKey};
+use crate::mux::spawn_writer_closing;
 use crate::output::Decoder;
 use crate::proto::{Msg, OpenSpec};
 use crate::session::GONE_EXIT;
 use crate::sys::UnixStream;
-use crate::transport::{FrameRead, FrameWrite, Plain};
+use crate::transport::{FrameRead, FrameWrite, Plain, Wakes};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the first address of a machine has for itself before the next
+/// one is tried beside it.
+const ADDRESS_STAGGER: Duration = Duration::from_millis(400);
 /// How long a master waits without clients before it exits.
 const PERSIST: Duration = Duration::from_secs(600);
 /// How long `exec` waits for a new master to log in.
@@ -240,12 +243,17 @@ pub fn connect(paths: &Paths, address: &str) -> io::Result<Session<TcpStream>> {
                 io::ErrorKind::NotFound,
                 format!("{} has no address", machine.name),
             );
-            for candidate in book.candidates(host) {
-                let name = machine.name.clone();
-                let result = connect_with(paths, &candidate, |seen| {
-                    if *seen == key {
-                        Ok(())
-                    } else {
+            let mut stranger = None;
+            let identity = paths.load_identity()?;
+            for (candidate, stream) in Dial::new(book.candidates(host)) {
+                let name = &machine.name;
+                let mut known = false;
+                let result = stream.and_then(|stream| {
+                    log_in(stream, &identity, |seen| {
+                        if *seen == key {
+                            known = true;
+                            return Ok(());
+                        }
                         Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!(
@@ -254,19 +262,25 @@ pub fn connect(paths: &Paths, address: &str) -> io::Result<Session<TcpStream>> {
                                 seen.fingerprint()
                             ),
                         ))
-                    }
+                    })
                 });
                 match result {
                     Ok(session) => return Ok(session),
-                    // A wrong key or a refused login ends the search: another
-                    // address would not change the answer.
-                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    // The machine refused the login: another of its addresses
+                    // would not change the answer.
+                    Err(error) if known && error.kind() == io::ErrorKind::PermissionDenied => {
                         return Err(error);
+                    }
+                    // Another machine has the address, as after a laptop
+                    // moved to a network with the same addresses. Ours may
+                    // still answer on another one.
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        stranger.get_or_insert(error);
                     }
                     Err(error) => last = error,
                 }
             }
-            return Err(last);
+            return Err(stranger.unwrap_or(last));
         }
     }
     connect_with(paths, address, |key| {
@@ -468,13 +482,76 @@ fn connect_with(
         (Some(via), last) => crate::jump::connect(paths, via, last)?,
         (None, _) => tcp_connect(address)?,
     };
+    log_in(stream, &identity, check_host)
+}
+
+/// Runs the handshake on `stream`.
+fn log_in(
+    stream: TcpStream,
+    identity: &Identity,
+    check_host: impl FnOnce(&PublicKey) -> io::Result<()>,
+) -> io::Result<Session<TcpStream>> {
     stream.set_nodelay(true)?;
     crate::transport::keep_alive(&stream);
     stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
     let control = stream.try_clone()?;
-    let session = handshake::client(stream, &identity, check_host)?;
+    let session = handshake::client(stream, identity, check_host)?;
     control.set_read_timeout(None)?;
     Ok(session)
+}
+
+/// Connects to the addresses of one machine and yields them as they answer
+/// or fail. The next address starts when one failed or the last had
+/// [`ADDRESS_STAGGER`] for itself, so an address of a network this machine
+/// left does not hold up the others until it times out.
+struct Dial {
+    addresses: std::vec::IntoIter<String>,
+    /// Addresses tried that did not answer yet.
+    open: usize,
+    answered: mpsc::Sender<(String, io::Result<TcpStream>)>,
+    answers: mpsc::Receiver<(String, io::Result<TcpStream>)>,
+}
+
+impl Dial {
+    fn new(addresses: Vec<String>) -> Self {
+        let (answered, answers) = mpsc::channel();
+        Self {
+            addresses: addresses.into_iter(),
+            open: 0,
+            answered,
+            answers,
+        }
+    }
+}
+
+impl Iterator for Dial {
+    type Item = (String, io::Result<TcpStream>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            // One that answered during the last handshake goes first.
+            let answer = match self.answers.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(_) => match self.addresses.next() {
+                    Some(address) => {
+                        self.open += 1;
+                        let answered = self.answered.clone();
+                        thread::spawn(move || {
+                            let stream = tcp_connect(&address);
+                            let _ = answered.send((address, stream));
+                        });
+                        self.answers.recv_timeout(ADDRESS_STAGGER).ok()
+                    }
+                    None if self.open == 0 => return None,
+                    None => self.answers.recv().ok(),
+                },
+            };
+            if answer.is_some() {
+                self.open -= 1;
+                return answer;
+            }
+        }
+    }
 }
 
 pub(crate) fn tcp_connect(address: &str) -> io::Result<TcpStream> {
@@ -549,11 +626,20 @@ pub fn master_socket(paths: &Paths, address: &str) -> PathBuf {
     crate::runtime_dir().join(format!("{name}.sock"))
 }
 
-/// Takes `lock` for the helper that will listen on `socket`. Returns false
-/// when another one listens there already. A helper holds its lock while it
+/// What [`lock_or_find`] found.
+pub(crate) enum Helper {
+    /// Another one listens already.
+    Listens,
+    /// The lock is ours. `waited` when another helper held it before.
+    Ours { waited: bool },
+}
+
+/// Takes `lock` for the helper that will listen on `socket`, unless
+/// another one listens there already. A helper holds its lock while it
 /// runs, so one started at the same time waits for the first to listen, not
 /// for it to exit.
-pub(crate) fn lock_or_find(lock: &std::fs::File, socket: &std::path::Path) -> io::Result<bool> {
+pub(crate) fn lock_or_find(lock: &std::fs::File, socket: &std::path::Path) -> io::Result<Helper> {
+    let mut waited = false;
     loop {
         let locked = match lock.try_lock() {
             Ok(()) => true,
@@ -561,11 +647,12 @@ pub(crate) fn lock_or_find(lock: &std::fs::File, socket: &std::path::Path) -> io
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         };
         if UnixStream::connect(socket).is_ok() {
-            return Ok(false);
+            return Ok(Helper::Listens);
         }
         if locked {
-            return Ok(true);
+            return Ok(Helper::Ours { waited });
         }
+        waited = true;
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -578,15 +665,35 @@ pub fn run_master(paths: &Paths, address: &str) -> io::Result<()> {
     crate::sys::ignore_hangup();
     let socket = master_socket(paths, address);
     crate::create_runtime_dir()?;
-    let lock = std::fs::File::create(socket.with_extension("lock"))?;
-    if !lock_or_find(&lock, &socket)? {
+    let mut lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(socket.with_extension("lock"))?;
+    let Helper::Ours { waited } = lock_or_find(&lock, &socket)? else {
         println!("ready");
         return Ok(());
+    };
+    // While the server is out of reach every terminal starts a master, and
+    // only one tries at a time. The ones that waited for it take its answer,
+    // which it left in the lock file: were each to try in turn, the last
+    // would wait for all their timeouts.
+    if waited {
+        let mut failed = String::new();
+        let _ = lock.read_to_string(&mut failed);
+        if !failed.is_empty() {
+            println!("error: {failed}");
+            return Err(io::Error::other(failed));
+        }
     }
+    lock.set_len(0)?;
     let session = match connect(paths, address) {
         Ok(session) => session,
         Err(error) => {
-            println!("error: {error}");
+            let line = error.to_string().replace(['\r', '\n'], " ");
+            let _ = lock.write_all(line.as_bytes());
+            println!("error: {line}");
             return Err(error);
         }
     };
@@ -599,9 +706,23 @@ pub fn run_master(paths: &Paths, address: &str) -> io::Result<()> {
 
     let routes: Arc<Routes> = Arc::default();
     let (remote_tx, remote_rx) = mpsc::sync_channel::<Msg>(crate::exec::OUTBOX_DEPTH);
-    spawn_writer(session.writer, remote_rx);
+    if let Ok(stream) = session.reader.stream().try_clone() {
+        thread::spawn(move || probe_after_sleep(&stream));
+    }
+    // The server is gone. Clients see their sockets close.
+    let server_gone = {
+        let (socket, routes) = (socket.clone(), routes.clone());
+        move || {
+            let _ = std::fs::remove_file(&socket);
+            routes.lock().unwrap().clear();
+            thread::sleep(Duration::from_millis(200));
+            std::process::exit(0);
+        }
+    };
+    // The reader may wait for a client that does not read, so it alone would
+    // not always notice.
+    spawn_writer_closing(session.writer, remote_rx, server_gone.clone());
 
-    let cleanup_socket = socket.clone();
     let reader_routes = routes.clone();
     let mut remote_reader = session.reader;
     thread::spawn(move || {
@@ -614,11 +735,7 @@ pub fn run_master(paths: &Paths, address: &str) -> io::Result<()> {
                 route.deliver(msg);
             }
         }
-        // The server is gone. Clients see their sockets close.
-        let _ = std::fs::remove_file(&cleanup_socket);
-        reader_routes.lock().unwrap().clear();
-        thread::sleep(Duration::from_millis(200));
-        std::process::exit(0);
+        server_gone();
     });
 
     let idle_routes = routes.clone();
@@ -651,6 +768,23 @@ pub fn run_master(paths: &Paths, address: &str) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Asks the server for a sign of life whenever this machine woke up: it, or
+/// a router on the way, may have dropped the connection meanwhile.
+fn probe_after_sleep(stream: &TcpStream) {
+    let mut wakes = Wakes::default();
+    let mut probing: Option<Instant> = None;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        if wakes.woke() {
+            crate::transport::probe(stream);
+            probing = Some(Instant::now());
+        } else if probing.is_some_and(|since| since.elapsed() >= crate::transport::PROBE) {
+            crate::transport::keep_alive(stream);
+            probing = None;
+        }
+    }
 }
 
 /// Carries one exec client's channel between its Unix socket and the server.
@@ -949,6 +1083,8 @@ fn exec_inner(paths: &Paths, options: &mut ExecOptions) -> io::Result<i32> {
 
 /// Input typed while the connection is down, sent once it is back.
 const MAX_PENDING: usize = 64 * 1024;
+/// Shortest wait between reconnect attempts.
+const MIN_RETRY: Duration = Duration::from_secs(1);
 /// Longest wait between reconnect attempts.
 const MAX_RETRY: Duration = Duration::from_secs(15);
 
@@ -1004,8 +1140,12 @@ enum Step {
     Fatal(io::Error),
     /// Retry this attachment from the last complete block without compression.
     InvalidOutput(io::Error),
-    /// The connection failed or dropped; try again.
-    Lost(String),
+    /// The connection failed or dropped; try again. `attached` when it
+    /// showed the session before.
+    Lost {
+        problem: String,
+        attached: bool,
+    },
     /// The server does not have the session.
     Gone,
 }
@@ -1030,12 +1170,23 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
     }
     let _raw = RawMode::enter();
     let stdin_link = link.clone();
+    // Read apart from sending: a connection that died unnoticed, as while the
+    // machine slept, takes nothing for a while, and the app's window would
+    // wait for room in the PTY with it.
+    let (typed, input) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for data in input {
+            stdin_link.lock().unwrap().input(&data);
+        }
+    });
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = vec![0u8; 16 * 1024];
         // A PTY has no end of input to pass on.
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
-            stdin_link.lock().unwrap().input(&buf[..n]);
+            if typed.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
         }
     });
     #[cfg(unix)]
@@ -1063,12 +1214,15 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
     let mut run = [0u8; 8];
     getrandom::fill(&mut run).map_err(io::Error::other)?;
     let run = Some(u64::from_be_bytes(run));
-    let mut retry = Duration::from_secs(1);
+    let mut retry = MIN_RETRY;
     let mut shown_problem = String::new();
     let mut deflate = options.spec.deflate;
     loop {
         let step = match channel_connection(paths, &options.target, options.direct) {
-            Err(error) => Step::Lost(error.to_string()),
+            Err(error) => Step::Lost {
+                problem: error.to_string(),
+                attached: false,
+            },
             Ok((reader, writer)) => {
                 start_forwards(paths, options);
                 let mut spec = options.spec.clone();
@@ -1112,9 +1266,11 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
             }
             Step::InvalidOutput(_) if deflate && received.is_some() => deflate = false,
             Step::InvalidOutput(error) | Step::Fatal(error) => return Err(error),
-            Step::Lost(problem) => {
-                if received.is_some() && shown_problem.is_empty() {
-                    retry = Duration::from_secs(1);
+            Step::Lost { problem, attached } => {
+                // It worked in between, so this is a new problem.
+                if attached {
+                    retry = MIN_RETRY;
+                    shown_problem.clear();
                 }
                 let (words, wait) = describe_problem(&problem);
                 if problem != shown_problem {
@@ -1138,16 +1294,48 @@ fn exec_session(paths: &Paths, options: &ExecOptions) -> io::Result<i32> {
                     let _ = stderr.flush();
                     shown_problem = problem;
                 }
+                let socket = match &options.target {
+                    ExecTarget::Remote(address) if !options.direct => {
+                        Some(master_socket(paths, address))
+                    }
+                    _ => None,
+                };
                 match wait {
                     Wait::Backoff => {
-                        thread::sleep(retry);
-                        retry = (retry * 2).min(MAX_RETRY);
+                        retry = if wait_to_retry(retry, socket.as_deref()) {
+                            MIN_RETRY
+                        } else {
+                            (retry * 2).min(MAX_RETRY)
+                        };
                     }
                     Wait::Trust => wait_for_trust(paths),
-                    Wait::Refused => thread::sleep(REFUSED_RETRY),
+                    Wait::Refused => {
+                        wait_to_retry(REFUSED_RETRY, socket.as_deref());
+                    }
                 }
             }
         }
+    }
+}
+
+/// Waits `pause` before the next try. True when it ended early, though not
+/// before [`MIN_RETRY`]: the machine woke up, or a master listens on
+/// `socket`, so another terminal reached the server already.
+fn wait_to_retry(pause: Duration, socket: Option<&std::path::Path>) -> bool {
+    let started = Instant::now();
+    let mut wakes = Wakes::default();
+    let mut early = false;
+    loop {
+        let left = pause.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        if early && started.elapsed() >= MIN_RETRY {
+            return true;
+        }
+        thread::sleep(left.min(Duration::from_millis(250)));
+        early |= wakes.woke()
+            || socket.is_some_and(|socket| socket.exists() && UnixStream::connect(socket).is_ok());
     }
 }
 
@@ -1221,7 +1409,7 @@ fn session_connection(
         // with the connection. One that attached before has sessions.
         return Step::Fatal(io::Error::new(io::ErrorKind::ConnectionAborted, problem));
     }
-    Step::Lost(problem)
+    Step::Lost { problem, attached }
 }
 
 #[cfg(windows)]
@@ -1301,6 +1489,51 @@ mod tests {
         let step = session_connection(reader, &Mutex::new(Link::default()), &mut received, "s");
         assert!(matches!(step, Step::InvalidOutput(_)));
         assert_eq!(received, Some(509));
+    }
+
+    /// An address nobody answers on, as one of a network this machine left,
+    /// does not hold up the one that works.
+    #[test]
+    fn a_dead_address_does_not_hold_up_the_next_one() {
+        // Takes no connection: its backlog is full.
+        let full = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        rustix::net::listen(&full, 0).unwrap();
+        let full = full.local_addr().unwrap();
+        let _held: Vec<_> = (0..4)
+            .map(|_| TcpStream::connect_timeout(&full, Duration::from_millis(100)))
+            .collect();
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = open.local_addr().unwrap().to_string();
+
+        let started = Instant::now();
+        let mut dial = Dial::new(vec![closed.clone(), full.to_string(), open.clone()]);
+        let (address, stream) = dial.next().unwrap();
+        assert_eq!(address, closed);
+        assert!(stream.is_err());
+        let (address, _) = dial.next().unwrap();
+        assert_eq!(address, open);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut none = Dial::new(Vec::new());
+        assert!(none.next().is_none());
+    }
+
+    /// A terminal that waits for its next try goes on as soon as another
+    /// one reached the server.
+    #[test]
+    fn a_listening_master_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("m.sock");
+        assert!(!wait_to_retry(Duration::from_millis(300), Some(&socket)));
+        let _listener = crate::sys::bind_private_socket(&socket).unwrap();
+        let started = Instant::now();
+        assert!(wait_to_retry(Duration::from_secs(60), Some(&socket)));
+        assert!(started.elapsed() >= MIN_RETRY);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A terminal's `exec` that stops reading is cut off once too much

@@ -26,6 +26,11 @@
 //! them with [`GUEST_FORWARD_VAR`], and [`Sandboxes::relay_vm`]
 //! listens where Firecracker connects the guest's connections to the host
 //! (see `guest.rs`).
+//!
+//! A command in a sandbox of the serving app gets the same signing proxy
+//! when its [`cmdterm_env::HostedSandbox::sign`] says so, through a Unix
+//! socket per project that the sandbox may reach
+//! ([`Sandboxes::sandbox_sign`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,6 +110,8 @@ pub(super) struct HostForward {
     // Windows servers have no agent socket.
     #[cfg_attr(not(unix), allow(dead_code))]
     agent: Option<PathBuf>,
+    /// The projects whose sandboxes sign through a socket of their own.
+    sandboxed: std::collections::HashSet<String>,
     /// The sockets of the key's VMs that reach the proxy and the agent.
     #[cfg(unix)]
     vm_relays: std::collections::HashSet<PathBuf>,
@@ -268,13 +275,41 @@ impl Sandboxes {
         let hub = Arc::downgrade(&self.hub(owner));
         let wait = Duration::from_secs(self.sign_wait.load(std::sync::atomic::Ordering::Relaxed));
         proxy.set_remote_signer(Some(Arc::new(move |job: &SignJob, scope: Option<&str>| {
-            hub.upgrade()?.sign(job, scope, wait)
+            let output = hub.upgrade().and_then(|hub| hub.sign(job, scope, wait));
+            // This proxy has no guard, so a sandbox, which alone has a
+            // scope, must never sign with this machine's keys here.
+            output.or_else(|| {
+                scope?;
+                Some(job.refusal(
+                    "cmdterm sandbox: signing: no connected device of yours signs. Update \
+                     scriptschnell-term on the machine this terminal was opened on.\n",
+                ))
+            })
         })));
         let endpoint = proxy.endpoint();
         let token = endpoint.token.as_ref().ok_or("the proxy has no token")?;
         let url = token.url(endpoint.port);
         forward.sign = Some((proxy, url.clone()));
         Ok(url)
+    }
+
+    /// The Unix socket of `owner`'s signing proxy for sandboxes of
+    /// `project`, which the questions on the client name.
+    pub(crate) fn sandbox_sign(&self, owner: &str, project: &str) -> Result<PathBuf, String> {
+        self.sign_proxy(owner)?;
+        let dir = self.owner_dir(owner)?;
+        let scope = format!("app:{project}");
+        (self.hub(owner).projects.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope.clone(), project.to_owned());
+        let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+        let forward = forwards.entry(owner.to_owned()).or_default();
+        forward.sandboxed.insert(scope.clone());
+        let socket = dir.join(format!("sign-{}.sock", forward.sandboxed.len()));
+        let (proxy, _) = forward.sign.as_ref().ok_or("the signing proxy stopped")?;
+        // One it has for the scope already keeps its socket.
+        let endpoint = (proxy.endpoint_for(&scope, &socket)).map_err(|e| e.to_string())?;
+        Ok(endpoint.socket)
     }
 
     /// The socket of `owner`'s SSH agent, started the first time.
@@ -569,6 +604,70 @@ mod tests {
         drop(answering.join().unwrap());
         // The list stays for when no client is connected.
         assert_eq!(ask(&[ssh_agent::REQUEST_IDENTITIES]), listed);
+        sandboxes.stop();
+    }
+
+    #[test]
+    fn sandboxes_of_the_app_sign_on_the_client_and_never_here() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes = super::super::tests::sandboxes(dir.path());
+        let socket = sandboxes.sandbox_sign("o", "/srv/p").unwrap();
+        assert_eq!(sandboxes.sandbox_sign("o", "/srv/p").unwrap(), socket);
+        assert_ne!(sandboxes.sandbox_sign("o", "/srv/q").unwrap(), socket);
+        let sign = || {
+            let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            let head = "SIGN openpgp HTTP/1.1\r\nSign-Action: sign\r\nSign-Key: K\r\n\
+                        Sign-Status-Fd: 2\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(b".\0\0\0\0").unwrap();
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).unwrap();
+            String::from_utf8_lossy(&answer).into_owned()
+        };
+
+        // A client that does not sign: refused, not signed here unasked.
+        let (tx, old) = mpsc::sync_channel(64);
+        let mut channel = sandboxes.events(7, "o", tx);
+        let answer = sign();
+        assert!(
+            answer.contains("no connected device of yours signs"),
+            "{answer}"
+        );
+
+        // One that does gets the job with the project.
+        let hello = Hello {
+            hello: Capabilities {
+                sign: true,
+                agent: false,
+            },
+        };
+        channel.input(format!("{}\n", serde_json::to_string(&hello).unwrap()).into_bytes());
+        let signing = std::thread::spawn(move || {
+            loop {
+                let Msg::Data(_, line) = old.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                    continue;
+                };
+                let Ok(Event::Signing { jobs }) = serde_json::from_slice(&line) else {
+                    continue;
+                };
+                let Some(job) = jobs.first() else { continue };
+                let signed = crate::sandboxes::Signed {
+                    signed: job.id,
+                    output: cmdterm_env::SignOutput {
+                        stdout: b"BY THE CLIENT".to_vec(),
+                        ..Default::default()
+                    },
+                };
+                let line = format!("{}\n", serde_json::to_string(&signed).unwrap());
+                channel.input(line.into_bytes());
+                return (channel, job.project.clone());
+            }
+        });
+        // The hello may still be on its way.
+        let answer = sign();
+        assert!(answer.contains("BY THE CLIENT"), "{answer}");
+        assert_eq!(signing.join().unwrap().1.as_deref(), Some("/srv/p"));
         sandboxes.stop();
     }
 }

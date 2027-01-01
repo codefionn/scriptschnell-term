@@ -20,16 +20,24 @@
 //! environment, so a sandboxed agent copies out only what its sandbox may
 //! read and copies in only where it may write. Nothing here asks the user:
 //! adding an environment is the user's consent to its use.
+//!
+//! A project that another desktop shares uses that desktop's environments.
+//! The requests of its terminals go there ([`Owner`]), so the locations, the
+//! keys and the network are that desktop's, and its app answers them with
+//! [`Computes::answer`].
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::Engine as _;
 use cmdterm_env::{EnvCommand, Environment, TransferOptions, TransferSide};
+use cmdterm_remote::projects::{self, Action, Answer, Call, Side};
 use serde_json::{Value, json};
 
-use super::{Control, Request, Response, Terminal};
+use super::{Control, Request, Response, Terminal, percent_decode};
 use crate::state::{ComputeEnv, ComputeShell};
 
 /// What the UI thread publishes: the environments of the settings and of
@@ -38,8 +46,38 @@ use crate::state::{ComputeEnv, ComputeShell};
 pub struct ComputeConfig {
     pub global: Vec<ComputeEnv>,
     pub projects: HashMap<u64, Vec<ComputeEnv>>,
+    /// The desktops that keep the environments of projects they share.
+    pub owners: HashMap<u64, Owner>,
     pub ssh_program: Option<String>,
 }
+
+/// Where a project lives whose desktop keeps its compute environments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Owner {
+    pub env: Environment,
+    /// The project's root there.
+    pub root: PathBuf,
+}
+
+/// The compute environments and what the app found out about them.
+#[derive(Default)]
+pub struct Computes(Mutex<Known>);
+
+#[derive(Default)]
+struct Known {
+    config: ComputeConfig,
+    /// How each environment runs commands, by location and shell setting,
+    /// once found.
+    shells: HashMap<String, Shell>,
+    /// The memory and cores of each, by the same key, once found.
+    rooms: HashMap<String, Room>,
+    /// The places of environments an [`Owner`] keeps, by project and name.
+    places: HashMap<(u64, String), Place>,
+}
+
+/// How long a request to an [`Owner`] may take: as long as the longest copy,
+/// since the owner limits commands itself. A lost connection ends it sooner.
+const OWNER_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// How commands run in an environment, found once per location.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +100,7 @@ pub(super) struct Room {
 }
 
 /// Where a `control run --compute` command runs, as the locks count it.
+#[derive(Clone, Debug)]
 pub(super) struct Place {
     pub machine: String,
     pub kind: &'static str,
@@ -393,12 +432,7 @@ impl Control {
     /// Replaces the compute environments after a change of the settings or
     /// of a project.
     pub fn publish_compute(&self, config: ComputeConfig) {
-        let mut state = self.lock();
-        if state.compute != config {
-            state.shells.clear();
-            state.rooms.clear();
-        }
-        state.compute = config;
+        self.computes.publish(config);
     }
 
     /// Notes where `token` 's terminal runs, the environment its side of a
@@ -416,29 +450,270 @@ impl Control {
         rest: &[&str],
         request: &Request,
     ) -> Response {
+        let own = || {
+            (self.lock().envs.get(token).cloned()).ok_or_else(|| {
+                Response::error(
+                    409,
+                    "the app does not know where this terminal runs; open a new terminal",
+                )
+            })
+        };
+        let Some(owner) = self.computes.owner(terminal.project_id) else {
+            return self.computes.handle(
+                terminal.project_id,
+                &terminal.worktree,
+                &|| Ok((own()?, None)),
+                method,
+                rest,
+                request,
+                &request.gone,
+            );
+        };
+        // Only a copy has a side of its own.
+        let side = match rest {
+            [_, "push" | "pull"] => match own().map(|env| side_of(&env)) {
+                Ok(Some(side)) => side,
+                Ok(None) => {
+                    return Response::error(
+                        409,
+                        "this terminal does not run on its project's machine; open a new terminal",
+                    );
+                }
+                Err(response) => return response,
+            },
+            _ => Side::Host,
+        };
+        let action = Action::Compute {
+            worktree: terminal.worktree.clone(),
+            side,
+            method: method.to_owned(),
+            path: request.path.clone(),
+            body: String::from_utf8_lossy(&request.body).into_owned(),
+        };
+        ask(&owner, action, &|| request.gone.load(Ordering::Acquire))
+    }
+
+    /// The machine of the environment `name` that `terminal` may use, as
+    /// locks name it.
+    pub(super) fn compute_machine(
+        &self,
+        terminal: &Terminal,
+        name: &str,
+    ) -> Result<String, Response> {
+        if self.computes.owner(terminal.project_id).is_some() {
+            return Ok(self.compute_place(terminal, name)?.machine);
+        }
+        let (_, env, _) = self.computes.entry(terminal.project_id, name)?;
+        Ok(env.base().label().to_owned())
+    }
+
+    /// Where a run on the environment `name` counts, and what that machine
+    /// has, which is asked once.
+    pub(super) fn compute_place(&self, terminal: &Terminal, name: &str) -> Result<Place, Response> {
+        let (Some(owner), Some(project)) = (
+            self.computes.owner(terminal.project_id),
+            terminal.project_id,
+        ) else {
+            return self.computes.place(terminal.project_id, name);
+        };
+        let key = (project, name.to_owned());
+        if let Some(place) = self.computes.lock().places.get(&key) {
+            return Ok(place.clone());
+        }
+        let name = name.to_owned();
+        let response = ask(&owner, Action::Place { name }, &|| false);
+        if response.status != 200 {
+            return Err(response);
+        }
+        let found: Value = serde_json::from_slice(&response.body).unwrap_or_default();
+        let machine = found["machine"].as_str().unwrap_or_default();
+        let kind = found["kind"].as_str().unwrap_or_default();
+        let place = Place {
+            // The names are the owner's: its own machine is the one the
+            // terminal is on, and its `gpu` need not be the one here.
+            machine: if kind == "local" {
+                terminal.machine.clone()
+            } else {
+                format!("{machine} via {}", terminal.machine)
+            },
+            kind: (["ssh", "vm", "custom", "container", "sandbox"].into_iter())
+                .find(|known| *known == kind)
+                .unwrap_or("remote"),
+            room: Room {
+                ram: found["ram"].as_u64().unwrap_or_default(),
+                cpus: (found["cpus"].as_u64()).map_or(0, |cpus| cpus.min(u32::MAX.into()) as u32),
+            },
+        };
+        if place.room != Room::default() {
+            self.computes.lock().places.insert(key, place.clone());
+        }
+        Ok(place)
+    }
+}
+
+/// Where on its project's desktop a terminal in `env` runs, `None` when it
+/// runs elsewhere.
+fn side_of(env: &Environment) -> Option<Side> {
+    match env {
+        Environment::Remote(_) => Some(Side::Host),
+        Environment::Sandbox(target) if target.policy.hosted.is_some() => Some(Side::Sandbox),
+        Environment::Container(target) if matches!(*target.host, Environment::Remote(_)) => {
+            let mut there = target.clone();
+            there.host = Box::new(Environment::Local);
+            Some(Side::Container(Environment::Container(there)))
+        }
+        _ => None,
+    }
+}
+
+/// Hands `action` to `owner` 's app. A machine that does not answer is a 502.
+fn ask(owner: &Owner, action: Action, stop: &dyn Fn() -> bool) -> Response {
+    let call = Call {
+        project: owner.root.clone(),
+        action,
+    };
+    match projects::call(&owner.env, &call, OWNER_TIMEOUT, stop) {
+        Ok(answer) => Response {
+            status: answer.status,
+            kind: if answer.text {
+                TEXT_KIND
+            } else {
+                "application/json"
+            },
+            body: answer.body.into_bytes(),
+            // It goes into a header line.
+            header: (answer.exit_code)
+                .filter(|code| code.parse::<i32>().is_ok())
+                .map(|code| ("X-Exit-Code", code)),
+        },
+        Err(error) => Response::error(
+            502,
+            &format!(
+                "{}, which keeps this project's compute environments: {error}",
+                owner.env.label()
+            ),
+        ),
+    }
+}
+
+const TEXT_KIND: &str = "text/plain; charset=utf-8";
+
+/// The terminal's side of a copy, with what it needs while it runs.
+type OwnSide = (Environment, Option<Box<dyn std::any::Any + Send>>);
+
+impl Computes {
+    fn lock(&self) -> MutexGuard<'_, Known> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Takes over `config`, and forgets what it knew when that changed.
+    pub fn publish(&self, config: ComputeConfig) {
+        let mut known = self.lock();
+        if known.config != config {
+            *known = Known {
+                config,
+                ..Known::default()
+            };
+        }
+    }
+
+    /// The desktop that keeps the environments of project `project`.
+    fn owner(&self, project: Option<u64>) -> Option<Owner> {
+        self.lock().config.owners.get(&project?).cloned()
+    }
+
+    /// Answers a `/v1/compute` request a device sent for a terminal in
+    /// `worktree` of this machine's project `project`. `own` gives where the
+    /// terminal runs.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one request")]
+    pub fn answer(
+        &self,
+        project: u64,
+        worktree: &Path,
+        own: &dyn Fn() -> Result<OwnSide, String>,
+        method: &str,
+        path: &str,
+        body: String,
+        gone: &AtomicBool,
+    ) -> Answer {
+        let request = Request {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            headers: Vec::new(),
+            body: body.into_bytes(),
+            gone: AtomicBool::new(false),
+        };
+        let route = path.split('?').next().unwrap_or_default();
+        let rest: Option<Vec<String>> = (route.strip_prefix("/v1/compute"))
+            .map(|rest| rest.split('/').filter(|part| !part.is_empty()))
+            .map(|parts| parts.map(percent_decode).collect());
+        let response = match rest {
+            Some(rest) => self.handle(
+                Some(project),
+                worktree,
+                &|| own().map_err(|why| Response::error(502, &why)),
+                method,
+                &rest.iter().map(String::as_str).collect::<Vec<_>>(),
+                &request,
+                gone,
+            ),
+            None => Response::error(404, "no such endpoint; see GET /v1/compute"),
+        };
+        answer_of(response)
+    }
+
+    /// The machine of the environment `name` and what it has, for a device's
+    /// terminal in this machine's project `project`.
+    pub fn place_answer(&self, project: u64, name: &str) -> Answer {
+        answer_of(match self.place(Some(project), name) {
+            Ok(place) => Response::json(
+                200,
+                &json!({
+                    "machine": place.machine,
+                    "kind": place.kind,
+                    "ram": place.room.ram,
+                    "cpus": place.room.cpus,
+                }),
+            ),
+            Err(response) => response,
+        })
+    }
+
+    /// A request of a terminal in `worktree` of project `project`, whose
+    /// environments this machine connects to.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one request")]
+    fn handle(
+        &self,
+        project: Option<u64>,
+        worktree: &Path,
+        own: &dyn Fn() -> Result<OwnSide, Response>,
+        method: &str,
+        rest: &[&str],
+        request: &Request,
+        gone: &AtomicBool,
+    ) -> Response {
         match (method, rest) {
-            ("GET", []) => self.compute_list(terminal),
-            ("GET", [name, "files"]) => match self.target(terminal, name) {
+            ("GET", []) => self.list(project),
+            ("GET", [name, "files"]) => match self.target(project, name) {
                 Ok(target) => list_files(&target, &request.query("path").unwrap_or_default()),
                 Err(response) => response,
             },
-            ("POST", [name, "exec"]) => match self.target(terminal, name) {
+            ("POST", [name, "exec"]) => match self.target(project, name) {
                 Ok(target) => {
                     let text = request.query("format").as_deref() == Some("text");
-                    let gone = || request.gone.load(Ordering::Acquire);
-                    exec(&target, &request.body, text, &gone)
+                    exec(&target, &request.body, text, &|| {
+                        gone.load(Ordering::Acquire)
+                    })
                 }
                 Err(response) => response,
             },
             ("POST", [name, way @ ("push" | "pull")]) => {
-                let Some(own) = self.lock().envs.get(token).cloned() else {
-                    return Response::error(
-                        409,
-                        "the app does not know where this terminal runs; open a new terminal",
-                    );
+                let (own, _keep) = match own() {
+                    Ok(own) => own,
+                    Err(response) => return response,
                 };
-                match self.target(terminal, name) {
-                    Ok(target) => copy(&target, &own, terminal, *way == "push", &request.body),
+                match self.target(project, name) {
+                    Ok(target) => copy(&target, &own, worktree, *way == "push", &request.body),
                     Err(response) => response,
                 }
             }
@@ -446,9 +721,9 @@ impl Control {
         }
     }
 
-    fn compute_list(&self, terminal: &Terminal) -> Response {
-        let config = self.lock().compute.clone();
-        let list: Vec<Value> = visible(&config, terminal.project_id)
+    fn list(&self, project: Option<u64>) -> Response {
+        let config = self.lock().config.clone();
+        let list: Vec<Value> = visible(&config, project)
             .into_iter()
             .map(|(entry, scope)| {
                 let mut item = json!({
@@ -476,21 +751,10 @@ impl Control {
         Response::json(200, &json!({ "environments": list }))
     }
 
-    /// The machine of the environment `name` that `terminal` may use, as
-    /// locks name it.
-    pub(super) fn compute_machine(
-        &self,
-        terminal: &Terminal,
-        name: &str,
-    ) -> Result<String, Response> {
-        let (_, env, _) = self.entry(terminal, name)?;
-        Ok(env.base().label().to_owned())
-    }
-
     /// Where a run on the environment `name` counts, and what that machine
     /// has, which is asked once.
-    pub(super) fn compute_place(&self, terminal: &Terminal, name: &str) -> Result<Place, Response> {
-        let target = self.target(terminal, name)?;
+    fn place(&self, project: Option<u64>, name: &str) -> Result<Place, Response> {
+        let target = self.target(project, name)?;
         let key = shell_key(&target.entry);
         let known = self.lock().rooms.get(&key).copied();
         let room = known.or_else(|| {
@@ -505,18 +769,18 @@ impl Control {
         })
     }
 
-    /// The entry `name` that `terminal` may use, with its environment and
+    /// The entry `name` that terminals of `project` may use, with its environment and
     /// folder.
     fn entry(
         &self,
-        terminal: &Terminal,
+        project: Option<u64>,
         name: &str,
     ) -> Result<(ComputeEnv, Environment, String), Response> {
         if !crate::state::valid_compute_name(name) {
             return Err(Response::error(400, "bad compute environment name"));
         }
-        let config = self.lock().compute.clone();
-        let visible = visible(&config, terminal.project_id);
+        let config = self.lock().config.clone();
+        let visible = visible(&config, project);
         let Some((entry, _)) = visible.iter().find(|(entry, _)| entry.name == name) else {
             let names: Vec<&str> = visible
                 .iter()
@@ -544,9 +808,10 @@ impl Control {
         Ok((entry.clone(), env, dir))
     }
 
-    /// The environment `name` that `terminal` may use, with its shell.
-    fn target(&self, terminal: &Terminal, name: &str) -> Result<Target, Response> {
-        let (entry, env, dir) = self.entry(terminal, name)?;
+    /// The environment `name` that terminals of `project` may use, with its
+    /// shell.
+    fn target(&self, project: Option<u64>, name: &str) -> Result<Target, Response> {
+        let (entry, env, dir) = self.entry(project, name)?;
         let key = shell_key(&entry);
         let known = self.lock().shells.get(&key).cloned();
         let shell = match known {
@@ -563,6 +828,16 @@ impl Control {
             dir,
             shell,
         })
+    }
+}
+
+/// `response` as it travels to the device that asked.
+fn answer_of(response: Response) -> Answer {
+    Answer {
+        status: response.status,
+        text: response.kind == TEXT_KIND,
+        body: String::from_utf8_lossy(&response.body).into_owned(),
+        exit_code: response.header.map(|(_, value)| value),
     }
 }
 
@@ -786,13 +1061,7 @@ fn exec(target: &Target, body: &[u8], text: bool, gone: &dyn Fn() -> bool) -> Re
 
 /// `POST /v1/compute/<name>/push` (`push` is true) and `/pull`: copies
 /// between `own`, where the terminal runs, and the target.
-fn copy(
-    target: &Target,
-    own: &Environment,
-    terminal: &Terminal,
-    push: bool,
-    body: &[u8],
-) -> Response {
+fn copy(target: &Target, own: &Environment, worktree: &Path, push: bool, body: &[u8]) -> Response {
     let body: Value = match serde_json::from_slice(body) {
         Ok(body @ Value::Object(_)) => body,
         Ok(_) => return Response::error(400, "the body is a JSON object"),
@@ -827,7 +1096,7 @@ fn copy(
         .unwrap_or(false);
     // A devcontainer sees the worktree at a path of its own, so relative
     // paths there start in the command's own folder.
-    let worktree = terminal.worktree.to_string_lossy();
+    let worktree = worktree.to_string_lossy();
     let own_base = match own {
         Environment::Container(_) => None,
         _ => Some(worktree.as_ref()),
@@ -1036,7 +1305,7 @@ mod tests {
         let config = ComputeConfig {
             global: vec![env("gpu", "gpu:~"), env("ci", "ci:~")],
             projects: HashMap::from([(1, vec![env("gpu", "big-gpu:~/w")])]),
-            ssh_program: None,
+            ..ComputeConfig::default()
         };
         let names = |project| -> Vec<(String, String, &'static str)> {
             visible(&config, project)

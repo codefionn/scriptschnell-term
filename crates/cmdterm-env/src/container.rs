@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EnvCommand, Environment};
+use crate::{EnvCommand, Environment, ProjectVars};
 
 /// A running container. The devcontainer support in `cmdterm`'s `container`
 /// module creates these; any container started by other means works too.
@@ -84,7 +84,18 @@ impl ContainerTarget {
             .iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))
             .chain(command.vars.iter().cloned());
+        // The host's server puts the values into the engine's environment,
+        // and the engine passes a name without a value from there.
+        let mut kept = None;
         for (key, value) in vars {
+            if let Some(names) = ProjectVars::names(&key, &value) {
+                for name in names {
+                    args.push("-e".into());
+                    args.push(name.into());
+                }
+                kept = Some((key, value));
+                continue;
+            }
             let mut pair = key;
             pair.push("=");
             pair.push(value);
@@ -94,7 +105,11 @@ impl ContainerTarget {
         args.push(self.container.clone().into());
         args.push(command.program.clone());
         args.extend(command.args.iter().cloned());
-        self.host.command(&self.engine).args(args)
+        let engine = self.host.command(&self.engine).args(args);
+        match kept {
+            Some((key, value)) => engine.var(key, value),
+            None => engine,
+        }
     }
 }
 
@@ -115,6 +130,30 @@ mod tests {
             .chain(command.get_args())
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn variables_the_host_keeps_reach_the_container_by_name() {
+        let vars = ProjectVars {
+            project: "/srv/app".into(),
+            worktree: "/srv/app".into(),
+            names: vec!["TOKEN".into()],
+        };
+        let (key, value) = vars.to_var();
+        let command = Environment::Container(Box::new(target()))
+            .command("env")
+            .var(&key, &value)
+            .var("B", "2");
+        let lowered = command.to_std();
+        let args = argv(&lowered);
+        let at = args.iter().position(|a| a == "TOKEN").unwrap();
+        assert_eq!(args[at - 1], "-e");
+        assert!(args.contains(&"B=2".to_owned()));
+        assert!(!args.iter().any(|a| a.contains(crate::PROJECT_VARS_VAR)));
+        assert!(
+            (lowered.get_envs())
+                .any(|(k, v)| k == crate::PROJECT_VARS_VAR && v.is_some_and(|v| *v == *value))
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::workspace::Workspace;
 #[cfg(unix)]
 mod agent_harness;
 
-const VIEWPORT: Size = Size {
+pub(crate) const VIEWPORT: Size = Size {
     width: 1000.0,
     height: 600.0,
 };
@@ -5233,6 +5233,7 @@ fn a_shared_projects_sandbox_is_the_desktops_own() {
     assert_eq!(*target.host, env);
     let hosted = target.policy.hosted.as_ref().unwrap();
     assert_eq!((&*hosted.project, &*hosted.worktree), (path, path));
+    assert!(hosted.sign, "signs with this machine's keys by default");
     assert!(target.policy.proxy.is_none());
     assert!(!inner.runtimes.remote.contains_key(&id));
 }
@@ -5256,6 +5257,7 @@ fn devices_get_the_sandbox_of_this_apps_own_terminals() {
             project: project.into(),
             worktree: worktree.into(),
             sockets: Vec::new(),
+            sign: false,
         };
         let host = crate::served::AppProjects(served.clone());
         let asked = std::thread::spawn(move || host.sandbox(&ask));
@@ -5286,6 +5288,111 @@ fn devices_get_the_sandbox_of_this_apps_own_terminals() {
     let error = |project: &Path, worktree: &Path| ask(project, worktree).err().unwrap();
     assert!(error(Path::new("/nowhere"), &root).contains("not shared"));
     assert!(error(&root, &root.join("missing")).contains("no worktree"));
+    ws.stop_serving();
+}
+
+/// Devices reach the compute environments and variables of a project this app
+/// shares through this app, which connects to them itself.
+#[cfg(unix)]
+#[test]
+fn devices_use_the_settings_this_app_keeps() {
+    use cmdterm_remote::projects::{Action, Call, ProjectHost, Side};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let ws = workspace(dir.path());
+    add_project_and_wait(&ws, &repo);
+    let id = ws.borrow().state.projects[0].id;
+    let root = ws.borrow().state.projects[0].root.clone();
+    let entry = |name: &str| {
+        let location = dir.path().join(name);
+        std::fs::create_dir_all(&location).unwrap();
+        crate::state::ComputeEnv {
+            name: name.into(),
+            location: location.to_string_lossy().into_owned(),
+            shell: None,
+        }
+    };
+    {
+        let mut inner = ws.borrow_mut();
+        inner.settings.compute = vec![entry("everywhere")];
+        inner.state.project_mut(id).unwrap().compute = vec![entry("mine")];
+    }
+    ws.set_project_env_var(id, "OLD", "1");
+    ws.save_settings();
+    ws.serve("127.0.0.1:0").unwrap();
+    let served = ws.borrow().serving.as_ref().unwrap().projects.clone();
+    let host = || crate::served::AppProjects(served.clone());
+    let call = |project: &Path, action: Action| {
+        let (host, project) = (host(), project.to_path_buf());
+        let asked = std::thread::spawn(move || {
+            host.call(
+                Call { project, action },
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        });
+        while !asked.is_finished() {
+            ws.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        asked.join().unwrap()
+    };
+    let compute = |method: &str, path: &str, body: serde_json::Value| {
+        let action = Action::Compute {
+            worktree: root.clone(),
+            side: Side::Host,
+            method: method.into(),
+            path: format!("/v1/compute{path}"),
+            body: body.to_string(),
+        };
+        call(&root, action).unwrap()
+    };
+
+    let shared = host().list();
+    assert!(shared[0].machine.as_ref().unwrap().own_settings);
+    assert_eq!(shared[0].vars, ["OLD"]);
+    let config = shared[0].config.clone().unwrap();
+    assert_eq!(config.compute.unwrap()[0].name, "mine");
+    assert_eq!(shared[0].runtimes[0].0, root);
+
+    let list = compute("GET", "", serde_json::Value::Null);
+    assert!(list.body.contains("mine") && list.body.contains("everywhere"));
+    let command = serde_json::json!({ "command": "pwd; exit 3" });
+    let ran = compute("POST", "/mine/exec?format=text", command);
+    assert_eq!((ran.status, ran.text), (200, true));
+    assert!(ran.body.ends_with("/mine\n"), "{}", ran.body);
+    assert_eq!(ran.exit_code.as_deref(), Some("3"));
+    std::fs::write(root.join("model"), "m").unwrap();
+    let pushed = compute("POST", "/mine/push", serde_json::json!({ "from": "model" }));
+    assert_eq!(pushed.status, 200, "{}", pushed.body);
+    assert!(dir.path().join("mine/model").is_file());
+    let missing = compute("GET", "/nope/files", serde_json::Value::Null);
+    assert_eq!(missing.status, 404);
+    let place = call(
+        &root,
+        Action::Place {
+            name: "mine".into(),
+        },
+    )
+    .unwrap();
+    assert!(place.body.contains("\"kind\": \"local\""), "{}", place.body);
+
+    let (name, value) = ("NEW".to_owned(), "2".to_owned());
+    call(&root, Action::SetVar { name, value }).unwrap();
+    call(&root, Action::RemoveVar { name: "OLD".into() }).unwrap();
+    assert_eq!(host().list()[0].vars, ["NEW"]);
+    assert_eq!(
+        ws.borrow().worktree_env_vars(id, &root),
+        [("NEW".to_owned(), "2".to_owned())]
+    );
+    let bad = Action::SetVar {
+        name: "A B".into(),
+        value: String::new(),
+    };
+    assert!(call(&root, bad).is_err());
+    let elsewhere = Action::Place {
+        name: "mine".into(),
+    };
+    assert!(call(Path::new("/nowhere"), elsewhere).is_err());
     ws.stop_serving();
 }
 
@@ -5372,7 +5479,7 @@ fn a_terminal_a_signal_ended_stays_in_the_saved_layout_for_a_while() {
 
 /// A sandboxed terminal of a project another desktop shares runs in the
 /// sandbox that desktop's app starts, and reaches this app's control
-/// socket. Needs bwrap and `cargo build -p cmdterm-env -p cmdterm-remote`;
+/// socket. Commits there ask this app for the signature. Needs bwrap and `cargo build -p cmdterm-env -p cmdterm-remote`;
 /// run with `--ignored`.
 #[cfg(target_os = "linux")]
 #[test]
@@ -5399,6 +5506,16 @@ fn a_shared_projects_terminal_runs_in_the_desktops_sandbox() {
 
     let desk = workspace(&dir.path().join("desk"));
     add_project_and_wait(&desk, &repo);
+    let gpu = dir.path().join("gpu");
+    std::fs::create_dir_all(&gpu).unwrap();
+    let theirs = desk.borrow().state.projects[0].id;
+    (desk.borrow_mut().state.project_mut(theirs).unwrap()).compute =
+        vec![crate::state::ComputeEnv {
+            name: "gpu".into(),
+            location: gpu.to_string_lossy().into_owned(),
+            shell: None,
+        }];
+    desk.set_project_env_var(theirs, "WHOSE", "desk");
     desk.save();
     let there = desk.remote_paths();
     keys::authorize(&there.authorized_keys(), &me.public().to_line("test")).unwrap();
@@ -5411,6 +5528,7 @@ fn a_shared_projects_terminal_runs_in_the_desktops_sandbox() {
     let shared = cmdterm_remote::projects::fetch(&env, Duration::from_secs(20)).unwrap();
     let machine = shared[0].machine.clone();
     assert!(machine.as_ref().unwrap().own_sandboxes);
+    assert!(machine.as_ref().unwrap().own_settings);
 
     let ws = workspace(&dir.path().join("here"));
     ws.pick_agent_control(crate::state::AgentControl::On);
@@ -5432,16 +5550,50 @@ fn a_shared_projects_terminal_runs_in_the_desktops_sandbox() {
     let script = "code=$(curl -s -o /dev/null -w '%{http_code}' \
          --unix-socket \"$SCRIPTSCHNELL_TERM_SOCKET\" \
          -H \"Authorization: Bearer $SCRIPTSCHNELL_TERM_TOKEN\" http://app/v1/info)
-         echo \"$code $PWD\" > ran; sleep 60";
+         api() { curl -s --unix-socket \"$SCRIPTSCHNELL_TERM_SOCKET\" \
+           -H \"Authorization: Bearer $SCRIPTSCHNELL_TERM_TOKEN\" -d \"$2\" \"http://app/v1/compute/gpu/$1\"; }
+         echo data > model
+         api push '{\"from\": \"model\"}' > /dev/null
+         git -c user.name=me -c user.email=me@x -c user.signingKey=ABCD \
+           commit --allow-empty -S -m 'Signed there' > signed 2>&1
+         there=$(api 'exec?format=text' '{\"command\": \"pwd; cat model\"}' | tr '\\n' ' ')
+         echo \"$code $PWD $WHOSE $there\" > ran; sleep 60";
     let command = ["sh", "-c", script].map(str::to_owned).to_vec();
     ws.open_terminal(Some(command), None);
     let ran = shared[0].root.join("ran");
-    let expected = format!("200 {}\n", shared[0].root.display());
+    let gpu = cmdterm_env::canonicalize(&gpu).unwrap();
+    let expected = format!(
+        "200 {} desk {} data \n",
+        shared[0].root.display(),
+        gpu.display()
+    );
+    // The app here is asked for the signature, not the desktop's.
+    let question = |ws: &Workspace| {
+        let pending = ws.borrow().runtimes.approvals.pending();
+        (pending.into_iter()).find(|q| q.guard == cmdterm_env::GIT_SIGN_GUARD)
+    };
+    wait_until(|| {
+        desk.poll();
+        ws.poll();
+        question(&ws).is_some()
+    });
+    assert!(question(&desk).is_none());
+    let asked = question(&ws).unwrap();
+    assert_eq!(asked.host, "ABCD");
+    assert_eq!(asked.detail.as_deref(), Some("Signed there"));
+    let scope = format!("remote:{address}:{}", shared[0].root.display());
+    assert_eq!(asked.scope.as_deref(), Some(&*scope));
+    ws.borrow().runtimes.approvals.answer(asked.id, false);
     wait_until(|| {
         desk.poll();
         ws.poll();
         std::fs::read_to_string(&ran).is_ok_and(|text| text == expected)
     });
+    let signed = std::fs::read_to_string(shared[0].root.join("signed")).unwrap();
+    assert!(
+        signed.contains("is blocked (a commit with ABCD)"),
+        "{signed}"
+    );
     desk.stop_serving();
 }
 
@@ -9114,7 +9266,7 @@ fn a_paired_computer_adds_and_configures_projects_of_the_serving_desktop() {
     let listed: Vec<projects::SharedProject> = serde_json::from_slice(&ask(&[])).unwrap();
     assert_eq!(
         listed[0].config,
-        Some(ws.borrow().state.projects[0].config())
+        Some(ws.borrow().state.projects[0].owner_config())
     );
     // The desktop's own settings go along, as they are now.
     ws.borrow_mut().settings.sandbox.allowed_hosts = vec!["there.example".into()];

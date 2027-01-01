@@ -185,6 +185,14 @@ pub struct Project {
     /// sent them. They apply to the project in place of this machine's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineSettings>,
+    /// The names of the variables that desktop keeps for this project, when
+    /// it is [`Self::owned`]. [`Self::env_vars`] then wait unused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_vars: Vec<String>,
+    /// The runtimes that desktop gives worktrees, as last taken over from
+    /// it, so a choice made here since stays until that desktop changes its.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_runtimes: Vec<(PathBuf, Runtime)>,
 }
 
 impl Project {
@@ -214,6 +222,55 @@ impl Project {
             && crate::remote_sandbox::server_of(&self.env).is_some()
     }
 
+    /// Whether the desktop that shares this project keeps all its settings:
+    /// its compute environments, variables and remembered answers too. Its
+    /// app uses them there, and this machine only shows and changes them.
+    pub fn owned(&self) -> bool {
+        self.owner_sandboxes()
+            && (self.machine.as_ref()).is_some_and(|machine| machine.own_settings)
+    }
+
+    /// Takes over the settings of the desktop that shares this project, or
+    /// `None` when none does. What was the desktop's alone goes with it:
+    /// its answers and compute environments must not apply on this machine.
+    pub fn set_machine(&mut self, machine: Option<MachineSettings>) {
+        let owned = self.owned();
+        self.machine = machine;
+        if !owned || self.owned() {
+            return;
+        }
+        self.compute.clear();
+        self.always_allowed.clear();
+        self.always_blocked.clear();
+        self.owner_vars.clear();
+        self.owner_runtimes.clear();
+        if let Some(agreed) = &mut self.shared_config {
+            agreed.compute = None;
+            agreed.answers = None;
+        }
+    }
+
+    /// Takes over the compute environments and answers of `there`, from the
+    /// desktop that owns the project now. Returns the compute environments
+    /// it had here and that desktop does not know.
+    pub fn adopt(&mut self, there: &cmdterm_remote::projects::ProjectConfig) -> Vec<ComputeEnv> {
+        let before = std::mem::take(&mut self.compute);
+        self.set_owner_config(there);
+        let agreed = self.shared_config.get_or_insert_default();
+        agreed.compute.clone_from(&there.compute);
+        agreed.answers.clone_from(&there.answers);
+        (before.into_iter())
+            .filter(|entry| !self.compute.contains(entry))
+            .collect()
+    }
+
+    /// Where the desktop that owns this project runs worktree `path`.
+    pub fn owner_runtime(&self, path: &Path) -> Option<Runtime> {
+        (self.owner_runtimes.iter())
+            .find(|(known, _)| known == path)
+            .map(|(_, runtime)| *runtime)
+    }
+
     /// Where this project's worktrees run without a choice of its own, with
     /// `own` from this machine's [`Settings::default_runtime`].
     pub fn default_runtime(&self, own: Runtime) -> Runtime {
@@ -239,6 +296,27 @@ impl Project {
 
     /// The settings of this project that follow it to the owner's devices.
     pub fn config(&self) -> cmdterm_remote::projects::ProjectConfig {
+        let mut config = self.owner_config();
+        if !self.owned() {
+            config.compute = None;
+            config.answers = None;
+        }
+        config
+    }
+
+    /// The settings a desktop keeps for this project, which is its own.
+    pub fn owner_config(&self) -> cmdterm_remote::projects::ProjectConfig {
+        use cmdterm_remote::projects::{Answers, SharedCompute};
+        let pairs = |list: &[GuardEntry]| {
+            (list.iter())
+                .map(|entry| (entry.guard.clone(), entry.host.clone()))
+                .collect()
+        };
+        let compute = self.compute.iter().map(|entry| SharedCompute {
+            name: entry.name.clone(),
+            location: entry.location.clone(),
+            shell: entry.shell.map(|shell| shell.id().to_owned()),
+        });
         cmdterm_remote::projects::ProjectConfig {
             runtime: self.runtime.map(|runtime| runtime.id().to_owned()),
             jj: self.jj,
@@ -246,6 +324,11 @@ impl Project {
             writable: self.sandbox.writable.clone(),
             readable: self.sandbox.readable.clone(),
             nested: (!self.sandbox.nested).then_some(false),
+            compute: Some(compute.collect()),
+            answers: Some(Answers {
+                allowed: pairs(&self.always_allowed),
+                blocked: pairs(&self.always_blocked),
+            }),
         }
     }
 
@@ -258,6 +341,33 @@ impl Project {
         self.sandbox.writable.clone_from(&config.writable);
         self.sandbox.readable.clone_from(&config.readable);
         self.sandbox.nested = config.nested.unwrap_or(true);
+        if self.env.is_local() || self.owned() {
+            self.set_owner_config(config);
+        }
+    }
+
+    /// Takes over what [`Self::owner_config`] adds. An older device sends
+    /// none of it and changes none.
+    fn set_owner_config(&mut self, config: &cmdterm_remote::projects::ProjectConfig) {
+        if let Some(compute) = &config.compute {
+            self.compute = (compute.iter())
+                .filter(|entry| valid_compute_name(&entry.name))
+                .map(|entry| ComputeEnv {
+                    name: entry.name.clone(),
+                    location: entry.location.clone(),
+                    shell: entry.shell.as_deref().and_then(ComputeShell::from_id),
+                })
+                .collect();
+        }
+        if let Some(answers) = &config.answers {
+            let entries = |list: &[(String, String)]| {
+                (list.iter().cloned())
+                    .map(|(guard, host)| GuardEntry { guard, host })
+                    .collect()
+            };
+            self.always_allowed = entries(&answers.allowed);
+            self.always_blocked = entries(&answers.blocked);
+        }
     }
 }
 
@@ -290,6 +400,23 @@ pub enum ComputeShell {
     Pwsh,
     /// Windows PowerShell 5.1 (`powershell`), with Windows' `tar`.
     Powershell,
+}
+
+impl ComputeShell {
+    /// The name `state.json` and `settings.json` give it.
+    pub const fn id(self) -> &'static str {
+        match self {
+            ComputeShell::Bash => "bash",
+            ComputeShell::Pwsh => "pwsh",
+            ComputeShell::Powershell => "powershell",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        [Self::Bash, Self::Pwsh, Self::Powershell]
+            .into_iter()
+            .find(|shell| shell.id() == id)
+    }
 }
 
 /// Whether `name` may name a compute environment: 1 to 64 ASCII letters,
@@ -1003,6 +1130,8 @@ impl AppState {
             fused: false,
             shared_config: None,
             machine: None,
+            owner_vars: Vec::new(),
+            owner_runtimes: Vec::new(),
         });
         id
     }
@@ -2210,6 +2339,7 @@ impl Settings {
                 memory_percent: sandbox.memory_percent,
             },
             own_sandboxes: false,
+            own_settings: false,
         }
     }
 }

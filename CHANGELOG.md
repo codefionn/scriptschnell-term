@@ -28,6 +28,18 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Changed
 
+- The settings of a project that another desktop shares now belong to that desktop. Agents there
+  use its compute environments, which it connects to itself, and terminals get the
+  environment variables set on it. The Project, Allowed and Blocked pages on your other
+  devices show and change that desktop's settings, and worktrees start in the sandbox or
+  other runtime it uses. Compute environments, variables and remembered answers set for such a
+  project on another device no longer apply; the log names the compute environments. Both
+  machines need this version, and desktops on Windows still leave these settings to each
+  device.
+- Commits and tags in the sandbox of a project that another desktop shares are signed with the
+  keys of the machine you opened the terminal on, which also asks you, instead of the
+  desktop's. Turn off **Sign commits on this machine** on the Remote machines page to keep
+  using the desktop's keys.
 - The ids of agents, as `control who` lists them, are UUIDs that belong to the agent's
   session instead of numbers such as `app-3`. An agent keeps its id when the app restarts
   or its session is resumed in another terminal, and gets a new one with a new session, such
@@ -54,6 +66,14 @@ All notable changes to scriptschnell-term are in this file. The format is
 
 ### Fixed
 
+- Terminals on remote machines come back within seconds after your computer wakes from sleep or
+  changes networks. The app notices the wake, drops the dead connection and dials again at
+  once. Many terminals on one machine no longer wait for each other, a machine with several
+  addresses is found without waiting for the dead ones, and each lost connection is announced
+  in the terminal, not only the first.
+- Keys typed into a terminal whose connection stalled no longer freeze the app.
+- Projects on SSH hosts work again about a minute after a connection died during sleep.
+  Before, every command to that host could hang for minutes.
 - The app no longer crashes with "wgpu error: Out of Memory" when many terminals and
   agents run in sandboxes, also right after a start that brings them back. It ran out of
   open files, not of memory, and now raises its own limit. Programs in terminals keep the
